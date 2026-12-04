@@ -35,6 +35,18 @@ ARM_FastInterp::ARM_FastInterp(Core::System& system, Memory::MemorySystem& memor
     : ARM_Interface(id, timer), memory_(memory),
       svc_context_(std::make_unique<Kernel::SVCContext>(system)) {
     LOG_INFO(Core_ARM11, "FastInterp ARM interpreter created for core {}", id);
+#ifdef FASTINTERP_ASM
+    {
+        size_t in_asm = 0;
+        for (const bool b : ASM_IMPLEMENTED) {
+            in_asm += b ? 1 : 0;
+        }
+        LOG_INFO(Core_ARM11, "FastInterp core {}: arm64 assembly core ON ({} of {} opcodes)", id,
+                 in_asm, ASM_IMPLEMENTED.size());
+    }
+#else
+    LOG_INFO(Core_ARM11, "FastInterp core {}: arm64 assembly core OFF (C++ handlers only)", id);
+#endif
     state_.regs.fill(0);
     state_.vfp_regs.fill(0);
     state_.cpsr_other = 0x10; // User mode
