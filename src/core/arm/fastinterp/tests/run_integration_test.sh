@@ -31,7 +31,7 @@ INC="-I$ROOT/src -I$ROOT/externals/fmt/include -I$ROOT/externals/boost -I$ROOT/e
      -I$ROOT/externals/nihstro/include -I$ROOT/externals/microprofile -I$ROOT/externals/dynarmic/src
      -I$ROOT/externals/teakra/include -I$ROOT/externals/cryptopp -I$ROOT/externals/json
      -I$ROOT/externals/xbyak -I$OUT/gen"
-COMMON="-std=c++20 -O1 -static $INC -DFMT_HEADER_ONLY -DENABLE_SOFTWARE_RENDERER"
+COMMON="-std=c++20 ${FI_OPT:--O1} -static $INC -DFMT_HEADER_ONLY -DENABLE_SOFTWARE_RENDERER"
 SRC="$HERE/interp_integration_test.cpp $HERE/../fastinterp.cpp $HERE/../fastinterp_decode.cpp
      $ROOT/src/video_core/renderer_metal/tests/log_stub.cpp"
 $CXX $COMMON $SRC -o "$OUT/plain"

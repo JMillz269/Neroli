@@ -24,6 +24,22 @@
 
 namespace Core::FastInterp {
 
+// The offsets the assembly uses (fastinterp_asm_defs.h) are those of the structures
+#include <cstddef>
+#include "core/arm/fastinterp/fastinterp_asm_defs.h"
+static_assert(offsetof(DecodedInst, vfp.sd) == FI_VFP_SD && offsetof(DecodedInst, vfp.sn) == FI_VFP_SN &&
+              offsetof(DecodedInst, vfp.sm) == FI_VFP_SM && offsetof(DecodedInst, vfp.rt) == FI_VFP_RT &&
+              offsetof(DecodedInst, vfp.rt2) == FI_VFP_RT2 && offsetof(DecodedInst, vfp.rn) == FI_VFP_RN &&
+              offsetof(DecodedInst, vfp.offset) == FI_VFP_OFFSET &&
+              offsetof(DecodedInst, vfp.flags) == FI_VFP_FLAGS);
+static_assert(offsetof(DecodedInst, vimm.lo) == FI_VIMM_LO && offsetof(DecodedInst, vimm.hi) == FI_VIMM_HI);
+static_assert(offsetof(DecodedInst, fused.rn) == FI_FUSED_RN && offsetof(DecodedInst, fused.rm) == FI_FUSED_RM &&
+              offsetof(DecodedInst, fused.branch_cond) == FI_FUSED_COND &&
+              offsetof(DecodedInst, fused.combined_size) == FI_FUSED_SIZE &&
+              offsetof(DecodedInst, fused.imm) == FI_FUSED_IMM &&
+              offsetof(DecodedInst, fused.branch_target) == FI_FUSED_TARGET);
+static_assert(offsetof(InterpreterState, vfp_regs) == FI_ST_VFP && offsetof(InterpreterState, fpscr) == FI_ST_FPSCR);
+
 struct AsmResult {
     const DecodedInst* inst; ///< Where the C++ handlers go on: the first one not run; null when
                              ///< the assembly ended on a branch the C++ chain code takes on

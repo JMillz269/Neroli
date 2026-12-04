@@ -120,7 +120,8 @@
     ldrh w11, [x24, x9, lsl #1]
     lsr w10, w10, #28
     lsr w11, w11, w10
-    tbz w11, #0, \fail
+    tbnz w11, #0, 90f
+    b \fail
 90:
 .endm
 
@@ -1485,6 +1486,607 @@ L(h_ThumbBlxImm):
     ldr w21, [x20, #FI_BR_TARGET]
     TICKS
     CHAIN
+
+// ---------------------------------------------------------------------------------------------
+// VFP. The registers are the u32 words at FI_ST_VFP; a double is two of them (low word first, so
+// it is the same bits as the host's, at a 4 byte alignment). The results are the host's own
+// arithmetic, like the C++ handlers, and a multiply-accumulate is fused the way the compiler fuses
+// `a + b * c` there.
+// ---------------------------------------------------------------------------------------------
+
+// sd = sn <insn> sm.  d: 0 single, 1 double
+.macro VFP3 name, insn, d
+LP\name:
+    COND_CHECK L(cond_fail)
+    add x13, x19, #FI_ST_VFP
+    ldrb w9, [x20, #FI_VFP_SD]
+    ldrb w10, [x20, #FI_VFP_SN]
+    ldrb w11, [x20, #FI_VFP_SM]
+.if \d
+    ldr d1, [x13, x10, lsl #3]
+    ldr d2, [x13, x11, lsl #3]
+    \insn d0, d1, d2
+    str d0, [x13, x9, lsl #3]
+.else
+    ldr s1, [x13, x10, lsl #2]
+    ldr s2, [x13, x11, lsl #2]
+    \insn s0, s1, s2
+    str s0, [x13, x9, lsl #2]
+.endif
+    ADVANCE
+.endm
+
+// sd = sd <fused> sn * sm
+.macro VFPMLA name, insn, d
+LP\name:
+    COND_CHECK L(cond_fail)
+    add x13, x19, #FI_ST_VFP
+    ldrb w9, [x20, #FI_VFP_SD]
+    ldrb w10, [x20, #FI_VFP_SN]
+    ldrb w11, [x20, #FI_VFP_SM]
+.if \d
+    ldr d0, [x13, x9, lsl #3]
+    ldr d1, [x13, x10, lsl #3]
+    ldr d2, [x13, x11, lsl #3]
+    \insn d0, d1, d2, d0
+    str d0, [x13, x9, lsl #3]
+.else
+    ldr s0, [x13, x9, lsl #2]
+    ldr s1, [x13, x10, lsl #2]
+    ldr s2, [x13, x11, lsl #2]
+    \insn s0, s1, s2, s0
+    str s0, [x13, x9, lsl #2]
+.endif
+    ADVANCE
+.endm
+
+// sd = <insn> sm  (one source)
+.macro VFP2 name, insn, d
+LP\name:
+    COND_CHECK L(cond_fail)
+    add x13, x19, #FI_ST_VFP
+    ldrb w9, [x20, #FI_VFP_SD]
+    ldrb w11, [x20, #FI_VFP_SM]
+.if \d
+    ldr d1, [x13, x11, lsl #3]
+    \insn d0, d1
+    str d0, [x13, x9, lsl #3]
+.else
+    ldr s1, [x13, x11, lsl #2]
+    \insn s0, s1
+    str s0, [x13, x9, lsl #2]
+.endif
+    ADVANCE
+.endm
+
+// Compare sd with sm (or zero): the FPSCR flags are what fcmp leaves in NZCV.
+.macro VCMP name, d, zero
+LP\name:
+    COND_CHECK L(cond_fail)
+    add x13, x19, #FI_ST_VFP
+    ldrb w9, [x20, #FI_VFP_SD]
+    ldrb w11, [x20, #FI_VFP_SM]
+.if \d
+    ldr d1, [x13, x9, lsl #3]
+.if \zero
+    fcmp d1, #0.0
+.else
+    ldr d2, [x13, x11, lsl #3]
+    fcmp d1, d2
+.endif
+.else
+    ldr s1, [x13, x9, lsl #2]
+.if \zero
+    fcmp s1, #0.0
+.else
+    ldr s2, [x13, x11, lsl #2]
+    fcmp s1, s2
+.endif
+.endif
+    mrs x9, nzcv
+    ldr w10, [x19, #FI_ST_FPSCR]
+    and w10, w10, #0x0FFFFFFF
+    and w9, w9, #0xF0000000
+    orr w10, w10, w9
+    str w10, [x19, #FI_ST_FPSCR]
+    ADVANCE
+.endm
+
+// VCVT between a float or double and an integer in an S register.  Flags bit 0: unsigned.
+//   kind: 0 float -> int, 1 int -> float, 2 double -> int, 3 int -> double
+.macro VCVT name, kind
+LP\name:
+    COND_CHECK L(cond_fail)
+    add x13, x19, #FI_ST_VFP
+    ldrb w9, [x20, #FI_VFP_SD]
+    ldrb w11, [x20, #FI_VFP_SM]
+    ldrb w14, [x20, #FI_VFP_FLAGS]
+.if \kind == 0
+    ldr s1, [x13, x11, lsl #2]
+    tbnz w14, #0, 71f
+    fcvtzs w12, s1
+    b 72f
+71:
+    fcvtzu w12, s1
+72:
+    str w12, [x13, x9, lsl #2]
+.elseif \kind == 1
+    ldr w12, [x13, x11, lsl #2]
+    tbnz w14, #0, 71f
+    scvtf s0, w12
+    b 72f
+71:
+    ucvtf s0, w12
+72:
+    str s0, [x13, x9, lsl #2]
+.elseif \kind == 2
+    ldr d1, [x13, x11, lsl #3]
+    tbnz w14, #0, 71f
+    fcvtzs w12, d1
+    b 72f
+71:
+    fcvtzu w12, d1
+72:
+    str w12, [x13, x9, lsl #2]
+.else
+    ldr w12, [x13, x11, lsl #2]
+    tbnz w14, #0, 71f
+    scvtf d0, w12
+    b 72f
+71:
+    ucvtf d0, w12
+72:
+    str d0, [x13, x9, lsl #3]
+.endif
+    ADVANCE
+.endm
+
+// VLDR / VSTR.  d: 0 one word, 1 two.  The page has to be mapped (and for two words both in it).
+.macro VMEM name, load, d
+LP\name:
+    COND_CHECK L(cond_fail)
+    ldrb w9, [x20, #FI_VFP_RN]
+    ldr w10, [x19, x9, lsl #2]
+    ldrsh w9, [x20, #FI_VFP_OFFSET]
+    add w10, w10, w9
+    lsr w9, w10, #12
+    ldr x9, [x23, x9, lsl #3]
+    cbz x9, L(bail)
+    and w11, w10, #0xFFF
+.if \d
+    cmp w11, #0xFF8
+    b.hi L(bail)
+.endif
+    add x9, x9, x11
+    add x13, x19, #FI_ST_VFP
+    ldrb w14, [x20, #FI_VFP_SD]
+.if \d
+    add x13, x13, x14, lsl #3
+.if \load
+    ldr x12, [x9]
+    str x12, [x13]
+.else
+    ldr x12, [x13]
+    str x12, [x9]
+.endif
+.else
+    add x13, x13, x14, lsl #2
+.if \load
+    ldr w12, [x9]
+    str w12, [x13]
+.else
+    ldr w12, [x13]
+    str w12, [x9]
+.endif
+.endif
+    ADVANCE
+.endm
+
+// VLDM / VSTM: sn registers from sd, in words (one per S register, two per D register).
+.macro VBLOCK name, load, d
+LP\name:
+    COND_CHECK L(cond_fail)
+    ldrb w9, [x20, #FI_VFP_RN]
+    ldr w14, [x19, x9, lsl #2]             // the base
+    ldrb w12, [x20, #FI_VFP_SN]
+    lsl w12, w12, #(2 + \d)                // the bytes
+    ldrb w15, [x20, #FI_VFP_FLAGS]
+    sub w10, w14, w12
+    tst w15, #2
+    csel w11, w10, w14, ne                 // the first address: the base, or below it for DB
+    add w10, w11, w12
+    sub w10, w10, #4                       // the last word
+    lsr w16, w11, #12
+    lsr w10, w10, #12
+    cmp w16, w10
+    b.ne L(bail)
+    ldr x9, [x23, x16, lsl #3]
+    cbz x9, L(bail)
+    and w16, w11, #0xFFF
+    add x9, x9, x16
+    // writeback value: the first address for DB, else the base + the bytes (kept in w11 / w10)
+    add w10, w14, w12
+    tst w15, #2
+    csel w10, w11, w10, ne
+    ldrb w16, [x20, #FI_VFP_SN]
+.if \d
+    lsl w16, w16, #1
+.endif
+    ldrb w17, [x20, #FI_VFP_SD]
+    add x13, x19, #FI_ST_VFP
+    add x13, x13, x17, lsl #(2 + \d)
+    cbz w16, 74f
+73:
+.if \load
+    ldr w17, [x9], #4
+    str w17, [x13], #4
+.else
+    ldr w17, [x13], #4
+    str w17, [x9], #4
+.endif
+    subs w16, w16, #1
+    b.ne 73b
+74:
+    tbz w15, #0, 75f
+    ldrb w9, [x20, #FI_VFP_RN]
+    str w10, [x19, x9, lsl #2]
+75:
+    ADVANCE
+.endm
+
+    VFP3 h_VaddS, fadd, 0
+    VFP3 h_VsubS, fsub, 0
+    VFP3 h_VmulS, fmul, 0
+    VFP3 h_VdivS, fdiv, 0
+    VFP3 h_VnmulS, fnmul, 0
+    VFP3 h_VaddD, fadd, 1
+    VFP3 h_VsubD, fsub, 1
+    VFP3 h_VmulD, fmul, 1
+    VFP3 h_VdivD, fdiv, 1
+    VFP3 h_VnmulD, fnmul, 1
+    VFPMLA h_VmlaS, fmadd, 0
+    VFPMLA h_VmlsS, fmsub, 0
+    VFPMLA h_VnmlaS, fnmadd, 0
+    VFPMLA h_VnmlsS, fnmsub, 0
+    VFPMLA h_VmlaD, fmadd, 1
+    VFPMLA h_VmlsD, fmsub, 1
+    VFPMLA h_VnmlaD, fnmadd, 1
+    VFPMLA h_VnmlsD, fnmsub, 1
+    VFP2 h_VabsS, fabs, 0
+    VFP2 h_VnegS, fneg, 0
+    VFP2 h_VsqrtS, fsqrt, 0
+    VFP2 h_VabsD, fabs, 1
+    VFP2 h_VnegD, fneg, 1
+    VFP2 h_VsqrtD, fsqrt, 1
+    VFP2 h_VmovS, fmov, 0
+    VFP2 h_VmovD, fmov, 1
+    VCMP h_VcmpS, 0, 0
+    VCMP h_VcmpD, 1, 0
+    VCMP h_VcmpzS, 0, 1
+    VCMP h_VcmpzD, 1, 1
+    VCVT h_VcvtSToInt, 0
+    VCVT h_VcvtIntToS, 1
+    VCVT h_VcvtDToInt, 2
+    VCVT h_VcvtIntToD, 3
+    VMEM h_VldrS, 1, 0
+    VMEM h_VstrS, 0, 0
+    VMEM h_VldrD, 1, 1
+    VMEM h_VstrD, 0, 1
+    VBLOCK h_VldmS, 1, 0
+    VBLOCK h_VstmS, 0, 0
+    VBLOCK h_VldmD, 1, 1
+    VBLOCK h_VstmD, 0, 1
+
+L(h_VcvtDToS):
+    COND_CHECK L(cond_fail)
+    add x13, x19, #FI_ST_VFP
+    ldrb w9, [x20, #FI_VFP_SD]
+    ldrb w11, [x20, #FI_VFP_SM]
+    ldr d1, [x13, x11, lsl #3]
+    fcvt s0, d1
+    str s0, [x13, x9, lsl #2]
+    ADVANCE
+
+L(h_VcvtSToD):
+    COND_CHECK L(cond_fail)
+    add x13, x19, #FI_ST_VFP
+    ldrb w9, [x20, #FI_VFP_SD]
+    ldrb w11, [x20, #FI_VFP_SM]
+    ldr s1, [x13, x11, lsl #2]
+    fcvt d0, s1
+    str d0, [x13, x9, lsl #3]
+    ADVANCE
+
+L(h_VmovImmS):
+    COND_CHECK L(cond_fail)
+    ldrb w9, [x20, #FI_VIMM_SD]
+    ldr w10, [x20, #FI_VIMM_LO]
+    add x13, x19, #FI_ST_VFP
+    str w10, [x13, x9, lsl #2]
+    ADVANCE
+
+L(h_VmovImmD):
+    COND_CHECK L(cond_fail)
+    ldrb w9, [x20, #FI_VIMM_SD]
+    ldr w10, [x20, #FI_VIMM_LO]
+    ldr w11, [x20, #FI_VIMM_HI]
+    add x13, x19, #FI_ST_VFP
+    add x13, x13, x9, lsl #3
+    str w10, [x13]
+    str w11, [x13, #4]
+    ADVANCE
+
+// ARM <-> VFP register transfers. The PC as a register is left to C++.
+L(h_VmovArmToS):
+    COND_CHECK L(cond_fail)
+    ldrb w9, [x20, #FI_VFP_RT]
+    ldr w10, [x19, x9, lsl #2]
+    ldrb w9, [x20, #FI_VFP_SD]
+    add x13, x19, #FI_ST_VFP
+    str w10, [x13, x9, lsl #2]
+    ADVANCE
+
+L(h_VmovSToArm):
+    ldrb w9, [x20, #FI_VFP_RT]
+    cmp w9, #15
+    b.eq L(bail)
+    COND_CHECK L(cond_fail)
+    ldrb w10, [x20, #FI_VFP_RT]
+    ldrb w9, [x20, #FI_VFP_SD]
+    add x13, x19, #FI_ST_VFP
+    ldr w11, [x13, x9, lsl #2]
+    str w11, [x19, x10, lsl #2]
+    ADVANCE
+
+L(h_VmovArmToD):
+    COND_CHECK L(cond_fail)
+    ldrb w9, [x20, #FI_VFP_RT]
+    ldr w10, [x19, x9, lsl #2]
+    ldrb w9, [x20, #FI_VFP_RT2]
+    ldr w11, [x19, x9, lsl #2]
+    ldrb w9, [x20, #FI_VFP_SD]
+    add x13, x19, #FI_ST_VFP
+    add x13, x13, x9, lsl #3
+    str w10, [x13]
+    str w11, [x13, #4]
+    ADVANCE
+
+L(h_VmovDToArm):
+    ldrb w9, [x20, #FI_VFP_RT]
+    cmp w9, #15
+    b.eq L(bail)
+    ldrb w9, [x20, #FI_VFP_RT2]
+    cmp w9, #15
+    b.eq L(bail)
+    COND_CHECK L(cond_fail)
+    ldrb w9, [x20, #FI_VFP_SD]
+    add x13, x19, #FI_ST_VFP
+    add x13, x13, x9, lsl #3
+    ldr w10, [x13]
+    ldr w11, [x13, #4]
+    ldrb w9, [x20, #FI_VFP_RT]
+    str w10, [x19, x9, lsl #2]
+    ldrb w9, [x20, #FI_VFP_RT2]
+    str w11, [x19, x9, lsl #2]
+    ADVANCE
+
+L(h_Vmrs):
+    ldrb w9, [x20, #FI_VFP_RT]
+    cmp w9, #15
+    b.ne 76f
+    COND_CHECK L(cond_fail)
+    ldr w10, [x19, #FI_ST_FPSCR]
+    and w10, w10, #0xF0000000
+    strb wzr, [x19, #FI_ST_LAZY_OP]
+    str w10, [x19, #FI_ST_NZCV]
+    ADVANCE
+76:
+    COND_CHECK L(cond_fail)
+    ldrb w9, [x20, #FI_VFP_RT]
+    ldr w10, [x19, #FI_ST_FPSCR]
+    str w10, [x19, x9, lsl #2]
+    ADVANCE
+
+L(h_Vmsr):
+    COND_CHECK L(cond_fail)
+    ldrb w9, [x20, #FI_VFP_RT]
+    ldr w10, [x19, x9, lsl #2]
+    str w10, [x19, #FI_ST_FPSCR]
+    ADVANCE
+
+// ---------------------------------------------------------------------------------------------
+// The fused compare/test + branch instructions. The ticks are added, the flags (w9 = NZCV in
+// bits 31-28) are stored packed, and the branch is taken or the next instruction runs, as the C++
+// handlers do (these only exist for an instruction that is always executed).
+// ---------------------------------------------------------------------------------------------
+
+// The flags are in x9 (from `mrs x9, nzcv`, bits 31-28 only).
+.macro FUSED_FINISH
+    strb wzr, [x19, #FI_ST_LAZY_OP]
+    str w9, [x19, #FI_ST_NZCV]
+    ldrb w10, [x20, #FI_DI_TICKS]
+    add w22, w22, w10
+    ldrb w10, [x20, #FI_FUSED_COND]
+    ldrh w11, [x24, x10, lsl #1]
+    lsr w12, w9, #28
+    lsr w11, w11, w12
+    tbz w11, #0, 85f
+    ldr w21, [x20, #FI_FUSED_TARGET]
+    CHAIN
+85:
+    ldrb w10, [x20, #FI_FUSED_SIZE]
+    add w21, w21, w10
+    add x20, x20, #FI_DI_SIZEOF
+    DISPATCH
+.endm
+
+// [Thumb] SUBS Rd, Rn, <imm | Rm> / CMP Rn, <imm | Rm>; B<cond>.
+//   src: the register field of the first operand, bkind: 0 = Rm (fused.rm), 1 = the immediate
+.macro FUSED_SUB name, src, bkind, store
+LP\name:
+    ldrb w13, [x20, #\src]
+    ldr w13, [x19, x13, lsl #2]
+.if \bkind == 0
+    ldrb w14, [x20, #FI_FUSED_RM]
+    ldr w14, [x19, x14, lsl #2]
+.else
+    ldr w14, [x20, #FI_FUSED_IMM]
+.endif
+    subs w12, w13, w14
+    mrs x9, nzcv
+.if \store
+    ldrb w15, [x20, #FI_DI_RD]
+    str w12, [x19, x15, lsl #2]
+.endif
+    FUSED_FINISH
+.endm
+
+// TST / TEQ (an immediate with the carry of the rotation, or a register), then the branch.
+//   imm: 1 immediate (fused.rm 0xFE: the carry is bit 31 of it), 0 register
+.macro FUSED_LOG name, op, imm
+LP\name:
+    LOAD_FLAGS
+    ldrb w13, [x20, #FI_FUSED_RN]
+    ldr w13, [x19, x13, lsl #2]
+.if \imm
+    ldr w14, [x20, #FI_FUSED_IMM]
+.else
+    ldrb w14, [x20, #FI_FUSED_RM]
+    ldr w14, [x19, x14, lsl #2]
+.endif
+    \op w15, w13, w14
+    tst w15, w15
+    mrs x9, nzcv
+    and w9, w9, #0xC0000000
+.if \imm
+    lsr w10, w14, #31
+    lsl w10, w10, #29
+    and w16, w17, #0x20000000
+    ldrb w11, [x20, #FI_FUSED_RM]
+    cmp w11, #0xFE
+    csel w16, w10, w16, eq
+    and w10, w17, #0x10000000
+    orr w9, w9, w16
+    orr w9, w9, w10
+.else
+    and w10, w17, #0x30000000
+    orr w9, w9, w10
+.endif
+    FUSED_FINISH
+.endm
+
+L(h_FusedAddCmpBcc):
+    ldrb w13, [x20, #FI_FUSED_RN]
+    ldr w13, [x19, x13, lsl #2]
+    ldr w14, [x20, #FI_FUSED_IMM]
+    add w12, w13, w14
+    ldrb w15, [x20, #FI_DI_RD]
+    str w12, [x19, x15, lsl #2]
+    ldrb w14, [x20, #FI_FUSED_RM]
+    ldr w14, [x19, x14, lsl #2]
+    subs wzr, w12, w14
+    mrs x9, nzcv
+    FUSED_FINISH
+
+// SUBS Rd, Rn, #imm; BNE self, as 16 iterations at most: w15 = the value before the last
+// subtraction, w13 = the value after, w10 = the iterations.
+.macro UNROLLED_COUNT
+    ldr w14, [x20, #FI_FUSED_IMM]
+    cmp w14, #1
+    b.ne 86f
+    sub w9, w13, #1
+    mov w10, #16
+    cmp w9, #16
+    csel w10, w13, w10, lo
+    sub w15, w10, #1
+    sub w15, w13, w15
+    sub w13, w13, w10
+    b 88f
+86:
+    mov w10, #0
+87:
+    mov w15, w13
+    sub w13, w13, w14
+    add w10, w10, #1
+    cbz w13, 88f
+    cmp w10, #16
+    b.lo 87b
+88:
+.endm
+
+// The result of the loop: the flags of (w15 - imm), the ticks of the iterations (w10), and either
+// back to the block (the count is not zero) or on past the fused instruction.
+.macro UNROLLED_FINISH
+    ldr w14, [x20, #FI_FUSED_IMM]
+    subs wzr, w15, w14
+    mrs x9, nzcv
+    strb wzr, [x19, #FI_ST_LAZY_OP]
+    str w9, [x19, #FI_ST_NZCV]
+    ldrb w9, [x20, #FI_DI_TICKS]
+    madd w22, w9, w10, w22
+    cbz w13, 89f
+    CHAIN
+89:
+    ldrb w10, [x20, #FI_FUSED_SIZE]
+    add w21, w21, w10
+    add x20, x20, #FI_DI_SIZEOF
+    DISPATCH
+.endm
+
+L(h_ThumbUnrolledSubsLoop):
+    ldrb w16, [x20, #FI_DI_RD]
+    ldr w13, [x19, x16, lsl #2]
+    UNROLLED_COUNT
+    str w13, [x19, x16, lsl #2]
+    UNROLLED_FINISH
+
+L(h_ArmUnrolledSubsLoop):
+    ldrb w16, [x20, #FI_DI_RD]
+    ldrb w11, [x20, #FI_FUSED_RN]
+    ldr w13, [x19, x11, lsl #2]
+    cmp w16, w11
+    b.ne 91f
+    UNROLLED_COUNT
+    str w13, [x19, x16, lsl #2]
+    UNROLLED_FINISH
+91:                                 // Rd != Rn: one iteration
+    ldr w14, [x20, #FI_FUSED_IMM]
+    mov w15, w13
+    sub w13, w13, w14
+    str w13, [x19, x16, lsl #2]
+    mov w10, #1
+    UNROLLED_FINISH
+
+L(h_ThumbUnrolledCmpLoop):
+    ldrb w13, [x20, #FI_FUSED_RN]
+    ldr w13, [x19, x13, lsl #2]
+    ldrb w14, [x20, #FI_FUSED_RM]
+    ldr w14, [x19, x14, lsl #2]
+    subs w12, w13, w14
+    mrs x9, nzcv
+    strb wzr, [x19, #FI_ST_LAZY_OP]
+    str w9, [x19, #FI_ST_NZCV]
+    TICKS
+    cbz w12, 89f
+    CHAIN
+89:
+    ldrb w10, [x20, #FI_FUSED_SIZE]
+    add w21, w21, w10
+    add x20, x20, #FI_DI_SIZEOF
+    DISPATCH
+
+    FUSED_SUB h_FusedSubsBcc, FI_FUSED_RN, 1, 1
+    FUSED_SUB h_FusedSubsRegBcc, FI_FUSED_RN, 0, 1
+    FUSED_SUB h_FusedCmpBcc, FI_FUSED_RN, 1, 0
+    FUSED_SUB h_FusedCmpRegBcc, FI_FUSED_RN, 0, 0
+    FUSED_SUB h_ThumbFusedSubsBcc, FI_DI_RD, 1, 1
+    FUSED_SUB h_ThumbFusedCmpBcc, FI_FUSED_RN, 1, 0
+    FUSED_SUB h_ThumbFusedCmpRegBcc, FI_FUSED_RN, 0, 0
+    FUSED_LOG h_FusedTstBcc, and, 1
+    FUSED_LOG h_FusedTstRegBcc, and, 0
+    FUSED_LOG h_FusedTeqBcc, eor, 1
+    FUSED_LOG h_FusedTeqRegBcc, eor, 0
+    FUSED_LOG h_ThumbFusedTstBcc, and, 0
 
 L(h_LdrImm):
     COND_CHECK L(cond_fail)

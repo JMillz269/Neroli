@@ -3,44 +3,70 @@
 Goal: the interpreter's hot paths run as hand-written arm64 assembly with the guest state held in
 host registers, instead of clang's output for one very large function.
 
-## How it is built: a hybrid, one tranche at a time
+## How it is built: a hybrid
 
 `fastinterp_arm64.S` (`fastinterp_asm_run`) runs every instruction it implements, back to back,
 and returns at the first one it does not (or that needs a slow path). The C++ handler for that
-instruction runs as before and the C++ loop calls back into the assembly for the next one. So every
-step is complete and shippable: an opcode is either in assembly or in C++, never half of each, and
-the C++ interpreter stays the reference.
+instruction runs as before and the C++ loop calls back into the assembly for the next one. So an
+opcode is either in assembly or in C++, never half of each, and the C++ interpreter stays the
+reference and the fallback.
 
-Two tests keep it honest (both run on an arm64 host, or on x86_64 under qemu-aarch64):
+* `asm_implemented.txt` is the one list of what is in assembly. `python3 gen_asm.py` (run it in
+  this directory after editing the list) writes the opcode numbers (`fastinterp_asm_defs.h`), the
+  jump table (`fastinterp_asm_jtab.inc`) and the C++ side's table and checks (`*_impl.inc`,
+  `*_check.inc`).
+* Registers: x19 state, x20 instruction, w21 guest PC, w22 ticks, x23 page pointers, x24 condition
+  table, x25 context, x26 current block, w27 chain count; x9-x17 scratch.
+* A handler checks everything it cannot do (an unmapped page, a flag operation still pending in
+  the lazy form, a write to the PC, a transfer across a page) *before* it changes anything, and
+  leaves for the C++ handler when it finds one. The C++ handler then does that instruction and the
+  assembly takes over again at the next.
+* Branches and block chaining (the self loop, the chain target, `MAX_CHAINS`) are in assembly too.
 
-* `tests/run_asm_core_test.sh`: random blocks through the assembly and through an independent
-  reference model of the semantics; registers, PC, ticks, memory and the stopping point must match.
-* `tests/run_integration_test.sh`: random blocks through the real `ExecuteBlock` built with and
-  without the assembly core; everything they leave behind must be identical (this covers the
-  hand-over between the two, lazy flags included).
+## What is in assembly
 
-Every new handler is added to both tests (its opcode in the generators) before it is relied on.
+1. The core, dispatch, hand-over; data processing with immediate or register operands, every
+   shift (with the carry), RRX, Adc/Sbc/Rsc; the flag-setting forms and compares, with the flags
+   kept packed in the host's NZCV layout.
+2. Branches (B, Bl, Bx, Blx, BlxImm) and the chain code.
+3. Loads and stores of every form (word, byte, halfword, signed, register and scaled offsets, pre
+   and post index, Ldrd/Strd, literal), Ldm/Stm within a page.
+4. Multiply (all twelve, long ones too), extension, byte and bit reversal, Clz, Movt, bit fields.
+5. The 16-bit Thumb instructions (the 32-bit ones decode to the ARM opcodes above).
+6. VFP: arithmetic, multiply-accumulate (fused, as one instruction), compares, conversions,
+   transfers, VLDR/VSTR, VLDM/VSTM.
+7. The fused compare-and-branch opcodes and the unrolled loops.
 
-## Stages
+Left in C++ on purpose: SVC, MSR/MRS, coprocessor access, exclusive monitors, exceptions
+(cold, and complicated enough that assembly adds risk for no speed); saturating and parallel
+arithmetic (Q/GE flags); anything that writes the PC other than the branches above; a load or
+store that crosses a page.
 
-1. **Done:** the core, the dispatch, the hand-over, and: Nop, And/Eor/Sub/Rsb/Add/Orr/Mov/Bic/Mvn
-   (immediate or immediate-shifted register), LdrImm/StrImm/LdrBImm/StrBImm.
-2. Flag-setting ALU (AddS, SubS, AndS, MovS, Cmp, Cmn, Tst, Teq, ...) keeping the flags in the host
-   NZCV register and a packed word instead of the lazy form, register-specified shifts, RRX.
-3. Branches and block chaining in assembly (B, Bl, Bx, EndBlock, the chain cache lookup, the
-   self-loop path), so whole blocks run without returning to C++.
-4. Loads and stores: register and scaled offsets, pre/post index, halfword and signed, Ldrd/Strd,
-   Ldm/Stm.
-5. Multiply, saturating arithmetic, extension, byte reversal, parallel add/subtract.
-6. Thumb: the 16-bit forms, then the 32-bit ones.
-7. VFP.
-8. The fused compare-and-branch opcodes.
+## Tests
 
-Left in C++ on purpose: SVC, MSR/MRS, coprocessor access, exclusive monitors, exceptions: cold, and
-complicated enough that assembly would add risk for no speed.
+Both run on an arm64 host, or on x86_64 under qemu-aarch64 (`aarch64-linux-gnu-g++`).
+
+`tests/run_integration_test.sh [iterations] [seed]` runs random blocks (ARM, Thumb, VFP and fused
+ones, linked so that chaining, self loops, mode switches and the chain limit all run) through the
+real `ExecuteBlock` built with and without the assembly, and compares everything they leave
+behind: registers, flags, mode, ticks, VFP registers and FPSCR, memory, the blocks' execution
+counts and chain targets. `FI_OPT=-O2` builds with optimisation. For debugging: a third argument
+traces one case, `FI_LIMIT` / `FI_LIMIT_BLOCK` cut a block short, `FI_FINITE=1` keeps the VFP
+numbers finite, and `tests/run_one_group.sh VFP|FUSED <count>` runs one opcode of a group at a
+time to see which differs.
+
+Each new handler is added to the test's generator before it is relied on, and has been checked by
+changing the assembly on purpose (a wrong shift, a swapped operand, a wrong flag) and seeing the
+test fail.
+
+One thing the test taught: VFP multiply-accumulate, add and multiply are written out in the C++
+handlers as the exact instruction (inline asm on arm64). Left to the compiler, `a + b * c` may or
+may not be fused and the commutative operations may swap their operands, which changes the sign or
+payload of a NaN, so the interpreter's results would depend on the compiler.
 
 ## Not measured yet
 
-This was developed and tested without an arm64 device. Whether (and by how much) the assembly is
+This was developed and tested without an arm64 device, and the iOS build of the assembly (the
+`.S` in Xcode, the CMake wiring) has not been run. Whether (and by how much) the assembly is
 faster has to be measured on a phone: compare `emulation thread CPU ... ms per frame` in the log
 with the interpreter running (JIT off), assembly core on and off (`-DFASTINTERP_ASM=OFF`).

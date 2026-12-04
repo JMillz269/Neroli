@@ -770,6 +770,43 @@ u64 ARM_FastInterp::ExecuteBlock(BasicBlock* block) {
         memory_.Write32(addr, value);
     };
 
+    #ifdef __aarch64__
+    // The VFP multiply-accumulates are single fused instructions (as in the assembly core). They are
+    // spelled out here: a compiler may otherwise turn `a + b * c` into a fused or a separate
+    // multiply and add, and `std::fma(-b, c, -a)` into a negated fma, which differ in the sign of a NaN.
+    #define VFP_FUSED_FN(name, insn)                                                                   \
+        auto name = [](auto n, auto m, auto a) {                                                       \
+            decltype(n) r;                                                                             \
+            if constexpr (sizeof(n) == sizeof(float)) {                                                \
+                asm(insn " %s0, %s1, %s2, %s3" : "=w"(r) : "w"(n), "w"(m), "w"(a));                    \
+            } else {                                                                                   \
+                asm(insn " %d0, %d1, %d2, %d3" : "=w"(r) : "w"(n), "w"(m), "w"(a));                    \
+            }                                                                                          \
+            return r;                                                                                  \
+        };
+    VFP_FUSED_FN(VfpFmadd, "fmadd")   // n * m + a
+    VFP_FUSED_FN(VfpFmsub, "fmsub")   // a - n * m
+    VFP_FUSED_FN(VfpFnmadd, "fnmadd") // -a - n * m
+    VFP_FUSED_FN(VfpFnmsub, "fnmsub") // n * m - a
+    #undef VFP_FUSED_FN
+    #define VFP_BINARY_FN(name, insn)                                                                  \
+        auto name = [](auto n, auto m) {                                                           \
+            decltype(n) r;                                                                         \
+            if constexpr (sizeof(n) == sizeof(float)) {                                            \
+                asm(insn " %s0, %s1, %s2" : "=w"(r) : "w"(n), "w"(m));                             \
+            } else {                                                                               \
+                asm(insn " %d0, %d1, %d2" : "=w"(r) : "w"(n), "w"(m));                             \
+            }                                                                                      \
+            return r;                                                                              \
+        };
+    // Add and multiply are commutative, so a compiler may swap the operands, and with two NaNs
+    // the one that wins is the first operand: written out, the result is the architectural one.
+    VFP_BINARY_FN(VfpFadd, "fadd")
+    VFP_BINARY_FN(VfpFmul, "fmul")
+    VFP_BINARY_FN(VfpFnmul, "fnmul")
+    #undef VFP_BINARY_FN
+    #endif
+
     // Entry guard: poisoned blocks (inst_count = 0 from InvalidateRange/Clear)
     // must not execute their stale instructions.
     if (inst >= end)

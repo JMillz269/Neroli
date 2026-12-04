@@ -26,6 +26,10 @@
     std::memcpy(&state_.vfp_regs[(idx) * 2], &vfp_d_tmp_, sizeof(vfp_d_tmp_)); \
 } while(0)
 
+
+// (VfpFmadd / VfpFmsub / VfpFnmadd / VfpFnmsub, the fused multiply-accumulates, are defined with
+// the other helpers in fastinterp.cpp)
+
 // VFP Register Transfer: VMOV ARM to single VFP
 handle_VmovArmToS:
     CHECK_COND();
@@ -66,7 +70,11 @@ handle_Vmsr:
 
 handle_VaddS:
     CHECK_COND();
+#ifdef __aarch64__
+    VFP_S_WRITE(inst->vfp.sd, VfpFadd(VFP_S_READ(inst->vfp.sn), VFP_S_READ(inst->vfp.sm)));
+#else
     VFP_S_WRITE(inst->vfp.sd, VFP_S_READ(inst->vfp.sn) + VFP_S_READ(inst->vfp.sm));
+#endif
     ADVANCE_AND_DISPATCH();
 
 handle_VsubS:
@@ -76,7 +84,11 @@ handle_VsubS:
 
 handle_VmulS:
     CHECK_COND();
+#ifdef __aarch64__
+    VFP_S_WRITE(inst->vfp.sd, VfpFmul(VFP_S_READ(inst->vfp.sn), VFP_S_READ(inst->vfp.sm)));
+#else
     VFP_S_WRITE(inst->vfp.sd, VFP_S_READ(inst->vfp.sn) * VFP_S_READ(inst->vfp.sm));
+#endif
     ADVANCE_AND_DISPATCH();
 
 handle_VdivS:
@@ -86,27 +98,47 @@ handle_VdivS:
 
 handle_VmlaS:
     CHECK_COND();
+#ifdef __aarch64__
+    VFP_S_WRITE(inst->vfp.sd, VfpFmadd(VFP_S_READ(inst->vfp.sn), VFP_S_READ(inst->vfp.sm), VFP_S_READ(inst->vfp.sd)));
+#else
     VFP_S_WRITE(inst->vfp.sd, VFP_S_READ(inst->vfp.sd) + VFP_S_READ(inst->vfp.sn) * VFP_S_READ(inst->vfp.sm));
+#endif
     ADVANCE_AND_DISPATCH();
 
 handle_VmlsS:
     CHECK_COND();
+#ifdef __aarch64__
+    VFP_S_WRITE(inst->vfp.sd, VfpFmsub(VFP_S_READ(inst->vfp.sn), VFP_S_READ(inst->vfp.sm), VFP_S_READ(inst->vfp.sd)));
+#else
     VFP_S_WRITE(inst->vfp.sd, VFP_S_READ(inst->vfp.sd) - VFP_S_READ(inst->vfp.sn) * VFP_S_READ(inst->vfp.sm));
+#endif
     ADVANCE_AND_DISPATCH();
 
 handle_VnmlaS:
     CHECK_COND();
+#ifdef __aarch64__
+    VFP_S_WRITE(inst->vfp.sd, VfpFnmadd(VFP_S_READ(inst->vfp.sn), VFP_S_READ(inst->vfp.sm), VFP_S_READ(inst->vfp.sd)));
+#else
     VFP_S_WRITE(inst->vfp.sd, -VFP_S_READ(inst->vfp.sd) - VFP_S_READ(inst->vfp.sn) * VFP_S_READ(inst->vfp.sm));
+#endif
     ADVANCE_AND_DISPATCH();
 
 handle_VnmlsS:
     CHECK_COND();
+#ifdef __aarch64__
+    VFP_S_WRITE(inst->vfp.sd, VfpFnmsub(VFP_S_READ(inst->vfp.sn), VFP_S_READ(inst->vfp.sm), VFP_S_READ(inst->vfp.sd)));
+#else
     VFP_S_WRITE(inst->vfp.sd, -VFP_S_READ(inst->vfp.sd) + VFP_S_READ(inst->vfp.sn) * VFP_S_READ(inst->vfp.sm));
+#endif
     ADVANCE_AND_DISPATCH();
 
 handle_VnmulS:
     CHECK_COND();
+#ifdef __aarch64__
+    VFP_S_WRITE(inst->vfp.sd, VfpFnmul(VFP_S_READ(inst->vfp.sn), VFP_S_READ(inst->vfp.sm)));
+#else
     VFP_S_WRITE(inst->vfp.sd, -(VFP_S_READ(inst->vfp.sn) * VFP_S_READ(inst->vfp.sm)));
+#endif
     ADVANCE_AND_DISPATCH();
 
 handle_VabsS:
@@ -137,7 +169,11 @@ handle_VmovImmS:
 
 handle_VaddD:
     CHECK_COND();
+#ifdef __aarch64__
+    VFP_D_WRITE(inst->vfp.sd, VfpFadd(VFP_D_READ(inst->vfp.sn), VFP_D_READ(inst->vfp.sm)));
+#else
     VFP_D_WRITE(inst->vfp.sd, VFP_D_READ(inst->vfp.sn) + VFP_D_READ(inst->vfp.sm));
+#endif
     ADVANCE_AND_DISPATCH();
 
 handle_VsubD:
@@ -147,7 +183,11 @@ handle_VsubD:
 
 handle_VmulD:
     CHECK_COND();
+#ifdef __aarch64__
+    VFP_D_WRITE(inst->vfp.sd, VfpFmul(VFP_D_READ(inst->vfp.sn), VFP_D_READ(inst->vfp.sm)));
+#else
     VFP_D_WRITE(inst->vfp.sd, VFP_D_READ(inst->vfp.sn) * VFP_D_READ(inst->vfp.sm));
+#endif
     ADVANCE_AND_DISPATCH();
 
 handle_VdivD:
@@ -157,27 +197,47 @@ handle_VdivD:
 
 handle_VmlaD:
     CHECK_COND();
+#ifdef __aarch64__
+    VFP_D_WRITE(inst->vfp.sd, VfpFmadd(VFP_D_READ(inst->vfp.sn), VFP_D_READ(inst->vfp.sm), VFP_D_READ(inst->vfp.sd)));
+#else
     VFP_D_WRITE(inst->vfp.sd, VFP_D_READ(inst->vfp.sd) + VFP_D_READ(inst->vfp.sn) * VFP_D_READ(inst->vfp.sm));
+#endif
     ADVANCE_AND_DISPATCH();
 
 handle_VmlsD:
     CHECK_COND();
+#ifdef __aarch64__
+    VFP_D_WRITE(inst->vfp.sd, VfpFmsub(VFP_D_READ(inst->vfp.sn), VFP_D_READ(inst->vfp.sm), VFP_D_READ(inst->vfp.sd)));
+#else
     VFP_D_WRITE(inst->vfp.sd, VFP_D_READ(inst->vfp.sd) - VFP_D_READ(inst->vfp.sn) * VFP_D_READ(inst->vfp.sm));
+#endif
     ADVANCE_AND_DISPATCH();
 
 handle_VnmlaD:
     CHECK_COND();
+#ifdef __aarch64__
+    VFP_D_WRITE(inst->vfp.sd, VfpFnmadd(VFP_D_READ(inst->vfp.sn), VFP_D_READ(inst->vfp.sm), VFP_D_READ(inst->vfp.sd)));
+#else
     VFP_D_WRITE(inst->vfp.sd, -VFP_D_READ(inst->vfp.sd) - VFP_D_READ(inst->vfp.sn) * VFP_D_READ(inst->vfp.sm));
+#endif
     ADVANCE_AND_DISPATCH();
 
 handle_VnmlsD:
     CHECK_COND();
+#ifdef __aarch64__
+    VFP_D_WRITE(inst->vfp.sd, VfpFnmsub(VFP_D_READ(inst->vfp.sn), VFP_D_READ(inst->vfp.sm), VFP_D_READ(inst->vfp.sd)));
+#else
     VFP_D_WRITE(inst->vfp.sd, -VFP_D_READ(inst->vfp.sd) + VFP_D_READ(inst->vfp.sn) * VFP_D_READ(inst->vfp.sm));
+#endif
     ADVANCE_AND_DISPATCH();
 
 handle_VnmulD:
     CHECK_COND();
+#ifdef __aarch64__
+    VFP_D_WRITE(inst->vfp.sd, VfpFnmul(VFP_D_READ(inst->vfp.sn), VFP_D_READ(inst->vfp.sm)));
+#else
     VFP_D_WRITE(inst->vfp.sd, -(VFP_D_READ(inst->vfp.sn) * VFP_D_READ(inst->vfp.sm)));
+#endif
     ADVANCE_AND_DISPATCH();
 
 handle_VabsD:

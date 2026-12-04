@@ -229,6 +229,89 @@ constexpr Opcode THUMB_OPS[] = {
     Opcode::ThumbRevsh,
 };
 
+constexpr Opcode VFP_OPS[] = {
+    Opcode::VmovArmToS,
+    Opcode::VmovSToArm,
+    Opcode::VmovArmToD,
+    Opcode::VmovDToArm,
+    Opcode::Vmrs,
+    Opcode::Vmsr,
+    Opcode::VaddS,
+    Opcode::VsubS,
+    Opcode::VmulS,
+    Opcode::VdivS,
+    Opcode::VmlaS,
+    Opcode::VmlsS,
+    Opcode::VnmlaS,
+    Opcode::VnmlsS,
+    Opcode::VnmulS,
+    Opcode::VabsS,
+    Opcode::VnegS,
+    Opcode::VsqrtS,
+    Opcode::VmovS,
+    Opcode::VmovImmS,
+    Opcode::VaddD,
+    Opcode::VsubD,
+    Opcode::VmulD,
+    Opcode::VdivD,
+    Opcode::VmlaD,
+    Opcode::VmlsD,
+    Opcode::VnmlaD,
+    Opcode::VnmlsD,
+    Opcode::VnmulD,
+    Opcode::VabsD,
+    Opcode::VnegD,
+    Opcode::VsqrtD,
+    Opcode::VmovD,
+    Opcode::VmovImmD,
+    Opcode::VcmpS,
+    Opcode::VcmpD,
+    Opcode::VcmpzS,
+    Opcode::VcmpzD,
+    Opcode::VcvtSToInt,
+    Opcode::VcvtIntToS,
+    Opcode::VcvtDToS,
+    Opcode::VcvtSToD,
+    Opcode::VcvtDToInt,
+    Opcode::VcvtIntToD,
+    Opcode::VldrS,
+    Opcode::VstrS,
+    Opcode::VldrD,
+    Opcode::VstrD,
+    Opcode::VldmS,
+    Opcode::VstmS,
+    Opcode::VldmD,
+    Opcode::VstmD,
+};
+
+constexpr Opcode FUSED_OPS[] = {
+    Opcode::FusedSubsBcc,
+    Opcode::FusedSubsRegBcc,
+    Opcode::FusedCmpBcc,
+    Opcode::FusedCmpRegBcc,
+    Opcode::ThumbFusedSubsBcc,
+    Opcode::ThumbFusedCmpBcc,
+    Opcode::ThumbFusedCmpRegBcc,
+    Opcode::FusedTstBcc,
+    Opcode::FusedTstRegBcc,
+    Opcode::FusedTeqBcc,
+    Opcode::FusedTeqRegBcc,
+    Opcode::ThumbFusedTstBcc,
+    Opcode::FusedAddCmpBcc,
+    Opcode::ThumbUnrolledSubsLoop,
+    Opcode::ArmUnrolledSubsLoop,
+    Opcode::ThumbUnrolledCmpLoop,
+};
+
+bool IsOneOf(Opcode op, const Opcode* list, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        if (list[i] == op) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool IsThumbOp(Opcode op) {
     for (Opcode t : THUMB_OPS) {
         if (t == op) {
@@ -264,6 +347,7 @@ int main(int argc, char** argv) {
     std::vector<u8*> table(1u << 20, nullptr);
     auto block = std::make_unique<BasicBlock>();
 
+    const bool finite = std::getenv("FI_FINITE") != nullptr;
     for (u32 it = 0; it < iterations; ++it) {
         g_arena.assign(ARENA_PAGES * PAGE_BYTES + PAGE_BYTES, 0);
         for (auto& b : g_arena) {
@@ -294,6 +378,18 @@ int main(int argc, char** argv) {
             st.lazy_flags.result = R(rng);
             st.lazy_flags.operand1 = R(rng);
             st.lazy_flags.operand2 = R(rng);
+        }
+        {
+            static constexpr u32 fp[] = {0, 0x80000000, 0x7F800000, 0xFF800000, 0x7FC00000, 0x3F800000,
+                                         0xBF800000, 0x7FC00000, 0x40490FDB, 0x00000001, 0x4F000000};
+            for (auto& v : st.vfp_regs) {
+                v = rng() % 3 == 0 ? fp[rng() % std::size(fp)] : R(rng);
+                if (finite) {
+                    // Numbers only (no infinity or NaN, whose sign the compilers do differently)
+                    v = (R(rng) & 0x807FFFFFu) | ((0x7Cu + rng() % 8u) << 23);
+                }
+            }
+            st.fpscr = R(rng);
         }
         st.cpsr_other = 0x10;
         st.thumb_mode = false;
@@ -330,6 +426,18 @@ int main(int argc, char** argv) {
                 d.opcode = (blk->flags & BLOCK_FLAG_THUMB) || rng() % 8 == 0
                                ? THUMB_OPS[rng() % std::size(THUMB_OPS)]
                                : OPS[rng() % std::size(OPS)];
+                if (rng() % 5 == 0) {
+                    d.opcode = rng() % 2 ? VFP_OPS[rng() % std::size(VFP_OPS)]
+                                         : FUSED_OPS[rng() % std::size(FUSED_OPS)];
+                }
+                if (const char* only = std::getenv("FI_VFP_ONLY")) {
+                    d.opcode = VFP_OPS[std::atoi(only) % std::size(VFP_OPS)];
+                }
+                if (const char* only = std::getenv("FI_FUSED_ONLY")) {
+                    d.opcode = FUSED_OPS[std::atoi(only) % std::size(FUSED_OPS)];
+                }
+                const bool is_vfp = IsOneOf(d.opcode, VFP_OPS, std::size(VFP_OPS));
+                const bool is_fused = IsOneOf(d.opcode, FUSED_OPS, std::size(FUSED_OPS));
                 d.cond = rng() % 3 == 0 ? static_cast<u8>(rng() % 15) : 0xE;
                 d.rd = static_cast<u8>(rng() % 10); // not the registers the branches use
                 d.dp.rn = static_cast<u8>(rng() % 10);
@@ -341,6 +449,72 @@ int main(int argc, char** argv) {
                 d.dp.flags = static_cast<u8>(rng() % 4);
                 d.inst_size = 4;
                 d.ticks = static_cast<u8>(1 + rng() % 4);
+                if (is_vfp) {
+                    d.inst_size = 4;
+                    d.vfp.sd = static_cast<u8>(rng() % 16);
+                    d.vfp.sn = static_cast<u8>(rng() % 16);
+                    d.vfp.sm = static_cast<u8>(rng() % 16);
+                    d.vfp.rt = static_cast<u8>(rng() % 10);
+                    d.vfp.rt2 = static_cast<u8>(rng() % 10);
+                    d.vfp.rn = static_cast<u8>(rng() % 10);
+                    d.vfp.flags = static_cast<u8>(rng() % 2);
+                    d.vfp.offset = static_cast<s16>(4 * (static_cast<int>(rng() % 500) - 250));
+                    switch (d.opcode) {
+                    case Opcode::Vmrs:
+                        if (rng() % 3 == 0) {
+                            d.vfp.rt = 15;
+                        }
+                        break;
+                    case Opcode::VmovImmS:
+                    case Opcode::VmovImmD:
+                        d.vimm.sd = static_cast<u8>(rng() % 16);
+                        d.vimm.lo = R(rng);
+                        d.vimm.hi = R(rng);
+                        break;
+                    case Opcode::VldmS:
+                    case Opcode::VstmS:
+                    case Opcode::VldmD:
+                    case Opcode::VstmD:
+                        d.vfp.sd = static_cast<u8>(rng() % 8);
+                        d.vfp.sn = static_cast<u8>(1 + rng() % 8);
+                        d.vfp.flags = static_cast<u8>(rng() % 4);
+                        break;
+                    default:
+                        break;
+                    }
+                    blk->instructions[i] = d;
+                    pc += 4;
+                    continue;
+                }
+                if (is_fused) {
+                    d.inst_size = 8;
+                    d.cond = 0xE;
+                    d.rd = static_cast<u8>(rng() % 10);
+                    d.fused.rn = static_cast<u8>(rng() % 10);
+                    d.fused.rm = static_cast<u8>(rng() % 10);
+                    d.fused.branch_cond = static_cast<u8>(rng() % 15);
+                    d.fused.combined_size = static_cast<u8>(rng() % 2 ? 8 : 4);
+                    d.fused.imm = rng() % 3 == 0 ? Interesting(rng) : rng() % 16;
+                    d.fused.branch_target = target();
+                    switch (d.opcode) {
+                    case Opcode::FusedTstBcc:
+                    case Opcode::FusedTeqBcc:
+                        d.fused.rm = rng() % 2 ? 0xFE : 0xFF;
+                        break;
+                    case Opcode::ThumbUnrolledSubsLoop:
+                    case Opcode::ArmUnrolledSubsLoop:
+                        d.fused.imm = rng() % 2 ? 1 : rng() % 8;
+                        if (rng() % 2) {
+                            d.fused.rn = d.rd;
+                        }
+                        break;
+                    default:
+                        break;
+                    }
+                    blk->instructions[i] = d;
+                    pc += 4;
+                    continue;
+                }
                 if (IsThumbOp(d.opcode)) {
                     d.inst_size = 2;
                     if (d.opcode != Opcode::ThumbBCond) {
@@ -573,6 +747,13 @@ int main(int argc, char** argv) {
             DecodedInst end{};
             end.opcode = Opcode::EndBlock;
             blk->instructions[real] = end;
+            if (const char* lim = std::getenv("FI_LIMIT")) {
+                const u32 l = static_cast<u32>(std::atoi(lim));
+                if (k == static_cast<u32>(std::getenv("FI_LIMIT_BLOCK") ? std::atoi(std::getenv("FI_LIMIT_BLOCK")) : 0) && l < real) { // only the first l instructions of block 0 (a debugging aid)
+                    real = l;
+                    blk->instructions[real] = end;
+                }
+            }
             blk->inst_count = static_cast<u16>(real);
             blk->end_pc = pc;
         }
@@ -604,7 +785,11 @@ int main(int argc, char** argv) {
 
         u64 executed = 0;
         u64 h = 1469598103934665603ull;
+        const auto vfp0 = st.vfp_regs;
         for (u32 run = 0; run < 3; ++run) {
+            if (finite) {
+                st.vfp_regs = vfp0; // the numbers grow with every run: start each from the same ones
+            }
             executed = AsmTestAccess::Run(interp, block0);
             if (trace) {
                 st.lazy_flags.Materialize();
@@ -634,6 +819,14 @@ int main(int argc, char** argv) {
         st.lazy_flags.Materialize();
         h = Fnv(h, &st.lazy_flags.nzcv, 4);
         h = Fnv(h, &st.thumb_mode, 1);
+        h = Fnv(h, st.vfp_regs.data(), sizeof(st.vfp_regs));
+        h = Fnv(h, &st.fpscr, 4);
+        if (std::getenv("FI_DUMP") && it == static_cast<u32>(std::atoi(std::getenv("FI_DUMP")))) {
+            for (int i = 0; i < 32; ++i) {
+                std::printf("%08x ", st.vfp_regs[i]);
+            }
+            std::printf("\n");
+        }
         h = Fnv(h, &executed, 8);
         h = Fnv(h, g_arena.data(), g_arena.size());
         // What the chaining left in the blocks: how often each ran, and where it chains to
