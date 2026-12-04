@@ -87,6 +87,8 @@
 #define FI_CTX_EXCL 24
 #define FI_CTX_SWI 32
 #define FI_CTX_SELF 40
+#define FI_CTX_PROF 48
+#define FI_CTX_PREV 56
 // ExclusiveReservation (fastinterp.h)
 #define FI_EX_ADDR 0
 #define FI_EX_VALUE 8
@@ -379,3 +381,4 @@
 #define FI_OP_PcSetup 278
 /// The jump table covers opcodes 0..FI_OP_MAX; anything above leaves the assembly core.
 #define FI_OP_MAX 278
+#define FI_OP_COUNT 279

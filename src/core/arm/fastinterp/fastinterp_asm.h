@@ -57,11 +57,14 @@ struct AsmCtx {
     void* excl;        ///< The exclusive monitor (ExclusiveReservation) of the interpreter
     void (*swi)(AsmCtx* ctx, u32 svc_num, u32 ticks); ///< Calls the kernel for an SVC
     void* self;        ///< The interpreter, for the SVC trampoline
+    u32* prof;         ///< FASTINTERP_PROFILE: counts of (previous opcode, opcode) pairs
+    u32 prev;          ///< FASTINTERP_PROFILE: the previous opcode
 };
 static_assert(offsetof(AsmCtx, block) == FI_CTX_BLOCK && offsetof(AsmCtx, chain_count) == FI_CTX_CHAIN &&
               offsetof(AsmCtx, exit) == FI_CTX_EXIT && offsetof(AsmCtx, executed) == FI_CTX_EXECUTED &&
               offsetof(AsmCtx, excl) == FI_CTX_EXCL && offsetof(AsmCtx, swi) == FI_CTX_SWI &&
-              offsetof(AsmCtx, self) == FI_CTX_SELF);
+              offsetof(AsmCtx, self) == FI_CTX_SELF && offsetof(AsmCtx, prof) == FI_CTX_PROF &&
+              offsetof(AsmCtx, prev) == FI_CTX_PREV);
 static_assert(offsetof(InterpreterState, cp15_thread_uprw) == FI_ST_UPRW &&
               offsetof(InterpreterState, cp15_thread_uro) == FI_ST_URO &&
               offsetof(InterpreterState, thumb_mode) == FI_ST_THUMB &&

@@ -44,20 +44,27 @@
 // Goes to the handler of the instruction at x20, or out when there is none.
 .macro DISPATCH
     ldrh w9, [x20, #FI_DI_OPCODE]
-    cmp w9, #FI_OP_MAX
-    b.hi L(bail)
-    adr x10, L(jtab)
-    ldr w11, [x10, x9, lsl #2]
-    add x10, x10, w11, sxtw
+#ifdef FASTINTERP_PROFILE
+    // Counts the pair (previous opcode, this one); the table is in the context
+    ldr x12, [x25, #FI_CTX_PROF]
+    ldr w13, [x25, #FI_CTX_PREV]
+    str w9, [x25, #FI_CTX_PREV]
+    mov w14, #FI_OP_COUNT
+    madd w13, w13, w14, w9
+    ldr w14, [x12, x13, lsl #2]
+    add w14, w14, #1
+    str w14, [x12, x13, lsl #2]
+#endif
+    ldr w11, [x28, x9, lsl #2]      // x28 = the jump table; every opcode has an entry
+    add x10, x28, w11, sxtw
     br x10
 .endm
 
 // The instruction is done: its ticks and size are added, and on to the next.
 .macro ADVANCE
-    ldrb w9, [x20, #FI_DI_TICKS]
-    add w22, w22, w9
-    ldrb w9, [x20, #FI_DI_INST_SIZE]
-    add w21, w21, w9
+    ldrh w9, [x20, #FI_DI_INST_SIZE]    // the size in the low byte, the ticks in the next
+    add w21, w21, w9, uxtb
+    add w22, w22, w9, lsr #8
     add x20, x20, #FI_DI_SIZEOF
     DISPATCH
 .endm
@@ -631,6 +638,8 @@ SYM(fastinterp_asm_run):
     stp x23, x24, [sp, #48]
     stp x25, x26, [sp, #64]
     str x27, [sp, #80]
+    str x28, [sp, #88]
+    adr x28, L(jtab)
     mov x19, x0
     mov x25, x1
     mov x20, x2
@@ -655,6 +664,7 @@ L(exit):
     ldp x23, x24, [sp, #48]
     ldp x25, x26, [sp, #64]
     ldr x27, [sp, #80]
+    ldr x28, [sp, #88]
     ldp x29, x30, [sp], #112
     ret
 

@@ -75,6 +75,18 @@ handlers as the exact instruction (inline asm on arm64). Left to the compiler, `
 may not be fused and the commutative operations may swap their operands, which changes the sign or
 payload of a NaN, so the interpreter's results would depend on the compiler.
 
+## Profiling
+
+Configure with `-DFASTINTERP_PROFILE=ON` and the interpreter logs every 10 seconds (Core.ARM11):
+how many guest instructions ran in assembly, how many the assembly handed to the C++ handlers
+(`bail`, with the opcodes that do it most), the most frequent opcodes and the most frequent
+*pairs* of consecutive opcodes. The pairs say which fusions (superinstructions) would remove the
+most dispatches; the bails say which slow paths to bring into assembly. It costs speed, so it is
+off by default; compare speed only between builds without it.
+
+Dispatch is four instructions: the opcode, the table entry (x28 holds the table), the address,
+`br`; ADVANCE adds the size and the ticks from one halfword load.
+
 ## Not measured yet
 
 This was developed and tested without an arm64 device, and the iOS build of the assembly (the

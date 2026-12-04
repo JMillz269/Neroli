@@ -35,7 +35,7 @@ COMMON="-std=c++20 ${FI_OPT:--O1} -static $INC -DFMT_HEADER_ONLY -DENABLE_SOFTWA
 SRC="$HERE/interp_integration_test.cpp $HERE/../fastinterp.cpp $HERE/../fastinterp_decode.cpp
      $ROOT/src/video_core/renderer_metal/tests/log_stub.cpp"
 $CXX $COMMON $SRC -o "$OUT/plain"
-$CXX $COMMON -DFASTINTERP_USE_ASM=1 $SRC "$HERE/../fastinterp_arm64.S" -o "$OUT/asm"
+$CXX $COMMON -DFASTINTERP_USE_ASM=1 $FI_EXTRA $SRC "$HERE/../fastinterp_arm64.S" -o "$OUT/asm"
 $RUN "$OUT/plain" "$@" > "$OUT/plain.txt"
 $RUN "$OUT/asm" "$@" > "$OUT/asm.txt"
 if diff -q "$OUT/plain.txt" "$OUT/asm.txt" > /dev/null; then

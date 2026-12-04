@@ -5,6 +5,7 @@
 #pragma once
 
 #include <memory>
+#include <vector>
 #include "core/arm/arm_interface.h"
 #include "core/arm/fastinterp/fastinterp_cache.h"
 #include "core/arm/fastinterp/fastinterp_types.h"
@@ -136,6 +137,18 @@ private:
     std::unique_ptr<Kernel::SVCContext> svc_context_;
 
     bool halted_{false};
+
+#ifdef FASTINTERP_PROFILE
+    // Where the time goes (build with -DFASTINTERP_PROFILE=ON): how often each pair of
+    // consecutive opcodes runs, and which opcodes the assembly hands to the C++ handlers.
+    // Logged every few seconds (see ProfileReport).
+    std::vector<u32> prof_pairs_;
+    std::vector<u64> prof_bails_;
+    u32 prof_prev_ = 0;
+    u64 prof_calls_ = 0;
+    s64 prof_last_ns_ = 0;
+    void ProfileReport();
+#endif
 
     FusionStats fusion_stats_;
 

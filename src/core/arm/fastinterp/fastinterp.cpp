@@ -2,7 +2,9 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -29,6 +31,83 @@ static u8* empty_page_table[1 << (32 - FASTINTERP_PAGE_BITS)];
 #error "FastInterp is written for arm64 hosts (CMake builds it only there)"
 #endif
 #include "core/arm/fastinterp/fastinterp_arm64.inc"
+
+#ifdef FASTINTERP_PROFILE
+namespace {
+constexpr size_t OPCODE_COUNT = static_cast<size_t>(Opcode::OpcodeCount);
+const char* const OPCODE_NAMES[] = {
+#include "core/arm/fastinterp/fastinterp_asm_names.inc"
+};
+static_assert(sizeof(OPCODE_NAMES) / sizeof(OPCODE_NAMES[0]) == OPCODE_COUNT);
+} // namespace
+
+void ARM_FastInterp::ProfileReport() {
+    const s64 now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count();
+    if (prof_last_ns_ == 0) {
+        prof_last_ns_ = now;
+    }
+    if (now - prof_last_ns_ < 10'000'000'000) {
+        return;
+    }
+    prof_last_ns_ = now;
+    std::vector<u64> per_op(OPCODE_COUNT, 0);
+    std::vector<std::pair<u64, size_t>> pairs;
+    u64 total = 0;
+    for (size_t p = 0; p < OPCODE_COUNT; ++p) {
+        for (size_t o = 0; o < OPCODE_COUNT; ++o) {
+            const u64 n = prof_pairs_[p * OPCODE_COUNT + o];
+            per_op[o] += n;
+            total += n;
+            if (n != 0) {
+                pairs.emplace_back(n, p * OPCODE_COUNT + o);
+            }
+        }
+    }
+    u64 bails = 0;
+    for (u64 b : prof_bails_) {
+        bails += b;
+    }
+    if (total == 0) {
+        return;
+    }
+    std::vector<std::pair<u64, size_t>> ops;
+    std::vector<std::pair<u64, size_t>> bail_ops;
+    for (size_t o = 0; o < OPCODE_COUNT; ++o) {
+        if (per_op[o]) {
+            ops.emplace_back(per_op[o], o);
+        }
+        if (prof_bails_[o]) {
+            bail_ops.emplace_back(prof_bails_[o], o);
+        }
+    }
+    auto top = [](auto& v, size_t n) {
+        std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.first > b.first; });
+        if (v.size() > n) {
+            v.resize(n);
+        }
+    };
+    top(ops, 12);
+    top(bail_ops, 12);
+    top(pairs, 16);
+    LOG_INFO(Core_ARM11, "FastInterp profile (10 s): {} instructions in assembly, {} handed to C++ ({:.3f}%)",
+             total, bails, 100.0 * static_cast<double>(bails) / static_cast<double>(total));
+    for (auto& [n, o] : ops) {
+        LOG_INFO(Core_ARM11, "  op   {:>16} {:5.1f}%", OPCODE_NAMES[o],
+                 100.0 * static_cast<double>(n) / static_cast<double>(total));
+    }
+    for (auto& [n, o] : bail_ops) {
+        LOG_INFO(Core_ARM11, "  bail {:>16} {:>10}", OPCODE_NAMES[o], n);
+    }
+    for (auto& [n, k] : pairs) {
+        LOG_INFO(Core_ARM11, "  pair {:>16} -> {:<16} {:5.2f}%", OPCODE_NAMES[k / OPCODE_COUNT],
+                 OPCODE_NAMES[k % OPCODE_COUNT], 100.0 * static_cast<double>(n) / static_cast<double>(total));
+    }
+    std::fill(prof_pairs_.begin(), prof_pairs_.end(), 0);
+    std::fill(prof_bails_.begin(), prof_bails_.end(), 0);
+}
+#endif
 
 ARM_FastInterp::ARM_FastInterp(Core::System& system, Memory::MemorySystem& memory, u32 id,
                                std::shared_ptr<Core::Timing::Timer> timer)
@@ -864,8 +943,28 @@ asm_run : {
         c->executed = 0;
         self->svc_context_->CallSVC(svc_num);
     };
-    AsmCtx ctx{block, chain_count, 0, static_cast<u32>(executed), 0, &exclusive_, swi_fn, this};
+    AsmCtx ctx{block, chain_count, 0, static_cast<u32>(executed), 0, &exclusive_, swi_fn, this,
+               nullptr, 0};
+#ifdef FASTINTERP_PROFILE
+    if (prof_pairs_.empty()) {
+        prof_pairs_.assign(OPCODE_COUNT * OPCODE_COUNT, 0);
+        prof_bails_.assign(OPCODE_COUNT, 0);
+    }
+    ctx.prof = prof_pairs_.data();
+    ctx.prev = prof_prev_;
+#endif
     const AsmResult r = fastinterp_asm_run(&state_, &ctx, inst, local_pc, COND_LUT.data());
+#ifdef FASTINTERP_PROFILE
+    if (r.inst != nullptr) {
+        prof_bails_[static_cast<size_t>(r.inst->opcode)]++; // the C++ handler runs this one
+        prof_prev_ = static_cast<u32>(r.inst->opcode);
+    } else {
+        prof_prev_ = ctx.prev;
+    }
+    if ((++prof_calls_ & 0xFFF) == 0) {
+        ProfileReport();
+    }
+#endif
     block = ctx.block;
     chain_count = ctx.chain_count;
     local_pc = r.pc;

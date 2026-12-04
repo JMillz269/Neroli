@@ -587,6 +587,14 @@ if (NOT MSVC AND "arm64" IN_LIST ARCHITECTURE)
     target_sources(citra_core PRIVATE arm/fastinterp/fastinterp_arm64.S)
     set_source_files_properties(arm/fastinterp/fastinterp_arm64.S PROPERTIES LANGUAGE ASM)
     target_compile_definitions(citra_core PRIVATE FASTINTERP_USE_ASM=1)
+
+    # Logs every 10 seconds which opcodes (and pairs of consecutive ones) run most and which ones the
+    # assembly hands to the C++ handlers: where the interpreter's time goes. Costs speed; off by default.
+    option(FASTINTERP_PROFILE "Log FastInterp's opcode profile" OFF)
+    if (FASTINTERP_PROFILE)
+        target_compile_definitions(citra_core PRIVATE FASTINTERP_PROFILE=1)
+        set_source_files_properties(arm/fastinterp/fastinterp_arm64.S PROPERTIES COMPILE_DEFINITIONS FASTINTERP_PROFILE=1)
+    endif()
 endif()
 
 if (CITRA_USE_PRECOMPILED_HEADERS)
