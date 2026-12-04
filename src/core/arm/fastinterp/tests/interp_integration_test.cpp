@@ -154,6 +154,12 @@ constexpr Opcode OPS[] = {
     Opcode::Ldr, Opcode::LdrB, Opcode::LdrH, Opcode::LdrSB, Opcode::LdrSH, Opcode::Str,
     Opcode::StrB, Opcode::StrH, Opcode::LdrLit, Opcode::Ldrd, Opcode::Strd, Opcode::Ldm,
     Opcode::Stm,
+    // Multiply, extension, reversal, bit fields
+    Opcode::Mul, Opcode::MulS, Opcode::Mla, Opcode::MlaS, Opcode::Umull, Opcode::UmullS,
+    Opcode::Smull, Opcode::SmullS, Opcode::Umlal, Opcode::UmlalS, Opcode::Smlal, Opcode::SmlalS,
+    Opcode::Sxtb, Opcode::Sxth, Opcode::Uxtb, Opcode::Uxth, Opcode::Sxtab, Opcode::Sxtah,
+    Opcode::Uxtab, Opcode::Uxtah, Opcode::Clz, Opcode::Rev, Opcode::Rev16, Opcode::Revsh,
+    Opcode::Rbit, Opcode::Movt, Opcode::Bfc, Opcode::Bfi, Opcode::Ubfx, Opcode::Sbfx,
 };
 
 u32 R(std::mt19937& rng) {
@@ -288,6 +294,53 @@ int main(int argc, char** argv) {
                     d.ls.offset = static_cast<s32>(rng() % 3 == 0 ? static_cast<s32>(rng() % 4096) - 2048
                                                                   : static_cast<s32>(rng() % 64) - 32);
                     break;
+                case Opcode::Mul:
+                case Opcode::MulS:
+                case Opcode::Mla:
+                case Opcode::MlaS:
+                case Opcode::Umull:
+                case Opcode::UmullS:
+                case Opcode::Smull:
+                case Opcode::SmullS:
+                case Opcode::Umlal:
+                case Opcode::UmlalS:
+                case Opcode::Smlal:
+                case Opcode::SmlalS:
+                    d.mul.rn = static_cast<u8>(rng() % 10);
+                    d.mul.rm = static_cast<u8>(rng() % 10);
+                    d.mul.rs = static_cast<u8>(rng() % 10);
+                    d.mul.rdhi = static_cast<u8>(rng() % 10);
+                    break;
+                case Opcode::Sxtb:
+                case Opcode::Sxth:
+                case Opcode::Uxtb:
+                case Opcode::Uxth:
+                case Opcode::Sxtab:
+                case Opcode::Sxtah:
+                case Opcode::Uxtab:
+                case Opcode::Uxtah:
+                    d.dp.rm = static_cast<u8>(rng() % 10);
+                    d.dp.shift_imm = static_cast<u8>(8 * (rng() % 4));
+                    break;
+                case Opcode::Clz:
+                case Opcode::Rev:
+                case Opcode::Rev16:
+                case Opcode::Revsh:
+                case Opcode::Rbit:
+                    d.dp.rm = static_cast<u8>(rng() % 10);
+                    break;
+                case Opcode::Movt:
+                    d.dp.imm = rng() % 0x10000;
+                    break;
+                case Opcode::Bfc:
+                case Opcode::Bfi:
+                case Opcode::Ubfx:
+                case Opcode::Sbfx: {
+                    const u32 lsb = rng() % 32;
+                    d.dp.imm = lsb;
+                    d.dp.shift_imm = static_cast<u8>(1 + rng() % (32 - lsb));
+                    break;
+                }
                 case Opcode::LdrLit:
                     d.ls.offset = static_cast<s32>(rng() % 12 == 0
                                                        ? R(rng)

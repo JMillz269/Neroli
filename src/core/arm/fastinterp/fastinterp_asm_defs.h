@@ -21,6 +21,10 @@
 #define FI_DP_FLAGS 9
 #define FI_DP_IMM 12
 #define FI_LS_RN 4
+#define FI_MUL_RN 4
+#define FI_MUL_RM 5
+#define FI_MUL_RS 6
+#define FI_MUL_RDHI 7
 #define FI_LS_RM 5
 #define FI_LS_MODE 6
 #define FI_LS_SHIFT_TYPE 7

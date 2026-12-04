@@ -498,6 +498,113 @@ LP\name:
     ADVANCE
 .endm
 
+// Multiply. kind: 0 Mul, 1 Mla, 2 Umull, 3 Smull, 4 Umlal, 5 Smlal. With `sflag` N and Z come from
+// the result (the whole 64 bits of a long one), C and V stay as they were.
+.macro MULOP name, kind, sflag
+LP\name:
+    COND_CHECK L(cond_fail)
+.if \sflag
+    LOAD_FLAGS
+.endif
+    ldrb w13, [x20, #FI_MUL_RM]
+    ldr w13, [x19, x13, lsl #2]
+    ldrb w14, [x20, #FI_MUL_RS]
+    ldr w14, [x19, x14, lsl #2]
+.if \kind == 0
+    mul w12, w13, w14
+.elseif \kind == 1
+    ldrb w15, [x20, #FI_MUL_RN]
+    ldr w15, [x19, x15, lsl #2]
+    madd w12, w13, w14, w15
+.elseif \kind == 2
+    umull x12, w13, w14
+.elseif \kind == 3
+    smull x12, w13, w14
+.else
+    ldrb w15, [x20, #FI_DI_RD]
+    ldr w16, [x19, x15, lsl #2]
+    ldrb w15, [x20, #FI_MUL_RDHI]
+    ldr w15, [x19, x15, lsl #2]
+    orr x16, x16, x15, lsl #32
+.if \kind == 4
+    umaddl x12, w13, w14, x16
+.else
+    smaddl x12, w13, w14, x16
+.endif
+.endif
+.if \sflag
+.if \kind >= 2
+    tst x12, x12
+.else
+    tst w12, w12
+.endif
+    mrs x9, nzcv
+    and w9, w9, #0xC0000000
+    and w10, w17, #0x30000000
+    orr w9, w9, w10
+    str w9, [x19, #FI_ST_NZCV]
+.endif
+    ldrb w15, [x20, #FI_DI_RD]
+    str w12, [x19, x15, lsl #2]
+.if \kind >= 2
+    lsr x13, x12, #32
+    ldrb w15, [x20, #FI_MUL_RDHI]
+    str w13, [x19, x15, lsl #2]
+.endif
+    ADVANCE
+.endm
+
+// rd = op(Rm rotated by the shift field), `acc`: Rn is added.
+//   kind: 0 Sxtb, 1 Sxth, 2 Uxtb, 3 Uxth
+.macro EXTEND name, kind, acc
+LP\name:
+    COND_CHECK L(cond_fail)
+    ldrb w13, [x20, #FI_DP_RM]
+    ldr w13, [x19, x13, lsl #2]
+    ldrb w14, [x20, #FI_DP_SHIFT_IMM]
+    ror w13, w13, w14
+.if \kind == 0
+    sxtb w12, w13
+.elseif \kind == 1
+    sxth w12, w13
+.elseif \kind == 2
+    uxtb w12, w13
+.else
+    uxth w12, w13
+.endif
+.if \acc
+    ldrb w15, [x20, #FI_DP_RN]
+    ldr w15, [x19, x15, lsl #2]
+    add w12, w12, w15
+.endif
+    ldrb w15, [x20, #FI_DI_RD]
+    str w12, [x19, x15, lsl #2]
+    ADVANCE
+.endm
+
+// rd = op(Rm): the one-operand instructions.  kind: 0 Clz, 1 Rev, 2 Rev16, 3 Revsh, 4 Rbit
+.macro UNARY name, kind
+LP\name:
+    COND_CHECK L(cond_fail)
+    ldrb w13, [x20, #FI_DP_RM]
+    ldr w13, [x19, x13, lsl #2]
+.if \kind == 0
+    clz w12, w13
+.elseif \kind == 1
+    rev w12, w13
+.elseif \kind == 2
+    rev16 w12, w13
+.elseif \kind == 3
+    rev16 w12, w13
+    sxth w12, w12
+.else
+    rbit w12, w13
+.endif
+    ldrb w15, [x20, #FI_DI_RD]
+    str w12, [x19, x15, lsl #2]
+    ADVANCE
+.endm
+
 // w13 = the address of a load/store with an immediate offset, x15 = the page it is in, x13 = the
 // offset in the page. A page without a direct pointer is left to the C++ handler.
 .macro MEM_ADDR
@@ -779,6 +886,108 @@ L(h_Stm):
     b 32b
 33:
     BLOCK_WRITEBACK
+    ADVANCE
+
+    MULOP h_Mul, 0, 0
+    MULOP h_MulS, 0, 1
+    MULOP h_Mla, 1, 0
+    MULOP h_MlaS, 1, 1
+    MULOP h_Umull, 2, 0
+    MULOP h_UmullS, 2, 1
+    MULOP h_Smull, 3, 0
+    MULOP h_SmullS, 3, 1
+    MULOP h_Umlal, 4, 0
+    MULOP h_UmlalS, 4, 1
+    MULOP h_Smlal, 5, 0
+    MULOP h_SmlalS, 5, 1
+
+    EXTEND h_Sxtb, 0, 0
+    EXTEND h_Sxth, 1, 0
+    EXTEND h_Uxtb, 2, 0
+    EXTEND h_Uxth, 3, 0
+    EXTEND h_Sxtab, 0, 1
+    EXTEND h_Sxtah, 1, 1
+    EXTEND h_Uxtab, 2, 1
+    EXTEND h_Uxtah, 3, 1
+
+    UNARY h_Clz, 0
+    UNARY h_Rev, 1
+    UNARY h_Rev16, 2
+    UNARY h_Revsh, 3
+    UNARY h_Rbit, 4
+
+L(h_Movt):
+    COND_CHECK L(cond_fail)
+    ldrb w14, [x20, #FI_DI_RD]
+    ldr w12, [x19, x14, lsl #2]
+    ldr w13, [x20, #FI_DP_IMM]
+    bfi w12, w13, #16, #16      // the top half is replaced
+    str w12, [x19, x14, lsl #2]
+    ADVANCE
+
+// Bit fields: lsb in the immediate, width (1-32) in the shift field.
+.macro FIELD_MASK                 // w10 = mask of the field, in place
+    ldr w13, [x20, #FI_DP_IMM]
+    ldrb w14, [x20, #FI_DP_SHIFT_IMM]
+    mov w10, #-1
+    mov w15, #32
+    sub w15, w15, w14
+    lsr w10, w10, w15
+    lsl w10, w10, w13
+.endm
+
+L(h_Bfc):
+    COND_CHECK L(cond_fail)
+    FIELD_MASK
+    ldrb w14, [x20, #FI_DI_RD]
+    ldr w12, [x19, x14, lsl #2]
+    bic w12, w12, w10
+    str w12, [x19, x14, lsl #2]
+    ADVANCE
+
+L(h_Bfi):
+    COND_CHECK L(cond_fail)
+    FIELD_MASK
+    ldrb w15, [x20, #FI_DP_RN]
+    ldr w16, [x19, x15, lsl #2]
+    lsl w16, w16, w13
+    and w16, w16, w10
+    ldrb w14, [x20, #FI_DI_RD]
+    ldr w12, [x19, x14, lsl #2]
+    bic w12, w12, w10
+    orr w12, w12, w16
+    str w12, [x19, x14, lsl #2]
+    ADVANCE
+
+L(h_Ubfx):
+    COND_CHECK L(cond_fail)
+    ldr w13, [x20, #FI_DP_IMM]
+    ldrb w14, [x20, #FI_DP_SHIFT_IMM]
+    ldrb w15, [x20, #FI_DP_RN]
+    ldr w12, [x19, x15, lsl #2]
+    lsr w12, w12, w13
+    mov w10, #-1
+    mov w15, #32
+    sub w15, w15, w14
+    lsr w10, w10, w15
+    and w12, w12, w10
+    ldrb w14, [x20, #FI_DI_RD]
+    str w12, [x19, x14, lsl #2]
+    ADVANCE
+
+L(h_Sbfx):
+    COND_CHECK L(cond_fail)
+    ldr w13, [x20, #FI_DP_IMM]
+    ldrb w14, [x20, #FI_DP_SHIFT_IMM]
+    ldrb w15, [x20, #FI_DP_RN]
+    ldr w12, [x19, x15, lsl #2]
+    lsr w12, w12, w13
+    mov w15, #32
+    sub w15, w15, w14           // 32 - width
+    lsl w12, w12, w15           // the field at the top, then back with the sign
+    asr w12, w12, w15
+    ldrb w14, [x20, #FI_DI_RD]
+    str w12, [x19, x14, lsl #2]
     ADVANCE
 
 L(h_LdrImm):
