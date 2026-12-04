@@ -1,5 +1,6 @@
 # CircleCI pipeline for the native iOS app (SwiftUI frontend + Metal renderer).
 #
+#
 # It mirrors .github/workflows/ios.yml so it can replace GitHub's macOS runners when those are
 # busy:
 #   * msl-validation: generates the Metal shaders the renderer can emit and compiles every one of
