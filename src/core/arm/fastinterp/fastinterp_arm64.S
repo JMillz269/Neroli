@@ -2088,6 +2088,420 @@ L(h_ThumbUnrolledCmpLoop):
     FUSED_LOG h_FusedTeqRegBcc, eor, 0
     FUSED_LOG h_ThumbFusedTstBcc, and, 0
 
+
+// ---------------------------------------------------------------------------------------------
+// Saturating arithmetic (the Q flag is bit 27 of cpsr_other), packing, SEL, USAD8, 16-bit
+// multiplies, and the parallel add / subtract (GE flags: bits 19-16 of cpsr_other).
+// ---------------------------------------------------------------------------------------------
+
+// w16 != 0: the Q flag is set
+.macro SET_Q_IF_W16
+    cbz w16, 77f
+    ldr w9, [x19, #FI_ST_CPSR_OTHER]
+    orr w9, w9, #0x08000000
+    str w9, [x19, #FI_ST_CPSR_OTHER]
+77:
+.endm
+
+// QADD, QSUB, QDADD, QDSUB (Rd = Rm op Rn). kind: 0 add, 1 sub, 2 double and add, 3 double and sub
+.macro QARITH name, kind
+LP\name:
+    COND_CHECK L(cond_fail)
+    ldrb w13, [x20, #FI_DP_RM]
+    ldr w13, [x19, x13, lsl #2]
+    ldrb w14, [x20, #FI_DP_RN]
+    ldr w14, [x19, x14, lsl #2]
+    mov w16, #0
+.if \kind >= 2
+    adds w15, w14, w14
+    mov w9, #0x7FFFFFFF
+    eor w9, w9, w14, asr #31
+    csel w14, w9, w15, vs
+    cset w16, vs
+.endif
+.if \kind == 0 || \kind == 2
+    adds w12, w13, w14
+.else
+    subs w12, w13, w14
+.endif
+    mov w9, #0x7FFFFFFF
+    eor w9, w9, w13, asr #31
+    csel w12, w9, w12, vs
+    cset w10, vs
+    orr w16, w16, w10
+    ldrb w15, [x20, #FI_DI_RD]
+    str w12, [x19, x15, lsl #2]
+    SET_Q_IF_W16
+    ADVANCE
+.endm
+
+// The shifted Rm of SSAT / USAT (LSL, or ASR where #0 is #31): w13
+.macro SAT_SHIFTED
+    ldrb w13, [x20, #FI_DP_RM]
+    ldr w13, [x19, x13, lsl #2]
+    ldrb w14, [x20, #FI_DP_SHIFT_IMM]
+    ldrb w15, [x20, #FI_DP_SHIFT_TYPE]
+    cmp w15, #2
+    b.ne 78f
+    cmp w14, #0
+    mov w9, #31
+    csel w14, w9, w14, eq
+    asr w13, w13, w14
+    b 79f
+78:
+    lsl w13, w13, w14
+79:
+.endm
+
+L(h_Ssat):
+    COND_CHECK L(cond_fail)
+    SAT_SHIFTED
+    ldr w15, [x20, #FI_DP_IMM]
+    sxtw x12, w13
+    sub w9, w15, #1
+    mov x10, #1
+    lsl x10, x10, x9
+    sub x11, x10, #1            // the largest
+    neg x10, x10                // the smallest
+    cmp x12, x11
+    csel x12, x11, x12, gt
+    cset w16, gt
+    cmp x12, x10
+    csel x12, x10, x12, lt
+    cset w9, lt
+    orr w16, w16, w9
+    ldrb w15, [x20, #FI_DI_RD]
+    str w12, [x19, x15, lsl #2]
+    SET_Q_IF_W16
+    ADVANCE
+
+L(h_Usat):
+    COND_CHECK L(cond_fail)
+    SAT_SHIFTED
+    ldr w15, [x20, #FI_DP_IMM]
+    mov w10, #1
+    lsl w10, w10, w15
+    sub w10, w10, #1            // the largest (0 for 0 bits)
+    cmp w13, w10
+    csel w12, w10, w13, hi
+    cset w16, hi
+    cmp w13, #0
+    csel w12, wzr, w12, lt
+    cset w9, lt
+    orr w16, w16, w9
+    ldrb w15, [x20, #FI_DI_RD]
+    str w12, [x19, x15, lsl #2]
+    SET_Q_IF_W16
+    ADVANCE
+
+L(h_Pkhbt):
+    COND_CHECK L(cond_fail)
+    ldrb w13, [x20, #FI_DP_RM]
+    ldr w13, [x19, x13, lsl #2]
+    ldrb w14, [x20, #FI_DP_SHIFT_IMM]
+    lsl w13, w13, w14
+    and w13, w13, #0xFFFF0000
+    ldrb w15, [x20, #FI_DP_RN]
+    ldr w12, [x19, x15, lsl #2]
+    and w12, w12, #0xFFFF
+    orr w12, w12, w13
+    TH_STORE_RD w12
+    ADVANCE
+
+L(h_Pkhtb):
+    COND_CHECK L(cond_fail)
+    ldrb w13, [x20, #FI_DP_RM]
+    ldr w13, [x19, x13, lsl #2]
+    ldrb w14, [x20, #FI_DP_SHIFT_IMM]
+    cmp w14, #0
+    mov w9, #31
+    csel w14, w9, w14, eq
+    asr w13, w13, w14
+    and w13, w13, #0xFFFF
+    ldrb w15, [x20, #FI_DP_RN]
+    ldr w12, [x19, x15, lsl #2]
+    and w12, w12, #0xFFFF0000
+    orr w12, w12, w13
+    TH_STORE_RD w12
+    ADVANCE
+
+L(h_Sel):
+    COND_CHECK L(cond_fail)
+    ldrb w13, [x20, #FI_DP_RN]
+    ldr w13, [x19, x13, lsl #2]
+    ldrb w14, [x20, #FI_DP_RM]
+    ldr w14, [x19, x14, lsl #2]
+    ldr w9, [x19, #FI_ST_CPSR_OTHER]
+    ubfx w9, w9, #16, #4        // GE: one bit per byte, spread to a byte mask
+    mov w10, #0x4081
+    movk w10, #0x20, lsl #16    // 0x00204081
+    mul w9, w9, w10
+    and w9, w9, #0x01010101
+    mov w10, #0xFF
+    mul w9, w9, w10
+    and w12, w13, w9
+    bic w11, w14, w9
+    orr w12, w12, w11
+    TH_STORE_RD w12
+    ADVANCE
+
+// USAD8 / USADA8
+.macro USAD name, acc
+LP\name:
+    COND_CHECK L(cond_fail)
+    ldrb w13, [x20, #FI_DP_RN]
+    ldr w13, [x19, x13, lsl #2]
+    ldrb w14, [x20, #FI_DP_RM]
+    ldr w14, [x19, x14, lsl #2]
+    fmov s0, w13
+    fmov s1, w14
+    uabdl v2.8h, v0.8b, v1.8b
+    addv h2, v2.8h
+    umov w12, v2.h[0]
+.if \acc
+    ldr w15, [x20, #FI_DP_IMM]
+    ldr w15, [x19, x15, lsl #2]
+    add w12, w12, w15
+.endif
+    TH_STORE_RD w12
+    ADVANCE
+.endm
+
+// SXTAB16 / UXTAB16 (Rn == 15: no add)
+.macro EXT16 name, ext
+LP\name:
+    COND_CHECK L(cond_fail)
+    ldrb w13, [x20, #FI_DP_RM]
+    ldr w13, [x19, x13, lsl #2]
+    ldrb w14, [x20, #FI_DP_SHIFT_IMM]
+    ror w13, w13, w14
+    ldrb w14, [x20, #FI_DP_RN]
+    ldr w15, [x19, x14, lsl #2]
+    cmp w14, #15
+    csel w15, wzr, w15, eq
+    \ext w9, w13
+    lsr w10, w13, #16
+    \ext w10, w10
+    and w11, w15, #0xFFFF
+    add w11, w11, w9
+    and w11, w11, #0xFFFF
+    lsr w12, w15, #16
+    add w12, w12, w10
+    and w12, w12, #0xFFFF
+    orr w12, w11, w12, lsl #16
+    TH_STORE_RD w12
+    ADVANCE
+.endm
+
+// The operand halves of a 16-bit multiply: w13 = Rm (x: top or bottom half), w14 = Rs (y)
+.macro MUL_XY_OPS
+    ldrb w13, [x20, #FI_MUL_RM]
+    ldr w13, [x19, x13, lsl #2]
+    ldrb w14, [x20, #FI_MUL_RS]
+    ldr w14, [x19, x14, lsl #2]
+    ldrb w15, [x20, #FI_MUL_FLAGS]
+    tbz w15, #0, 76f
+    asr w13, w13, #16
+    b 75f
+76:
+    sxth w13, w13
+75:
+    tbz w15, #1, 76f
+    asr w14, w14, #16
+    b 75f
+76:
+    sxth w14, w14
+75:
+.endm
+
+L(h_Smulxy):
+    COND_CHECK L(cond_fail)
+    MUL_XY_OPS
+    mul w12, w13, w14
+    TH_STORE_RD w12
+    ADVANCE
+
+L(h_Smlaxy):
+    COND_CHECK L(cond_fail)
+    MUL_XY_OPS
+    mul w12, w13, w14
+    ldrb w15, [x20, #FI_MUL_RN]
+    ldr w15, [x19, x15, lsl #2]
+    adds w12, w12, w15
+    cset w16, vs
+    TH_STORE_RD w12
+    SET_Q_IF_W16
+    ADVANCE
+
+// SMULW / SMLAW: Rm * (the top or bottom half of Rs) >> 16
+.macro MUL_WY_OPS
+    ldrb w13, [x20, #FI_MUL_RM]
+    ldr w13, [x19, x13, lsl #2]
+    ldrb w14, [x20, #FI_MUL_RS]
+    ldr w14, [x19, x14, lsl #2]
+    ldrb w15, [x20, #FI_MUL_FLAGS]
+    tbz w15, #1, 76f
+    asr w14, w14, #16
+    b 75f
+76:
+    sxth w14, w14
+75:
+    smull x12, w13, w14
+    asr x12, x12, #16
+.endm
+
+L(h_Smulwy):
+    COND_CHECK L(cond_fail)
+    MUL_WY_OPS
+    TH_STORE_RD w12
+    ADVANCE
+
+L(h_Smlawy):
+    COND_CHECK L(cond_fail)
+    MUL_WY_OPS
+    ldrb w15, [x20, #FI_MUL_RN]
+    ldr w15, [x19, x15, lsl #2]
+    adds w12, w12, w15
+    cset w16, vs
+    TH_STORE_RD w12
+    SET_Q_IF_W16
+    ADVANCE
+
+L(h_Smlalxy):
+    COND_CHECK L(cond_fail)
+    MUL_XY_OPS
+    smull x12, w13, w14
+    ldrb w15, [x20, #FI_DI_RD]
+    ldr w9, [x19, x15, lsl #2]
+    ldrb w10, [x20, #FI_MUL_RDHI]
+    ldr w10, [x19, x10, lsl #2]
+    orr x9, x9, x10, lsl #32
+    add x12, x12, x9
+    str w12, [x19, x15, lsl #2]
+    lsr x12, x12, #32
+    ldrb w10, [x20, #FI_MUL_RDHI]
+    str w12, [x19, x10, lsl #2]
+    ADVANCE
+
+// The PC as a source: a constant put in r15 for the next instruction (no ticks, no PC change)
+L(h_PcSetup):
+    ldr w9, [x20, #FI_DI_IMM32]
+    str w9, [x19, #60]
+    add x20, x20, #FI_DI_SIZEOF
+    DISPATCH
+
+// Parallel add / subtract that set GE.  op: add or sub, sign: s or u, w: 16 or 8
+.macro PAR_GE name, sign, op, w
+LP\name:
+    COND_CHECK L(cond_fail)
+    ldrb w13, [x20, #FI_DP_RN]
+    ldr w13, [x19, x13, lsl #2]
+    ldrb w14, [x20, #FI_DP_RM]
+    ldr w14, [x19, x14, lsl #2]
+    fmov s0, w13
+    fmov s1, w14
+.if \w == 16
+    \sign\op\()l v2.4s, v0.4h, v1.4h
+    xtn v4.4h, v2.4s
+.ifc \sign, s
+    cmge v3.4s, v2.4s, #0
+    xtn v3.4h, v3.4s
+.else
+.ifc \op, add
+    movi v6.4s, #0xFF, msl #8
+    cmhi v3.4s, v2.4s, v6.4s
+    xtn v3.4h, v3.4s
+.else
+    cmhs v3.4h, v0.4h, v1.4h
+.endif
+.endif
+    mov w9, #3
+    movk w9, #0xC, lsl #16
+    fmov s5, w9
+    and v3.8b, v3.8b, v5.8b
+    addv h3, v3.4h
+    umov w9, v3.h[0]
+.else
+    \sign\op\()l v2.8h, v0.8b, v1.8b
+    xtn v4.8b, v2.8h
+.ifc \sign, s
+    cmge v3.8h, v2.8h, #0
+    xtn v3.8b, v3.8h
+.else
+.ifc \op, add
+    movi v6.8h, #0xFF
+    cmhi v3.8h, v2.8h, v6.8h
+    xtn v3.8b, v3.8h
+.else
+    cmhs v3.8b, v0.8b, v1.8b
+.endif
+.endif
+    mov w9, #0x0201
+    movk w9, #0x0804, lsl #16
+    fmov s5, w9
+    and v3.8b, v3.8b, v5.8b
+    addv b3, v3.8b
+    umov w9, v3.b[0]
+.endif
+    fmov w12, s4
+    ldr w10, [x19, #FI_ST_CPSR_OTHER]
+    bfi w10, w9, #16, #4
+    str w10, [x19, #FI_ST_CPSR_OTHER]
+    TH_STORE_RD w12
+    ADVANCE
+.endm
+
+// Parallel add / subtract with one NEON instruction: saturating or halving.  arr: 4h or 8b
+.macro PAR_SIMPLE name, insn, arr
+LP\name:
+    COND_CHECK L(cond_fail)
+    ldrb w13, [x20, #FI_DP_RN]
+    ldr w13, [x19, x13, lsl #2]
+    ldrb w14, [x20, #FI_DP_RM]
+    ldr w14, [x19, x14, lsl #2]
+    fmov s0, w13
+    fmov s1, w14
+    \insn v2.\arr, v0.\arr, v1.\arr
+    fmov w12, s2
+    TH_STORE_RD w12
+    ADVANCE
+.endm
+
+    QARITH h_Qadd, 0
+    QARITH h_Qsub, 1
+    QARITH h_Qdadd, 2
+    QARITH h_Qdsub, 3
+    USAD h_Usad8, 0
+    USAD h_Usada8, 1
+    EXT16 h_Sxtab16, sxtb
+    EXT16 h_Uxtab16, uxtb
+
+    PAR_GE h_Sadd16, s, add, 16
+    PAR_GE h_Ssub16, s, sub, 16
+    PAR_GE h_Uadd16, u, add, 16
+    PAR_GE h_Usub16, u, sub, 16
+    PAR_GE h_Sadd8, s, add, 8
+    PAR_GE h_Ssub8, s, sub, 8
+    PAR_GE h_Uadd8, u, add, 8
+    PAR_GE h_Usub8, u, sub, 8
+
+    PAR_SIMPLE h_Uqadd16, uqadd, 4h
+    PAR_SIMPLE h_Uqsub16, uqsub, 4h
+    PAR_SIMPLE h_Uqadd8, uqadd, 8b
+    PAR_SIMPLE h_Uqsub8, uqsub, 8b
+    PAR_SIMPLE h_Qadd16, sqadd, 4h
+    PAR_SIMPLE h_Qsub16, sqsub, 4h
+    PAR_SIMPLE h_Qadd8, sqadd, 8b
+    PAR_SIMPLE h_Qsub8, sqsub, 8b
+    PAR_SIMPLE h_Shadd16, shadd, 4h
+    PAR_SIMPLE h_Shsub16, shsub, 4h
+    PAR_SIMPLE h_Shadd8, shadd, 8b
+    PAR_SIMPLE h_Shsub8, shsub, 8b
+    PAR_SIMPLE h_Uhadd16, uhadd, 4h
+    PAR_SIMPLE h_Uhsub16, uhsub, 4h
+    PAR_SIMPLE h_Uhadd8, uhadd, 8b
+    PAR_SIMPLE h_Uhsub8, uhsub, 8b
+
 L(h_LdrImm):
     COND_CHECK L(cond_fail)
     MEM_ADDR

@@ -25,6 +25,8 @@
 #define FI_MUL_RM 5
 #define FI_MUL_RS 6
 #define FI_MUL_RDHI 7
+#define FI_MUL_FLAGS 8
+#define FI_DI_IMM32 4
 #define FI_LS_RM 5
 #define FI_LS_MODE 6
 #define FI_LS_SHIFT_TYPE 7
@@ -45,6 +47,7 @@
 #define FI_ST_PAGE_POINTERS 64
 #define FI_ST_LAZY_OP 72
 #define FI_ST_NZCV 92
+#define FI_ST_CPSR_OTHER 96
 #define FI_ST_VFP 100
 #define FI_ST_FPSCR 356
 // DecodedInst, VFP, VFP immediate and fused formats
@@ -362,4 +365,4 @@
 #define FI_OP_LdrLit 277
 #define FI_OP_PcSetup 278
 /// The jump table covers opcodes 0..FI_OP_MAX; anything above leaves the assembly core.
-#define FI_OP_MAX 277
+#define FI_OP_MAX 278

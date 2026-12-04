@@ -636,7 +636,7 @@ handle_Uhsub8: {
     for (int i = 0; i < 4; i++) {
         u32 a = (rn >> (i * 8)) & 0xFF;
         u32 b = (rm >> (i * 8)) & 0xFF;
-        result |= (((a - b) >> 1) << (i * 8));
+        result |= ((((a - b) >> 1) & 0xFF) << (i * 8)); // each byte on its own: no borrow into the next
     }
     state_.regs[inst->rd] = result;
     ADVANCE_AND_DISPATCH();

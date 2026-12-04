@@ -303,6 +303,52 @@ constexpr Opcode FUSED_OPS[] = {
     Opcode::ThumbUnrolledCmpLoop,
 };
 
+constexpr Opcode MISC_OPS[] = {
+    Opcode::PcSetup,
+    Opcode::Qadd,
+    Opcode::Qsub,
+    Opcode::Qdadd,
+    Opcode::Qdsub,
+    Opcode::Ssat,
+    Opcode::Usat,
+    Opcode::Sadd16,
+    Opcode::Ssub16,
+    Opcode::Sadd8,
+    Opcode::Ssub8,
+    Opcode::Uadd16,
+    Opcode::Usub16,
+    Opcode::Uadd8,
+    Opcode::Usub8,
+    Opcode::Uqadd16,
+    Opcode::Uqsub16,
+    Opcode::Uqadd8,
+    Opcode::Uqsub8,
+    Opcode::Qadd16,
+    Opcode::Qsub16,
+    Opcode::Qadd8,
+    Opcode::Qsub8,
+    Opcode::Shadd16,
+    Opcode::Shsub16,
+    Opcode::Shadd8,
+    Opcode::Shsub8,
+    Opcode::Uhadd16,
+    Opcode::Uhsub16,
+    Opcode::Uhadd8,
+    Opcode::Uhsub8,
+    Opcode::Sxtab16,
+    Opcode::Uxtab16,
+    Opcode::Pkhbt,
+    Opcode::Pkhtb,
+    Opcode::Sel,
+    Opcode::Usad8,
+    Opcode::Usada8,
+    Opcode::Smulxy,
+    Opcode::Smlaxy,
+    Opcode::Smulwy,
+    Opcode::Smlawy,
+    Opcode::Smlalxy,
+};
+
 bool IsOneOf(Opcode op, const Opcode* list, size_t n) {
     for (size_t i = 0; i < n; ++i) {
         if (list[i] == op) {
@@ -391,7 +437,7 @@ int main(int argc, char** argv) {
             }
             st.fpscr = R(rng);
         }
-        st.cpsr_other = 0x10;
+        st.cpsr_other = 0x10 | (R(rng) & 0x080F0000u); // with Q and GE
         st.thumb_mode = false;
         st.page_pointers = table.data();
 
@@ -427,8 +473,10 @@ int main(int argc, char** argv) {
                                ? THUMB_OPS[rng() % std::size(THUMB_OPS)]
                                : OPS[rng() % std::size(OPS)];
                 if (rng() % 5 == 0) {
-                    d.opcode = rng() % 2 ? VFP_OPS[rng() % std::size(VFP_OPS)]
-                                         : FUSED_OPS[rng() % std::size(FUSED_OPS)];
+                    const u32 pick = rng() % 3;
+                    d.opcode = pick == 0   ? VFP_OPS[rng() % std::size(VFP_OPS)]
+                               : pick == 1 ? FUSED_OPS[rng() % std::size(FUSED_OPS)]
+                                           : MISC_OPS[rng() % std::size(MISC_OPS)];
                 }
                 if (const char* only = std::getenv("FI_VFP_ONLY")) {
                     d.opcode = VFP_OPS[std::atoi(only) % std::size(VFP_OPS)];
@@ -436,6 +484,10 @@ int main(int argc, char** argv) {
                 if (const char* only = std::getenv("FI_FUSED_ONLY")) {
                     d.opcode = FUSED_OPS[std::atoi(only) % std::size(FUSED_OPS)];
                 }
+                if (const char* only = std::getenv("FI_MISC_ONLY")) {
+                    d.opcode = MISC_OPS[std::atoi(only) % std::size(MISC_OPS)];
+                }
+                const bool is_misc = IsOneOf(d.opcode, MISC_OPS, std::size(MISC_OPS));
                 const bool is_vfp = IsOneOf(d.opcode, VFP_OPS, std::size(VFP_OPS));
                 const bool is_fused = IsOneOf(d.opcode, FUSED_OPS, std::size(FUSED_OPS));
                 d.cond = rng() % 3 == 0 ? static_cast<u8>(rng() % 15) : 0xE;
@@ -449,6 +501,47 @@ int main(int argc, char** argv) {
                 d.dp.flags = static_cast<u8>(rng() % 4);
                 d.inst_size = 4;
                 d.ticks = static_cast<u8>(1 + rng() % 4);
+                if (is_misc) {
+                    d.inst_size = 4;
+                    d.rd = static_cast<u8>(rng() % 10);
+                    d.dp.rn = static_cast<u8>(rng() % 10);
+                    d.dp.rm = static_cast<u8>(rng() % 10);
+                    d.dp.shift_imm = static_cast<u8>(rng() % 32);
+                    d.dp.shift_type = rng() % 2 ? ShiftType::ASR : ShiftType::LSL;
+                    d.mul.rn = static_cast<u8>(rng() % 10);
+                    d.mul.rm = static_cast<u8>(rng() % 10);
+                    d.mul.rs = static_cast<u8>(rng() % 10);
+                    d.mul.rdhi = static_cast<u8>(rng() % 10);
+                    d.mul.flags = static_cast<u8>(rng() % 4);
+                    switch (d.opcode) {
+                    case Opcode::PcSetup:
+                        d.imm32 = R(rng);
+                        d.ticks = 0;
+                        d.inst_size = 0;
+                        break;
+                    case Opcode::Ssat:
+                        d.dp.imm = 1 + rng() % 32;
+                        break;
+                    case Opcode::Usat:
+                        d.dp.imm = rng() % 32;
+                        break;
+                    case Opcode::Usada8:
+                        d.dp.imm = rng() % 10;
+                        break;
+                    case Opcode::Sxtab16:
+                    case Opcode::Uxtab16:
+                        d.dp.shift_imm = static_cast<u8>(8 * (rng() % 4));
+                        if (rng() % 6 == 0) {
+                            d.dp.rn = 15; // SXTB16 / UXTB16: no add
+                        }
+                        break;
+                    default:
+                        break;
+                    }
+                    blk->instructions[i] = d;
+                    pc += d.inst_size;
+                    continue;
+                }
                 if (is_vfp) {
                     d.inst_size = 4;
                     d.vfp.sd = static_cast<u8>(rng() % 16);
@@ -819,6 +912,7 @@ int main(int argc, char** argv) {
         st.lazy_flags.Materialize();
         h = Fnv(h, &st.lazy_flags.nzcv, 4);
         h = Fnv(h, &st.thumb_mode, 1);
+        h = Fnv(h, &st.cpsr_other, 4);
         h = Fnv(h, st.vfp_regs.data(), sizeof(st.vfp_regs));
         h = Fnv(h, &st.fpscr, 4);
         if (std::getenv("FI_DUMP") && it == static_cast<u32>(std::atoi(std::getenv("FI_DUMP")))) {
