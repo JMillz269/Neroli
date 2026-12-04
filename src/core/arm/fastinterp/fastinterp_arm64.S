@@ -412,6 +412,92 @@ LP\name:
     ADVANCE
 .endm
 
+// The address of a load/store (not the immediate-offset forms): x9 = the page it is in, w11 = the
+// offset in the page, and the base register written back for pre/post indexing. A page without a
+// direct pointer goes to the C++ handler before anything is written. `shifted`: the register
+// offset is shifted (word and byte forms; the halfword forms add it as it is). RRX is left to C++.
+.macro LS_PREP shifted, wide=0
+    ldrb w13, [x20, #FI_LS_RM]
+    cmp w13, #0xFF
+    b.ne 10f
+    ldr w14, [x20, #FI_LS_OFFSET]
+    b 20f
+10:
+    ldr w14, [x19, x13, lsl #2]
+.if \shifted
+    ldrb w15, [x20, #FI_LS_SHIFT_IMM]
+    ldrb w16, [x20, #FI_LS_SHIFT_TYPE]
+    cbnz w16, 11f
+    lsl w14, w14, w15
+    b 19f
+11:
+    cmp w16, #1
+    b.ne 12f
+    cbz w15, 14f
+    lsr w14, w14, w15
+    b 19f
+14:
+    mov w14, #0
+    b 19f
+12:
+    cmp w16, #2
+    b.ne 13f
+    cbz w15, 15f
+    asr w14, w14, w15
+    b 19f
+15:
+    asr w14, w14, #31
+    b 19f
+13:
+    cbz w15, L(bail)            // RRX
+    ror w14, w14, w15
+19:
+.endif
+    ldrb w15, [x20, #FI_LS_FLAGS]
+    tbnz w15, #0, 20f
+    neg w14, w14                // U == 0: the register offset is subtracted
+20:
+    ldrb w15, [x20, #FI_LS_RN]
+    ldr w13, [x19, x15, lsl #2]
+    ldrb w12, [x20, #FI_LS_MODE]
+    add w10, w13, w14
+    cmp w12, #2
+    csel w11, w13, w10, eq      // post-indexed: the address is the base
+    lsr w9, w11, #12
+    ldr x9, [x23, x9, lsl #3]
+    cbz x9, L(bail)
+    and w11, w11, #0xFFF
+.if \wide
+    cmp w11, #0xFF8             // two words in the page
+    b.hi L(bail)
+.endif
+    cbz w12, 21f
+    str w10, [x19, x15, lsl #2]
+21:
+.endm
+
+// A load or store with a register or immediate offset and any addressing mode.
+.macro LOADSTORE name, insn, load, shifted
+LP\name:
+.if \load
+    ldrb w14, [x20, #FI_DI_RD]
+    cmp w14, #15                // a load into the PC is a branch
+    b.eq L(bail)
+.endif
+    COND_CHECK L(cond_fail)
+    LS_PREP \shifted
+.if \load
+    \insn w12, [x9, x11]
+    ldrb w14, [x20, #FI_DI_RD]
+    str w12, [x19, x14, lsl #2]
+.else
+    ldrb w14, [x20, #FI_DI_RD]
+    ldr w12, [x19, x14, lsl #2]
+    \insn w12, [x9, x11]
+.endif
+    ADVANCE
+.endm
+
 // w13 = the address of a load/store with an immediate offset, x15 = the page it is in, x13 = the
 // offset in the page. A page without a direct pointer is left to the C++ handler.
 .macro MEM_ADDR
@@ -561,6 +647,139 @@ L(h_Nop):
     LOGICAL_S h_BicS, bic, 1, 0
     LOGICAL_S h_MovS, mov, 1, 1
     LOGICAL_S h_MvnS, mvn, 1, 2
+
+    LOADSTORE h_Ldr, ldr, 1, 1
+    LOADSTORE h_LdrB, ldrb, 1, 1
+    LOADSTORE h_LdrH, ldrh, 1, 0
+    LOADSTORE h_LdrSB, ldrsb, 1, 0
+    LOADSTORE h_LdrSH, ldrsh, 1, 0
+    LOADSTORE h_Str, str, 0, 1
+    LOADSTORE h_StrB, strb, 0, 1
+    LOADSTORE h_StrH, strh, 0, 0
+
+L(h_LdrHImm):
+    COND_CHECK L(cond_fail)
+    MEM_ADDR
+    ldrh w12, [x15, x13]
+    ldrb w14, [x20, #FI_DI_RD]
+    str w12, [x19, x14, lsl #2]
+    ADVANCE
+
+L(h_StrHImm):
+    COND_CHECK L(cond_fail)
+    MEM_ADDR
+    ldrb w14, [x20, #FI_DI_RD]
+    ldr w12, [x19, x14, lsl #2]
+    strh w12, [x15, x13]
+    ADVANCE
+
+// LDR literal: the offset field holds the absolute address of the literal.
+L(h_LdrLit):
+    ldrb w14, [x20, #FI_DI_RD]
+    cmp w14, #15
+    b.eq L(bail)
+    COND_CHECK L(cond_fail)
+    ldr w13, [x20, #FI_LS_OFFSET]
+    lsr w15, w13, #12
+    ldr x15, [x23, x15, lsl #3]
+    cbz x15, L(bail)
+    and w13, w13, #0xFFF
+    ldr w12, [x15, x13]
+    ldrb w14, [x20, #FI_DI_RD]
+    str w12, [x19, x14, lsl #2]
+    ADVANCE
+
+// LDRD / STRD: two words of one page (otherwise the C++ handler).
+L(h_Ldrd):
+    ldrb w14, [x20, #FI_LS_RT2]
+    cmp w14, #15
+    b.eq L(bail)
+    COND_CHECK L(cond_fail)
+    LS_PREP 0, 1
+    ldr w12, [x9, x11]
+    ldrb w14, [x20, #FI_DI_RD]
+    str w12, [x19, x14, lsl #2]
+    add w11, w11, #4
+    ldr w12, [x9, x11]
+    ldrb w14, [x20, #FI_LS_RT2]
+    str w12, [x19, x14, lsl #2]
+    ADVANCE
+
+L(h_Strd):
+    COND_CHECK L(cond_fail)
+    LS_PREP 0, 1
+    ldrb w14, [x20, #FI_DI_RD]
+    ldr w12, [x19, x14, lsl #2]
+    str w12, [x9, x11]
+    add w11, w11, #4
+    ldrb w14, [x20, #FI_LS_RT2]
+    ldr w12, [x19, x14, lsl #2]
+    str w12, [x9, x11]
+    ADVANCE
+
+// LDM / STM within one page, the registers of the list in order, then the writeback. A list with
+// the PC, a page without a direct pointer or a list across pages is left to the C++ handler.
+.macro BLOCK_PREP
+    ldrh w15, [x20, #FI_LSM_REG_LIST]
+    ldrb w13, [x20, #FI_LSM_RN]
+    ldr w14, [x19, x13, lsl #2]
+    ldrsb w16, [x20, #FI_LSM_BASE_OFF]
+    add w11, w14, w16           // the first address
+    ldrb w12, [x20, #FI_LSM_COUNT]
+    add w10, w11, w12, lsl #2
+    sub w10, w10, #4            // the last
+    lsr w16, w11, #12
+    lsr w10, w10, #12
+    cmp w16, w10
+    b.ne L(bail)
+    ldr x9, [x23, x16, lsl #3]
+    cbz x9, L(bail)
+    and w11, w11, #0xFFF
+    add x9, x9, x11             // x9 = where the first one is in memory
+.endm
+
+.macro BLOCK_WRITEBACK
+    ldrb w10, [x20, #FI_LSM_FLAGS]
+    tbz w10, #0, 22f
+    ldrsh w10, [x20, #FI_LSM_WB_DELTA]
+    add w10, w14, w10
+    str w10, [x19, x13, lsl #2]
+22:
+.endm
+
+L(h_Ldm):
+    ldrh w15, [x20, #FI_LSM_REG_LIST]
+    tbnz w15, #15, L(bail)
+    COND_CHECK L(cond_fail)
+    BLOCK_PREP
+30:
+    cbz w15, 31f
+    rbit w16, w15
+    clz w16, w16                // the lowest register in the list
+    ldr w17, [x9], #4
+    str w17, [x19, x16, lsl #2]
+    sub w10, w15, #1
+    and w15, w15, w10
+    b 30b
+31:
+    BLOCK_WRITEBACK
+    ADVANCE
+
+L(h_Stm):
+    COND_CHECK L(cond_fail)
+    BLOCK_PREP
+32:
+    cbz w15, 33f
+    rbit w16, w15
+    clz w16, w16
+    ldr w17, [x19, x16, lsl #2]
+    str w17, [x9], #4
+    sub w10, w15, #1
+    and w15, w15, w10
+    b 32b
+33:
+    BLOCK_WRITEBACK
+    ADVANCE
 
 L(h_LdrImm):
     COND_CHECK L(cond_fail)

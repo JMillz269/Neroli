@@ -150,6 +150,10 @@ constexpr Opcode OPS[] = {
     Opcode::Cmp, Opcode::Tst, Opcode::OrrS, Opcode::EorS, Opcode::Cmn, Opcode::Teq, Opcode::RsbS,
     Opcode::AdcS, Opcode::SbcS, Opcode::RscS, Opcode::BicS, Opcode::MvnS,
     Opcode::LdrHImm, Opcode::StrHImm,
+    // Loads and stores of every form
+    Opcode::Ldr, Opcode::LdrB, Opcode::LdrH, Opcode::LdrSB, Opcode::LdrSH, Opcode::Str,
+    Opcode::StrB, Opcode::StrH, Opcode::LdrLit, Opcode::Ldrd, Opcode::Strd, Opcode::Ldm,
+    Opcode::Stm,
 };
 
 u32 R(std::mt19937& rng) {
@@ -260,6 +264,55 @@ int main(int argc, char** argv) {
                     d.ls.offset = static_cast<s32>(rng() % 12 == 0 ? Interesting(rng)
                                                                    : rng() % 2048 - 1024);
                 }
+                switch (d.opcode) {
+                case Opcode::Ldr:
+                case Opcode::LdrB:
+                case Opcode::LdrH:
+                case Opcode::LdrSB:
+                case Opcode::LdrSH:
+                case Opcode::Str:
+                case Opcode::StrB:
+                case Opcode::StrH:
+                case Opcode::Ldrd:
+                case Opcode::Strd:
+                    d.ls.rn = static_cast<u8>(rng() % 10);
+                    d.ls.rm = rng() % 2 ? 0xFF : static_cast<u8>(rng() % 10);
+                    d.ls.mode = static_cast<AddrMode>(rng() % 3);
+                    d.ls.shift_type = static_cast<ShiftType>(rng() % 4);
+                    d.ls.shift_imm = static_cast<u8>(rng() % 32);
+                    d.ls.flags = static_cast<u8>(rng() % 2);
+                    d.ls.rt2 = static_cast<u8>(rng() % 10);
+                    if (d.opcode == Opcode::Ldrd && rng() % 15 == 0) {
+                        d.ls.rt2 = 15; // a load of the PC is a branch (a store would read regs[15])
+                    }
+                    d.ls.offset = static_cast<s32>(rng() % 3 == 0 ? static_cast<s32>(rng() % 4096) - 2048
+                                                                  : static_cast<s32>(rng() % 64) - 32);
+                    break;
+                case Opcode::LdrLit:
+                    d.ls.offset = static_cast<s32>(rng() % 12 == 0
+                                                       ? R(rng)
+                                                       : rng() % (ARENA_PAGES * PAGE_BYTES));
+                    break;
+                case Opcode::Ldm:
+                case Opcode::Stm: {
+                    u16 list = static_cast<u16>(rng() % 0x3FF); // r0-r9
+                    // A load of the PC is a branch. A store of it reads regs[15], which the decoder
+                    // only allows behind a PcSetup (the PC lives in a local inside a block).
+                    if (d.opcode == Opcode::Ldm && rng() % 20 == 0) {
+                        list |= 0x8000;
+                    }
+                    d.lsm.rn = static_cast<u8>(rng() % 10);
+                    d.lsm.reg_list = list;
+                    d.lsm.count = static_cast<u8>(__builtin_popcount(list));
+                    d.lsm.flags = static_cast<u8>(rng() % 2);
+                    d.lsm.base_off = static_cast<s8>(rng() % 3 == 0 ? -4 * static_cast<int>(d.lsm.count) + 4 * (rng() % 2)
+                                                                    : 4 * (rng() % 2));
+                    d.lsm.wb_delta = static_cast<s16>(rng() % 2 ? 4 * d.lsm.count : -4 * d.lsm.count);
+                    break;
+                }
+                default:
+                    break;
+                }
                 blk->instructions[i] = d;
                 pc += 4;
             }
@@ -305,6 +358,28 @@ int main(int argc, char** argv) {
             blk->inst_count = static_cast<u16>(real);
             blk->end_pc = pc;
         }
+        const bool trace = argc > 3 && static_cast<u32>(std::atoi(argv[3])) == it;
+        if (trace) {
+            for (u32 k = 0; k < NB; ++k) {
+                std::printf("block %u pc=%x flags=%u count=%u chain=%p\n", k, blocks[k]->start_pc,
+                            blocks[k]->flags, blocks[k]->inst_count, (void*)nullptr);
+                for (u32 i = 0; i <= blocks[k]->inst_count; ++i) {
+                    const DecodedInst& d = blocks[k]->instructions[i];
+                    const unsigned char* b = reinterpret_cast<const unsigned char*>(&d);
+                    std::printf("  [%u] op=%d cond=%u rd=%u raw:", i, static_cast<int>(d.opcode),
+                                d.cond, d.rd);
+                    for (int j = 4; j < 18; ++j) {
+                        std::printf(" %02x", b[j]);
+                    }
+                    std::printf("\n");
+                }
+            }
+            std::printf("regs0:");
+            for (int i = 0; i < 16; ++i) {
+                std::printf(" %08x", st.regs[i]);
+            }
+            std::printf("\n");
+        }
         BasicBlock* block0 = blocks[0];
         (void)block;
 
@@ -312,6 +387,29 @@ int main(int argc, char** argv) {
         u64 h = 1469598103934665603ull;
         for (u32 run = 0; run < 3; ++run) {
             executed = AsmTestAccess::Run(interp, block0);
+            if (trace) {
+                st.lazy_flags.Materialize();
+                std::printf("run %u executed=%llu thumb=%d nzcv=%08x regs:", run,
+                            static_cast<unsigned long long>(executed), st.thumb_mode,
+                            st.lazy_flags.nzcv);
+                for (int i = 0; i < 16; ++i) {
+                    std::printf(" %08x", st.regs[i]);
+                }
+                std::printf("\n");
+                std::printf("   arena=%016llx exec:",
+                            static_cast<unsigned long long>(Fnv(1469598103934665603ull,
+                                                                g_arena.data(), g_arena.size())));
+                for (u32 k = 0; k < NB; ++k) {
+                    std::printf(" %u", blocks[k]->exec_count);
+                }
+                std::printf("\n");
+                for (size_t off = 0; off < g_arena.size(); off += 8) {
+                    // first differing words are easier to see with the raw bytes
+                    if (off < 8 * 4096 && it == 0) {
+                        break;
+                    }
+                }
+            }
         h = Fnv(h, st.regs.data(), 64);
         // The flags as the guest sees them: the C++ side may keep them lazy, the assembly packs them
         st.lazy_flags.Materialize();

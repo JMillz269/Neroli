@@ -21,7 +21,19 @@
 #define FI_DP_FLAGS 9
 #define FI_DP_IMM 12
 #define FI_LS_RN 4
+#define FI_LS_RM 5
+#define FI_LS_MODE 6
+#define FI_LS_SHIFT_TYPE 7
+#define FI_LS_SHIFT_IMM 8
+#define FI_LS_FLAGS 9
+#define FI_LS_RT2 10
 #define FI_LS_OFFSET 12
+#define FI_LSM_RN 4
+#define FI_LSM_COUNT 5
+#define FI_LSM_REG_LIST 6
+#define FI_LSM_FLAGS 8
+#define FI_LSM_BASE_OFF 9
+#define FI_LSM_WB_DELTA 10
 #define FI_DI_INST_SIZE 16
 #define FI_DI_TICKS 17
 
@@ -326,4 +338,4 @@
 #define FI_OP_LdrLit 277
 #define FI_OP_PcSetup 278
 /// The jump table covers opcodes 0..FI_OP_MAX; anything above leaves the assembly core.
-#define FI_OP_MAX 276
+#define FI_OP_MAX 277
