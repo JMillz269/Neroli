@@ -162,6 +162,82 @@ constexpr Opcode OPS[] = {
     Opcode::Rbit, Opcode::Movt, Opcode::Bfc, Opcode::Bfi, Opcode::Ubfx, Opcode::Sbfx,
 };
 
+// The 16-bit Thumb instructions
+constexpr Opcode THUMB_OPS[] = {
+    Opcode::ThumbLslImm,
+    Opcode::ThumbLsrImm,
+    Opcode::ThumbAsrImm,
+    Opcode::ThumbAddReg3,
+    Opcode::ThumbSubReg3,
+    Opcode::ThumbAddImm3,
+    Opcode::ThumbSubImm3,
+    Opcode::ThumbMovImm8,
+    Opcode::ThumbCmpImm8,
+    Opcode::ThumbAddImm8,
+    Opcode::ThumbSubImm8,
+    Opcode::ThumbAnd,
+    Opcode::ThumbEor,
+    Opcode::ThumbLslReg,
+    Opcode::ThumbLsrReg,
+    Opcode::ThumbAsrReg,
+    Opcode::ThumbAdc,
+    Opcode::ThumbSbc,
+    Opcode::ThumbRor,
+    Opcode::ThumbTst,
+    Opcode::ThumbNeg,
+    Opcode::ThumbCmpReg,
+    Opcode::ThumbCmn,
+    Opcode::ThumbOrr,
+    Opcode::ThumbMul,
+    Opcode::ThumbBic,
+    Opcode::ThumbMvn,
+    Opcode::ThumbAddHi,
+    Opcode::ThumbCmpHi,
+    Opcode::ThumbMovHi,
+    Opcode::ThumbLdrReg,
+    Opcode::ThumbStrReg,
+    Opcode::ThumbLdrImm5,
+    Opcode::ThumbStrImm5,
+    Opcode::ThumbLdrbReg,
+    Opcode::ThumbStrbReg,
+    Opcode::ThumbLdrbImm5,
+    Opcode::ThumbStrbImm5,
+    Opcode::ThumbLdrhReg,
+    Opcode::ThumbStrhReg,
+    Opcode::ThumbLdrhImm5,
+    Opcode::ThumbStrhImm5,
+    Opcode::ThumbLdrsb,
+    Opcode::ThumbLdrsh,
+    Opcode::ThumbLdrSp,
+    Opcode::ThumbStrSp,
+    Opcode::ThumbLdrPc,
+    Opcode::ThumbAddPcImm,
+    Opcode::ThumbAddSpImm,
+    Opcode::ThumbAddSpImm7,
+    Opcode::ThumbSubSpImm7,
+    Opcode::ThumbPush,
+    Opcode::ThumbPop,
+    Opcode::ThumbLdmia,
+    Opcode::ThumbStmia,
+    Opcode::ThumbBCond,
+    Opcode::ThumbSxth,
+    Opcode::ThumbSxtb,
+    Opcode::ThumbUxth,
+    Opcode::ThumbUxtb,
+    Opcode::ThumbRev,
+    Opcode::ThumbRev16,
+    Opcode::ThumbRevsh,
+};
+
+bool IsThumbOp(Opcode op) {
+    for (Opcode t : THUMB_OPS) {
+        if (t == op) {
+            return true;
+        }
+    }
+    return false;
+}
+
 u32 R(std::mt19937& rng) {
     return static_cast<u32>(rng());
 }
@@ -251,7 +327,9 @@ int main(int argc, char** argv) {
             for (u32 i = 0; i < count; ++i) {
                 DecodedInst d{};
                 std::memset(&d, 0, sizeof(d));
-                d.opcode = OPS[rng() % std::size(OPS)];
+                d.opcode = (blk->flags & BLOCK_FLAG_THUMB) || rng() % 8 == 0
+                               ? THUMB_OPS[rng() % std::size(THUMB_OPS)]
+                               : OPS[rng() % std::size(OPS)];
                 d.cond = rng() % 3 == 0 ? static_cast<u8>(rng() % 15) : 0xE;
                 d.rd = static_cast<u8>(rng() % 10); // not the registers the branches use
                 d.dp.rn = static_cast<u8>(rng() % 10);
@@ -263,6 +341,63 @@ int main(int argc, char** argv) {
                 d.dp.flags = static_cast<u8>(rng() % 4);
                 d.inst_size = 4;
                 d.ticks = static_cast<u8>(1 + rng() % 4);
+                if (IsThumbOp(d.opcode)) {
+                    d.inst_size = 2;
+                    if (d.opcode != Opcode::ThumbBCond) {
+                        d.cond = 0xE;
+                    } else {
+                        d.cond = static_cast<u8>(rng() % 14);
+                        d.branch.target = target();
+                    }
+                    d.dp.rm = static_cast<u8>(rng() % 10);
+                    d.dp.rn = static_cast<u8>(rng() % 10);
+                    d.dp.shift_imm = rng() % 5 == 0 ? 0 : static_cast<u8>(rng() % 32);
+                    d.dp.imm = rng() % 3 == 0 ? Interesting(rng) : rng() % 256;
+                    switch (d.opcode) {
+                    case Opcode::ThumbLdrImm5:
+                    case Opcode::ThumbStrImm5:
+                    case Opcode::ThumbLdrbImm5:
+                    case Opcode::ThumbStrbImm5:
+                    case Opcode::ThumbLdrhImm5:
+                    case Opcode::ThumbStrhImm5:
+                    case Opcode::ThumbLdrSp:
+                    case Opcode::ThumbStrSp:
+                        d.dp.imm = rng() % 128;
+                        break;
+                    case Opcode::ThumbLdrPc:
+                        d.dp.imm = rng() % (ARENA_PAGES * PAGE_BYTES);
+                        break;
+                    case Opcode::ThumbPush:
+                    case Opcode::ThumbPop:
+                    case Opcode::ThumbLdmia:
+                    case Opcode::ThumbStmia: {
+                        const bool low = d.opcode == Opcode::ThumbLdmia || d.opcode == Opcode::ThumbStmia;
+                        u16 list = static_cast<u16>(rng() % (low ? 0x100 : 0x100));
+                        if (d.opcode == Opcode::ThumbPush && rng() % 3 == 0) {
+                            list |= 0x4000;
+                        }
+                        if (d.opcode == Opcode::ThumbPop && rng() % 6 == 0) {
+                            list |= 0x8000;
+                        }
+                        if (list == 0) {
+                            list = 1;
+                        }
+                        d.lsm.rn = low ? static_cast<u8>(rng() % 8) : static_cast<u8>(13);
+                        d.lsm.reg_list = list;
+                        d.lsm.count = static_cast<u8>(__builtin_popcount(list));
+                        d.lsm.flags = 0;
+                        d.lsm.base_off = d.opcode == Opcode::ThumbPush ? -4 * d.lsm.count : 0;
+                        d.lsm.wb_delta = static_cast<s16>(d.opcode == Opcode::ThumbPush ? -4 * d.lsm.count
+                                                                                       : 4 * d.lsm.count);
+                        break;
+                    }
+                    default:
+                        break;
+                    }
+                    blk->instructions[i] = d;
+                    pc += 2;
+                    continue;
+                }
                 if (d.opcode == Opcode::LdrImm || d.opcode == Opcode::StrImm ||
                     d.opcode == Opcode::LdrBImm || d.opcode == Opcode::StrBImm ||
                     d.opcode == Opcode::LdrHImm || d.opcode == Opcode::StrHImm) {
@@ -371,11 +506,41 @@ int main(int argc, char** argv) {
             }
             u32 real = count;
             const u32 kind = rng() % 8;
+            const bool th = (blk->flags & BLOCK_FLAG_THUMB) && rng() % 4 != 0;
             if (kind != 0) {
                 DecodedInst t{};
                 t.cond = rng() % 3 == 0 ? static_cast<u8>(rng() % 15) : 0xE;
                 t.inst_size = 4;
                 t.ticks = 3;
+                if (th) {
+                    t.inst_size = 2;
+                    t.cond = 0xE;
+                    switch (kind) {
+                    case 1:
+                    case 2:
+                        t.opcode = Opcode::ThumbB;
+                        t.branch.target = target();
+                        break;
+                    case 3:
+                        t.opcode = Opcode::ThumbBl;
+                        t.branch.target = target();
+                        t.branch.lr = (pc + 4) | 1;
+                        break;
+                    case 4:
+                        t.opcode = Opcode::ThumbBx;
+                        t.dp.rm = static_cast<u8>(10 + rng() % 3);
+                        break;
+                    case 5:
+                        t.opcode = Opcode::ThumbBlxReg;
+                        t.dp.rm = static_cast<u8>(10 + rng() % 3);
+                        break;
+                    default:
+                        t.opcode = Opcode::ThumbBlxImm;
+                        t.branch.target = target() & ~3u;
+                        t.branch.lr = (pc + 4) | 1;
+                        break;
+                    }
+                } else
                 switch (kind) {
                 case 1:
                 case 2:
@@ -433,6 +598,7 @@ int main(int argc, char** argv) {
             }
             std::printf("\n");
         }
+        st.thumb_mode = (blocks[0]->flags & BLOCK_FLAG_THUMB) != 0;
         BasicBlock* block0 = blocks[0];
         (void)block;
 

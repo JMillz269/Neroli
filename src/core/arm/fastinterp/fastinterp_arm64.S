@@ -826,9 +826,13 @@ L(h_Strd):
 
 // LDM / STM within one page, the registers of the list in order, then the writeback. A list with
 // the PC, a page without a direct pointer or a list across pages is left to the C++ handler.
-.macro BLOCK_PREP
+.macro BLOCK_PREP fixed=-1
     ldrh w15, [x20, #FI_LSM_REG_LIST]
+.if \fixed >= 0
+    mov w13, #\fixed
+.else
     ldrb w13, [x20, #FI_LSM_RN]
+.endif
     ldr w14, [x19, x13, lsl #2]
     ldrsb w16, [x20, #FI_LSM_BASE_OFF]
     add w11, w14, w16           // the first address
@@ -989,6 +993,498 @@ L(h_Sbfx):
     ldrb w14, [x20, #FI_DI_RD]
     str w12, [x19, x14, lsl #2]
     ADVANCE
+
+// ---------------------------------------------------------------------------------------------
+// Thumb: the 16-bit forms. They have no condition (but the conditional branch) and always set
+// the flags the way the C++ handlers do; the flags go back packed.
+// ---------------------------------------------------------------------------------------------
+
+// N and Z of w15, C = bit 0 of w16, V as it was in w17 (the flags LOAD_FLAGS read).
+.macro TH_PACK_LOGIC
+    tst w15, w15
+    mrs x9, nzcv
+    and w9, w9, #0xC0000000
+    bfi w9, w16, #29, #1
+    and w10, w17, #0x10000000
+    orr w9, w9, w10
+    str w9, [x19, #FI_ST_NZCV]
+.endm
+
+.macro TH_STORE_RD reg
+    ldrb w14, [x20, #FI_DI_RD]
+    str \reg, [x19, x14, lsl #2]
+.endm
+
+// rd = rd <op> rm, C and V kept.   form: 0 and, 1 eor, 2 orr, 3 bic, 4 mvn (rd = ~rm), 5 tst
+.macro THLOG name, form
+LP\name:
+    LOAD_FLAGS
+    ubfx w16, w17, #29, #1
+    ldrb w13, [x20, #FI_DI_RD]
+    ldr w13, [x19, x13, lsl #2]
+    ldrb w14, [x20, #FI_DP_RM]
+    ldr w14, [x19, x14, lsl #2]
+.if \form == 0
+    and w15, w13, w14
+.elseif \form == 1
+    eor w15, w13, w14
+.elseif \form == 2
+    orr w15, w13, w14
+.elseif \form == 3
+    bic w15, w13, w14
+.elseif \form == 4
+    mvn w15, w14
+.else
+    and w15, w13, w14
+.endif
+    TH_PACK_LOGIC
+.if \form != 5
+    TH_STORE_RD w15
+.endif
+    ADVANCE
+.endm
+
+L(h_ThumbMovImm8):
+    LOAD_FLAGS
+    ubfx w16, w17, #29, #1
+    ldr w15, [x20, #FI_DP_IMM]
+    TH_PACK_LOGIC
+    TH_STORE_RD w15
+    ADVANCE
+
+L(h_ThumbMul):
+    LOAD_FLAGS
+    ldrb w13, [x20, #FI_DI_RD]
+    ldr w13, [x19, x13, lsl #2]
+    ldrb w14, [x20, #FI_DP_RM]
+    ldr w14, [x19, x14, lsl #2]
+    mul w15, w13, w14
+    tst w15, w15
+    mrs x9, nzcv
+    and w9, w9, #0xC0000000
+    and w10, w17, #0x30000000
+    orr w9, w9, w10
+    str w9, [x19, #FI_ST_NZCV]
+    TH_STORE_RD w15
+    ADVANCE
+
+// Arithmetic that sets all the flags: dst = a <insn> b.  afield: the register field of a (-1: zero),
+// bkind: 0 = Rm, 1 = the immediate.  cin: the carry flag is an input.
+.macro THARITH name, insn, afield, bkind, cin, store
+LP\name:
+.if \cin
+    LOAD_FLAGS
+.endif
+.if \afield >= 0
+    ldrb w13, [x20, #\afield]
+    ldr w13, [x19, x13, lsl #2]
+.endif
+.if \bkind == 0
+    ldrb w14, [x20, #FI_DP_RM]
+    ldr w14, [x19, x14, lsl #2]
+.else
+    ldr w14, [x20, #FI_DP_IMM]
+.endif
+.if \cin
+    msr nzcv, x17
+.endif
+.if \afield >= 0
+    \insn w12, w13, w14
+.else
+    \insn w12, wzr, w14
+.endif
+    mrs x9, nzcv
+    strb wzr, [x19, #FI_ST_LAZY_OP]
+    str w9, [x19, #FI_ST_NZCV]
+.if \store
+    TH_STORE_RD w12
+.endif
+    ADVANCE
+.endm
+
+// A shift by an immediate: rd = rm <kind> imm5.  kind: 0 lsl, 1 lsr, 2 asr
+.macro THSHIFTI name, kind
+LP\name:
+    LOAD_FLAGS
+    ubfx w16, w17, #29, #1
+    ldrb w13, [x20, #FI_DP_RM]
+    ldr w13, [x19, x13, lsl #2]
+    ldrb w14, [x20, #FI_DP_SHIFT_IMM]
+.if \kind == 0
+    cbz w14, 62f
+    mov w9, #32
+    sub w9, w9, w14
+    lsr w9, w13, w9
+    and w16, w9, #1
+    lsl w13, w13, w14
+.elseif \kind == 1
+    cbnz w14, 61f
+    lsr w16, w13, #31           // #0 is #32
+    mov w13, #0
+    b 62f
+61:
+    sub w9, w14, #1
+    lsr w9, w13, w9
+    and w16, w9, #1
+    lsr w13, w13, w14
+.else
+    cbnz w14, 61f
+    lsr w16, w13, #31
+    asr w13, w13, #31
+    b 62f
+61:
+    sub w9, w14, #1
+    lsr w9, w13, w9
+    and w16, w9, #1
+    asr w13, w13, w14
+.endif
+62:
+    mov w15, w13
+    TH_PACK_LOGIC
+    TH_STORE_RD w15
+    ADVANCE
+.endm
+
+// A shift by a register: rd = rd <kind> (Rm & 0xFF).  kind: 0 lsl, 1 lsr, 2 asr, 3 ror
+.macro THSHIFTR name, kind
+LP\name:
+    LOAD_FLAGS
+    ubfx w16, w17, #29, #1
+    ldrb w13, [x20, #FI_DI_RD]
+    ldr w13, [x19, x13, lsl #2]
+    ldrb w14, [x20, #FI_DP_RM]
+    ldr w14, [x19, x14, lsl #2]
+    and w14, w14, #0xFF
+    cbz w14, 62f
+.if \kind == 0
+    cmp w14, #32
+    b.hs 63f
+    mov w9, #32
+    sub w9, w9, w14
+    lsr w9, w13, w9
+    and w16, w9, #1
+    lsl w13, w13, w14
+    b 62f
+63:
+    and w16, w13, #1
+    csel w16, w16, wzr, eq      // exactly 32: the low bit, above it nothing
+    mov w13, #0
+.elseif \kind == 1
+    cmp w14, #32
+    b.hs 63f
+    sub w9, w14, #1
+    lsr w9, w13, w9
+    and w16, w9, #1
+    lsr w13, w13, w14
+    b 62f
+63:
+    lsr w16, w13, #31
+    csel w16, w16, wzr, eq
+    mov w13, #0
+.elseif \kind == 2
+    cmp w14, #32
+    b.hs 63f
+    sub w9, w14, #1
+    lsr w9, w13, w9
+    and w16, w9, #1
+    asr w13, w13, w14
+    b 62f
+63:
+    lsr w16, w13, #31
+    asr w13, w13, #31
+.else
+    and w14, w14, #31
+    ror w13, w13, w14
+    lsr w16, w13, #31
+.endif
+62:
+    mov w15, w13
+    TH_PACK_LOGIC
+    TH_STORE_RD w15
+    ADVANCE
+.endm
+
+// rd = Rm, extended / reversed.  kind: 0 sxth, 1 sxtb, 2 uxth, 3 uxtb, 4 rev, 5 rev16, 6 revsh
+.macro THUNARY name, kind
+LP\name:
+    ldrb w13, [x20, #FI_DP_RM]
+    ldr w13, [x19, x13, lsl #2]
+.if \kind == 0
+    sxth w12, w13
+.elseif \kind == 1
+    sxtb w12, w13
+.elseif \kind == 2
+    uxth w12, w13
+.elseif \kind == 3
+    uxtb w12, w13
+.elseif \kind == 4
+    rev w12, w13
+.elseif \kind == 5
+    rev16 w12, w13
+.else
+    rev16 w12, w13
+    sxth w12, w12
+.endif
+    TH_STORE_RD w12
+    ADVANCE
+.endm
+
+// A load or store.  form: 0 Rn + Rm, 1 Rn + imm, 2 SP + imm, 3 an absolute address (a literal)
+.macro THMEM name, insn, load, form
+LP\name:
+.if \form == 0
+    ldrb w9, [x20, #FI_DP_RN]
+    ldr w10, [x19, x9, lsl #2]
+    ldrb w9, [x20, #FI_DP_RM]
+    ldr w9, [x19, x9, lsl #2]
+    add w10, w10, w9
+.elseif \form == 1
+    ldrb w9, [x20, #FI_DP_RN]
+    ldr w10, [x19, x9, lsl #2]
+    ldr w9, [x20, #FI_DP_IMM]
+    add w10, w10, w9
+.elseif \form == 2
+    ldr w10, [x19, #52]
+    ldr w9, [x20, #FI_DP_IMM]
+    add w10, w10, w9
+.else
+    ldr w10, [x20, #FI_DP_IMM]
+.endif
+    lsr w9, w10, #12
+    ldr x9, [x23, x9, lsl #3]
+    cbz x9, L(bail)
+    and w11, w10, #0xFFF
+.if \load
+    \insn w12, [x9, x11]
+    TH_STORE_RD w12
+.else
+    ldrb w14, [x20, #FI_DI_RD]
+    ldr w12, [x19, x14, lsl #2]
+    \insn w12, [x9, x11]
+.endif
+    ADVANCE
+.endm
+
+.macro TH_STORE_LOOP
+32:
+    cbz w15, 33f
+    rbit w16, w15
+    clz w16, w16
+    ldr w17, [x19, x16, lsl #2]
+    str w17, [x9], #4
+    sub w10, w15, #1
+    and w15, w15, w10
+    b 32b
+33:
+.endm
+
+// Writes the registers of the list loaded from x9 (ascending), as Ldm does.
+.macro TH_LOAD_LOOP
+30:
+    cbz w15, 31f
+    rbit w16, w15
+    clz w16, w16
+    ldr w17, [x9], #4
+    str w17, [x19, x16, lsl #2]
+    sub w10, w15, #1
+    and w15, w15, w10
+    b 30b
+31:
+.endm
+
+    THLOG h_ThumbAnd, 0
+    THLOG h_ThumbEor, 1
+    THLOG h_ThumbOrr, 2
+    THLOG h_ThumbBic, 3
+    THLOG h_ThumbMvn, 4
+    THLOG h_ThumbTst, 5
+
+    THARITH h_ThumbAddReg3, adds, FI_DP_RN, 0, 0, 1
+    THARITH h_ThumbSubReg3, subs, FI_DP_RN, 0, 0, 1
+    THARITH h_ThumbAddImm3, adds, FI_DP_RN, 1, 0, 1
+    THARITH h_ThumbSubImm3, subs, FI_DP_RN, 1, 0, 1
+    THARITH h_ThumbCmpImm8, subs, FI_DI_RD, 1, 0, 0
+    THARITH h_ThumbAddImm8, adds, FI_DI_RD, 1, 0, 1
+    THARITH h_ThumbSubImm8, subs, FI_DI_RD, 1, 0, 1
+    THARITH h_ThumbAdc, adcs, FI_DI_RD, 0, 1, 1
+    THARITH h_ThumbSbc, sbcs, FI_DI_RD, 0, 1, 1
+    THARITH h_ThumbNeg, subs, -1, 0, 0, 1
+    THARITH h_ThumbCmpReg, subs, FI_DI_RD, 0, 0, 0
+    THARITH h_ThumbCmpHi, subs, FI_DI_RD, 0, 0, 0
+    THARITH h_ThumbCmn, adds, FI_DI_RD, 0, 0, 0
+
+    THSHIFTI h_ThumbLslImm, 0
+    THSHIFTI h_ThumbLsrImm, 1
+    THSHIFTI h_ThumbAsrImm, 2
+    THSHIFTR h_ThumbLslReg, 0
+    THSHIFTR h_ThumbLsrReg, 1
+    THSHIFTR h_ThumbAsrReg, 2
+    THSHIFTR h_ThumbRor, 3
+
+    THUNARY h_ThumbSxth, 0
+    THUNARY h_ThumbSxtb, 1
+    THUNARY h_ThumbUxth, 2
+    THUNARY h_ThumbUxtb, 3
+    THUNARY h_ThumbRev, 4
+    THUNARY h_ThumbRev16, 5
+    THUNARY h_ThumbRevsh, 6
+
+    THMEM h_ThumbLdrReg, ldr, 1, 0
+    THMEM h_ThumbStrReg, str, 0, 0
+    THMEM h_ThumbLdrImm5, ldr, 1, 1
+    THMEM h_ThumbStrImm5, str, 0, 1
+    THMEM h_ThumbLdrbReg, ldrb, 1, 0
+    THMEM h_ThumbStrbReg, strb, 0, 0
+    THMEM h_ThumbLdrbImm5, ldrb, 1, 1
+    THMEM h_ThumbStrbImm5, strb, 0, 1
+    THMEM h_ThumbLdrhReg, ldrh, 1, 0
+    THMEM h_ThumbStrhReg, strh, 0, 0
+    THMEM h_ThumbLdrhImm5, ldrh, 1, 1
+    THMEM h_ThumbStrhImm5, strh, 0, 1
+    THMEM h_ThumbLdrsb, ldrsb, 1, 0
+    THMEM h_ThumbLdrsh, ldrsh, 1, 0
+    THMEM h_ThumbLdrSp, ldr, 1, 2
+    THMEM h_ThumbStrSp, str, 0, 2
+    THMEM h_ThumbLdrPc, ldr, 1, 3
+
+L(h_ThumbAddPcImm):
+    ldr w12, [x20, #FI_DP_IMM]
+    TH_STORE_RD w12
+    ADVANCE
+
+L(h_ThumbAddSpImm):
+    ldr w13, [x19, #52]
+    ldr w14, [x20, #FI_DP_IMM]
+    add w12, w13, w14
+    TH_STORE_RD w12
+    ADVANCE
+
+L(h_ThumbAddSpImm7):
+    ldr w13, [x19, #52]
+    ldr w14, [x20, #FI_DP_IMM]
+    add w13, w13, w14
+    str w13, [x19, #52]
+    ADVANCE
+
+L(h_ThumbSubSpImm7):
+    ldr w13, [x19, #52]
+    ldr w14, [x20, #FI_DP_IMM]
+    sub w13, w13, w14
+    str w13, [x19, #52]
+    ADVANCE
+
+// Add / Mov of a high register: a write to the PC is a branch, left to C++
+L(h_ThumbAddHi):
+    ldrb w14, [x20, #FI_DI_RD]
+    cmp w14, #15
+    b.eq L(bail)
+    ldr w13, [x19, x14, lsl #2]
+    ldrb w15, [x20, #FI_DP_RM]
+    ldr w15, [x19, x15, lsl #2]
+    add w12, w13, w15
+    str w12, [x19, x14, lsl #2]
+    ADVANCE
+
+L(h_ThumbMovHi):
+    ldrb w14, [x20, #FI_DI_RD]
+    cmp w14, #15
+    b.eq L(bail)
+    ldrb w15, [x20, #FI_DP_RM]
+    ldr w12, [x19, x15, lsl #2]
+    str w12, [x19, x14, lsl #2]
+    ADVANCE
+
+L(h_ThumbPush):
+    BLOCK_PREP 13
+    TH_STORE_LOOP
+    ldrsb w10, [x20, #FI_LSM_BASE_OFF]
+    add w10, w14, w10
+    str w10, [x19, #52]
+    ADVANCE
+
+L(h_ThumbPop):
+    BLOCK_PREP 13
+    TH_LOAD_LOOP
+    ldrsh w10, [x20, #FI_LSM_WB_DELTA]
+    add w10, w14, w10
+    str w10, [x19, #52]
+    ldrh w15, [x20, #FI_LSM_REG_LIST]
+    tbnz w15, #15, 34f
+    ADVANCE
+34:                                // a pop of the PC returns: Bx-like, no mode switch check beyond bit 0
+    ldr w10, [x19, #60]
+    and w11, w10, #1
+    strb w11, [x19, #FI_ST_THUMB]
+    bic w21, w10, #1
+    TICKS
+    CHAIN
+
+L(h_ThumbLdmia):
+    BLOCK_PREP
+    TH_LOAD_LOOP
+    ldrh w15, [x20, #FI_LSM_REG_LIST]
+    lsr w15, w15, w13
+    tbnz w15, #0, 35f           // the base is in the list: no writeback
+    ldrsh w10, [x20, #FI_LSM_WB_DELTA]
+    add w10, w14, w10
+    str w10, [x19, x13, lsl #2]
+35:
+    ADVANCE
+
+L(h_ThumbStmia):
+    BLOCK_PREP
+    TH_STORE_LOOP
+    ldrsh w10, [x20, #FI_LSM_WB_DELTA]
+    add w10, w14, w10
+    str w10, [x19, x13, lsl #2]
+    ADVANCE
+
+L(h_ThumbBCond):
+    COND_CHECK L(cond_fail)
+    ldr w21, [x20, #FI_BR_TARGET]
+    TICKS
+    CHAIN
+
+L(h_ThumbB):
+    ldr w21, [x20, #FI_BR_TARGET]
+    TICKS
+    CHAIN
+
+L(h_ThumbBx):
+    ldrb w9, [x20, #FI_DP_RM]
+    ldr w10, [x19, x9, lsl #2]
+    and w11, w10, #1
+    strb w11, [x19, #FI_ST_THUMB]
+    bic w21, w10, #1
+    TICKS
+    CHAIN
+
+L(h_ThumbBlxReg):
+    ldrb w9, [x20, #FI_DP_RM]
+    ldr w10, [x19, x9, lsl #2]
+    add w9, w21, #2
+    orr w9, w9, #1
+    str w9, [x19, #56]
+    and w11, w10, #1
+    strb w11, [x19, #FI_ST_THUMB]
+    bic w21, w10, #1
+    TICKS
+    CHAIN
+
+L(h_ThumbBl):
+    ldr w9, [x20, #FI_BR_LR]
+    str w9, [x19, #56]
+    ldr w21, [x20, #FI_BR_TARGET]
+    TICKS
+    CHAIN
+
+L(h_ThumbBlxImm):
+    ldr w9, [x20, #FI_BR_LR]
+    str w9, [x19, #56]
+    strb wzr, [x19, #FI_ST_THUMB]
+    ldr w21, [x20, #FI_BR_TARGET]
+    TICKS
+    CHAIN
 
 L(h_LdrImm):
     COND_CHECK L(cond_fail)

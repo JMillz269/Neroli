@@ -45,6 +45,26 @@
 #define FI_ST_PAGE_POINTERS 64
 #define FI_ST_LAZY_OP 72
 #define FI_ST_NZCV 92
+#define FI_ST_VFP 100
+#define FI_ST_FPSCR 356
+// DecodedInst, VFP, VFP immediate and fused formats
+#define FI_VFP_SD 4
+#define FI_VFP_SN 5
+#define FI_VFP_SM 6
+#define FI_VFP_RT 7
+#define FI_VFP_RT2 8
+#define FI_VFP_RN 9
+#define FI_VFP_OFFSET 10
+#define FI_VFP_FLAGS 12
+#define FI_VIMM_SD 4
+#define FI_VIMM_LO 8
+#define FI_VIMM_HI 12
+#define FI_FUSED_RN 4
+#define FI_FUSED_RM 5
+#define FI_FUSED_COND 6
+#define FI_FUSED_SIZE 7
+#define FI_FUSED_IMM 8
+#define FI_FUSED_TARGET 12
 
 // BasicBlock (fastinterp_types.h) and the context the C++ side hands the assembly (AsmCtx)
 #define FI_BB_START_PC 0
