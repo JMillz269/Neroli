@@ -1,0 +1,264 @@
+// Copyright 2026 Citra Emulator Project / Azahar Emulator Project
+// Licensed under GPLv2 or any later version
+// Refer to the misc/licenses/gplv2.txt file included.
+
+// Runs random blocks through the real FastInterp::ExecuteBlock and prints one line per block with a
+// hash of everything it left behind (registers, PC, flags, ticks, memory). Built twice, with and
+// without the assembly core (FASTINTERP_USE_ASM), and the two outputs must be identical: that tests
+// the assembly core inside the interpreter, including the hand-over to the C++ handlers for the
+// instructions it does not run and for lazy flags. See tests/run_integration_test.sh.
+//
+// The memory system, the timer and SVC calls are stubs over a flat arena.
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <random>
+#include <vector>
+
+#include "core/arm/dynarmic/arm_tick_counts.h"
+#include "core/arm/fastinterp/fastinterp.h"
+#include "core/core.h"
+#include "core/core_timing.h"
+#include "core/hle/kernel/svc.h"
+#include "core/memory.h"
+
+namespace {
+constexpr u32 ARENA_PAGES = 16;
+constexpr u32 PAGE_BYTES = 4096;
+std::vector<u8> g_arena;
+
+u8* ArenaAt(u32 addr) {
+    return addr < g_arena.size() - 8 ? g_arena.data() + addr : nullptr;
+}
+u32 Unmapped(u32 addr) {
+    return addr * 2654435761u;
+}
+} // namespace
+
+// ---- Stubs ----------------------------------------------------------------------------------
+
+namespace Core {
+u64 TicksForInstruction(bool, u32) {
+    return 1;
+}
+void Timing::Timer::AddTicks(u64) {}
+s64 Timing::Timer::GetDowncount() const {
+    return 0;
+}
+} // namespace Core
+
+namespace Kernel {
+class SVC {}; // The real one is private to svc.cpp; the stub SVCContext needs a complete type
+SVCContext::SVCContext(Core::System&) {}
+SVCContext::~SVCContext() = default;
+void SVCContext::CallSVC(u32) {}
+} // namespace Kernel
+
+namespace Memory {
+u8 MemorySystem::Read8(VAddr a) {
+    u8* p = ArenaAt(a);
+    return p ? *p : static_cast<u8>(Unmapped(a));
+}
+u16 MemorySystem::Read16(VAddr a) {
+    u8* p = ArenaAt(a);
+    u16 v = static_cast<u16>(Unmapped(a));
+    if (p) {
+        std::memcpy(&v, p, 2);
+    }
+    return v;
+}
+u32 MemorySystem::Read32(VAddr a) {
+    u8* p = ArenaAt(a);
+    u32 v = Unmapped(a);
+    if (p) {
+        std::memcpy(&v, p, 4);
+    }
+    return v;
+}
+u64 MemorySystem::Read64(VAddr a) {
+    return (static_cast<u64>(Read32(a + 4)) << 32) | Read32(a);
+}
+void MemorySystem::Write8(VAddr a, u8 v) {
+    if (u8* p = ArenaAt(a)) {
+        *p = v;
+    }
+}
+void MemorySystem::Write16(VAddr a, u16 v) {
+    if (u8* p = ArenaAt(a)) {
+        std::memcpy(p, &v, 2);
+    }
+}
+void MemorySystem::Write32(VAddr a, u32 v) {
+    if (u8* p = ArenaAt(a)) {
+        std::memcpy(p, &v, 4);
+    }
+}
+bool MemorySystem::WriteExclusive8(VAddr a, u8 v, u8) {
+    Write8(a, v);
+    return true;
+}
+bool MemorySystem::WriteExclusive16(VAddr a, u16 v, u16) {
+    Write16(a, v);
+    return true;
+}
+bool MemorySystem::WriteExclusive32(VAddr a, u32 v, u32) {
+    Write32(a, v);
+    return true;
+}
+bool MemorySystem::WriteExclusive64(VAddr a, u64 v, u64) {
+    Write32(a, static_cast<u32>(v));
+    Write32(a + 4, static_cast<u32>(v >> 32));
+    return true;
+}
+} // namespace Memory
+
+// ---- The test -------------------------------------------------------------------------------
+
+namespace Core::FastInterp {
+
+struct AsmTestAccess {
+    static u64 Run(ARM_FastInterp& interp, BasicBlock* block) {
+        return interp.ExecuteBlock(block);
+    }
+    static InterpreterState& State(ARM_FastInterp& interp) {
+        return interp.state_;
+    }
+};
+
+namespace {
+
+u64 Fnv(u64 h, const void* data, size_t n) {
+    const u8* p = static_cast<const u8*>(data);
+    for (size_t i = 0; i < n; ++i) {
+        h = (h ^ p[i]) * 1099511628211ull;
+    }
+    return h;
+}
+
+constexpr Opcode OPS[] = {
+    // In the assembly core
+    Opcode::Nop, Opcode::And, Opcode::Eor, Opcode::Sub, Opcode::Rsb, Opcode::Add, Opcode::Orr,
+    Opcode::Mov, Opcode::Bic, Opcode::Mvn, Opcode::LdrImm, Opcode::StrImm, Opcode::LdrBImm,
+    Opcode::StrBImm,
+    // Not yet: they run in the C++ handlers between the assembly runs (flags become lazy)
+    Opcode::Adc, Opcode::Sbc, Opcode::Rsc, Opcode::AddS, Opcode::SubS, Opcode::AndS, Opcode::MovS,
+    Opcode::Cmp, Opcode::Tst, Opcode::OrrS, Opcode::EorS, Opcode::LdrHImm, Opcode::StrHImm,
+};
+
+u32 R(std::mt19937& rng) {
+    return static_cast<u32>(rng());
+}
+u32 Interesting(std::mt19937& rng) {
+    static constexpr u32 v[] = {0, 1, 2, 31, 32, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0x12345678};
+    return rng() % 3 == 0 ? v[rng() % std::size(v)] : R(rng);
+}
+
+} // namespace
+} // namespace Core::FastInterp
+
+int main(int argc, char** argv) {
+    using namespace Core::FastInterp;
+    const u32 iterations = argc > 1 ? static_cast<u32>(std::atoi(argv[1])) : 5000;
+    std::mt19937 rng(argc > 2 ? static_cast<u32>(std::atoi(argv[2])) : 1);
+
+    alignas(16) static char dummy_system[256];
+    alignas(16) static char dummy_memory[256];
+    // On the heap: the block cache is a member, much larger than a stack
+    auto interp_owner = std::make_unique<ARM_FastInterp>(
+        reinterpret_cast<Core::System&>(dummy_system),
+        reinterpret_cast<Memory::MemorySystem&>(dummy_memory), 0, nullptr);
+    ARM_FastInterp& interp = *interp_owner;
+    std::vector<u8*> table(1u << 20, nullptr);
+    auto block = std::make_unique<BasicBlock>();
+
+    for (u32 it = 0; it < iterations; ++it) {
+        g_arena.assign(ARENA_PAGES * PAGE_BYTES + PAGE_BYTES, 0);
+        for (auto& b : g_arena) {
+            b = static_cast<u8>(rng());
+        }
+        const u32 unmapped = rng() % 4 == 0 ? R(rng) : 0;
+        std::fill(table.begin(), table.begin() + ARENA_PAGES, nullptr);
+        for (u32 p = 0; p < ARENA_PAGES; ++p) {
+            table[p] = ((unmapped >> p) & 1) ? nullptr : g_arena.data() + p * PAGE_BYTES;
+        }
+
+        InterpreterState& st = AsmTestAccess::State(interp);
+        st.regs.fill(0);
+        for (u32 i = 0; i < 15; ++i) {
+            st.regs[i] = rng() % 5 != 0 ? (rng() % ARENA_PAGES) * PAGE_BYTES + rng() % PAGE_BYTES
+                                        : Interesting(rng);
+        }
+        st.regs[15] = 0;
+        st.lazy_flags = LazyFlags{};
+        st.lazy_flags.nzcv = R(rng) & 0xF0000000u;
+        if (rng() % 3 == 0) {
+            st.lazy_flags.op = FlagOp::Add;
+            st.lazy_flags.result = R(rng);
+            st.lazy_flags.operand1 = R(rng);
+            st.lazy_flags.operand2 = R(rng);
+        }
+        st.cpsr_other = 0x10;
+        st.thumb_mode = false;
+        st.page_pointers = table.data();
+
+        std::memset(block.get(), 0, sizeof(BasicBlock));
+        block->start_pc = 0x100000 + 4 * (rng() % 1000);
+        const u32 count = 1 + rng() % 30;
+        u32 pc = block->start_pc;
+        for (u32 i = 0; i < count; ++i) {
+            DecodedInst d{};
+            std::memset(&d, 0, sizeof(d));
+            d.opcode = OPS[rng() % std::size(OPS)];
+            d.cond = rng() % 3 == 0 ? static_cast<u8>(rng() % 15) : 0xE;
+            d.rd = static_cast<u8>(rng() % 15);
+            d.dp.rn = static_cast<u8>(rng() % 15);
+            d.dp.rm = rng() % 3 == 0 ? 0xFF : static_cast<u8>(rng() % 15);
+            d.dp.rs = rng() % 25 == 0 ? static_cast<u8>(rng() % 15) : 0xFF;
+            d.dp.shift_type = static_cast<ShiftType>(rng() % 4);
+            d.dp.shift_imm = static_cast<u8>(rng() % 32);
+            d.dp.imm = Interesting(rng);
+            d.inst_size = 4;
+            d.ticks = static_cast<u8>(1 + rng() % 4);
+            if (d.opcode == Opcode::LdrImm || d.opcode == Opcode::StrImm ||
+                d.opcode == Opcode::LdrBImm || d.opcode == Opcode::StrBImm ||
+                d.opcode == Opcode::LdrHImm || d.opcode == Opcode::StrHImm) {
+                d.ls.rn = d.dp.rn;
+                d.ls.offset = static_cast<s32>(rng() % 12 == 0 ? Interesting(rng)
+                                                               : rng() % 2048 - 1024);
+            }
+            block->instructions[i] = d;
+            pc += 4;
+        }
+        DecodedInst end{};
+        if (rng() % 2) {
+            end.opcode = Opcode::B;
+            end.cond = rng() % 3 == 0 ? static_cast<u8>(rng() % 15) : 0xE;
+            end.branch.target = 0x200000 + 4 * (rng() % 1000);
+            end.inst_size = 4;
+            end.ticks = 3;
+            block->instructions[count] = end;
+            end = DecodedInst{};
+            end.opcode = Opcode::EndBlock;
+            block->instructions[count + 1] = end;
+            block->inst_count = static_cast<u16>(count + 1);
+        } else {
+            end.opcode = Opcode::EndBlock;
+            block->instructions[count] = end;
+            block->inst_count = static_cast<u16>(count);
+        }
+        block->end_pc = pc;
+
+        const u64 executed = AsmTestAccess::Run(interp, block.get());
+
+        u64 h = 1469598103934665603ull;
+        h = Fnv(h, st.regs.data(), 64);
+        h = Fnv(h, &st.lazy_flags, sizeof(st.lazy_flags));
+        h = Fnv(h, &st.thumb_mode, 1);
+        h = Fnv(h, &executed, 8);
+        h = Fnv(h, g_arena.data(), g_arena.size());
+        std::printf("%u %016llx\n", it, static_cast<unsigned long long>(h));
+    }
+    return 0;
+}

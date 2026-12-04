@@ -10,6 +10,7 @@
 #include "common/logging/log.h"
 #include "core/arm/dynarmic/arm_tick_counts.h"
 #include "core/arm/fastinterp/fastinterp.h"
+#include "core/arm/fastinterp/fastinterp_asm.h"
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/hle/kernel/svc.h"
@@ -555,10 +556,24 @@ u64 ARM_FastInterp::ExecuteBlock(BasicBlock* block) {
 #define SYNC_PC() (state_.regs[15] = local_pc)
 
 // No bounds check: every block ends with an EndBlock terminator.
+#ifdef FASTINTERP_ASM
+// The instructions written in assembly run there, many at a time (fastinterp_asm.h); the ones
+// that are not, and the ones it hands back, run in the handlers below as before.
+#define NEXT_INST()                                                                                \
+    do {                                                                                           \
+        if (ASM_IMPLEMENTED[static_cast<size_t>(inst->opcode)]) {                                  \
+            goto asm_run;                                                                          \
+        }                                                                                          \
+        goto* dispatch_table[static_cast<size_t>(inst->opcode)];                                   \
+    } while (0)
+#else
+#define NEXT_INST() goto* dispatch_table[static_cast<size_t>(inst->opcode)]
+#endif
+
 #define DISPATCH()                                                                                 \
     do {                                                                                           \
         ++inst;                                                                                    \
-        goto* dispatch_table[static_cast<size_t>(inst->opcode)];                                   \
+        NEXT_INST();                                                                               \
     } while (0)
 
 #define CHECK_COND()                                                                               \
@@ -759,7 +774,7 @@ u64 ARM_FastInterp::ExecuteBlock(BasicBlock* block) {
     // must not execute their stale instructions.
     if (inst >= end)
         goto done;
-    goto* dispatch_table[static_cast<size_t>(inst->opcode)];
+    NEXT_INST();
 
     // ========================================================================
     // Instruction Handlers
@@ -786,6 +801,16 @@ u64 ARM_FastInterp::ExecuteBlock(BasicBlock* block) {
 #include "handlers/fused.inc"
     // clang-format on
 
+#ifdef FASTINTERP_ASM
+asm_run : {
+    const AsmResult r = fastinterp_asm_run(&state_, inst, local_pc, COND_LUT.data());
+    inst = r.inst;
+    local_pc = r.pc;
+    executed += r.ticks;
+    goto* dispatch_table[static_cast<size_t>(inst->opcode)];
+}
+#endif
+
 chain:
     SYNC_PC();
 
@@ -800,7 +825,7 @@ chain:
             inst = block->instructions.data();
             end = inst + block->inst_count;
             if (inst < end) {
-                goto* dispatch_table[static_cast<size_t>(inst->opcode)];
+                NEXT_INST();
             }
         }
 
@@ -813,7 +838,7 @@ chain:
             inst = block->instructions.data();
             end = inst + block->inst_count;
             if (inst < end) {
-                goto* dispatch_table[static_cast<size_t>(inst->opcode)];
+                NEXT_INST();
             }
         }
 
@@ -830,7 +855,7 @@ chain:
             inst = block->instructions.data();
             end = inst + block->inst_count;
             if (inst < end) {
-                goto* dispatch_table[static_cast<size_t>(inst->opcode)];
+                NEXT_INST();
             }
         }
     }

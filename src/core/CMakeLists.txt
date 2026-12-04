@@ -578,7 +578,19 @@ if (NOT MSVC)
         arm/fastinterp/fastinterp_decode.cpp
         arm/fastinterp/fastinterp_flags.h
         arm/fastinterp/fastinterp_types.h
+        arm/fastinterp/fastinterp_asm.h
+        arm/fastinterp/fastinterp_asm_defs.h
     )
+
+    # The core of the interpreter in arm64 assembly (fastinterp_asm.h), where the host is arm64.
+    # The C++ interpreter stays the reference and the fallback for what it does not implement.
+    option(FASTINTERP_ASM "Run FastInterp's hot instructions in arm64 assembly" ON)
+    if (FASTINTERP_ASM AND "arm64" IN_LIST ARCHITECTURE)
+        target_sources(citra_core PRIVATE arm/fastinterp/fastinterp_arm64.S)
+        set_source_files_properties(arm/fastinterp/fastinterp_arm64.S PROPERTIES LANGUAGE ASM)
+        target_compile_definitions(citra_core PRIVATE FASTINTERP_USE_ASM=1)
+        message(STATUS "FastInterp: arm64 assembly core")
+    endif()
 endif()
 
 if (CITRA_USE_PRECOMPILED_HEADERS)
