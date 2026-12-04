@@ -2535,6 +2535,281 @@ L(h_StrBImm):
     ADVANCE
 
 // ---------------------------------------------------------------------------------------------
+// Status registers, coprocessor, exclusives, SVC, Invalid
+// ---------------------------------------------------------------------------------------------
+
+// w12 = the CPSR (GetCPSR: flags, the other bits, the T bit from the mode). Needs LOAD_FLAGS.
+.macro GET_CPSR
+    ldr w12, [x19, #FI_ST_CPSR_OTHER]
+    and w12, w12, #0x0FFFFFFF
+    and w16, w17, #0xF0000000
+    orr w12, w12, w16
+    ldrb w16, [x19, #FI_ST_THUMB]
+    bfi w12, w16, #5, #1
+.endm
+
+L(h_Mrs):
+    ldrb w14, [x20, #FI_DI_RD]
+    cmp w14, #15
+    b.eq L(bail)
+    COND_CHECK L(cond_fail)
+    LOAD_FLAGS
+    GET_CPSR
+    str w12, [x19, x14, lsl #2]
+    ADVANCE
+
+L(h_Msr):
+    COND_CHECK L(cond_fail)
+    LOAD_FLAGS
+    ldrb w13, [x20, #FI_DP_RM]
+    cmp w13, #0xFF
+    b.eq 1f
+    ldr w13, [x19, x13, lsl #2]
+    b 2f
+1:
+    ldr w13, [x20, #FI_DP_IMM]
+2:
+    ldrb w15, [x20, #FI_DP_FLAGS]
+    mov w14, #0
+    tbz w15, #0, 3f
+    orr w14, w14, #0x000000FF
+3:
+    tbz w15, #1, 4f
+    orr w14, w14, #0x0000FF00
+4:
+    tbz w15, #2, 5f
+    orr w14, w14, #0x00FF0000
+5:
+    tbz w15, #3, 6f
+    orr w14, w14, #0xFF000000
+6:
+    GET_CPSR
+    bic w12, w12, w14
+    and w13, w13, w14
+    orr w12, w12, w13
+    and w13, w12, #0xF0000000
+    str w13, [x19, #FI_ST_NZCV]
+    strb wzr, [x19, #FI_ST_LAZY_OP]
+    and w12, w12, #0x0FFFFFFF
+    str w12, [x19, #FI_ST_CPSR_OTHER]
+    ADVANCE
+
+// MRC p15: only the thread registers (c13, c0, opc1 0, opc2 2 and 3) read as anything but 0. A
+// destination of r15 sets the flags from the top four bits (SetCPSR, as the C++ handler).
+L(h_Mrc):
+    COND_CHECK L(cond_fail)
+    mov w12, #0
+    ldrb w13, [x20, #FI_DP_RN]
+    ldrb w14, [x20, #FI_DP_RM]
+    ldrb w15, [x20, #FI_DP_SHIFT_IMM]
+    orr w14, w14, w15
+    cmp w13, #13
+    ccmp w14, #0, #0, eq
+    b.ne 2f
+    ldr w15, [x20, #FI_DP_IMM]
+    cmp w15, #2
+    b.ne 1f
+    ldr w12, [x19, #FI_ST_UPRW]
+    b 2f
+1:
+    cmp w15, #3
+    b.ne 2f
+    ldr w12, [x19, #FI_ST_URO]
+2:
+    ldrb w14, [x20, #FI_DI_RD]
+    cmp w14, #15
+    b.eq 3f
+    str w12, [x19, x14, lsl #2]
+    ADVANCE
+3:
+    and w13, w12, #0xF0000000
+    str w13, [x19, #FI_ST_NZCV]
+    strb wzr, [x19, #FI_ST_LAZY_OP]
+    ldr w13, [x19, #FI_ST_CPSR_OTHER]
+    and w13, w13, #0x0FFFFFFF
+    ldrb w16, [x19, #FI_ST_THUMB]
+    bfi w13, w16, #5, #1
+    str w13, [x19, #FI_ST_CPSR_OTHER]
+    ADVANCE
+
+L(h_Mcr):
+    COND_CHECK L(cond_fail)
+    ldrb w13, [x20, #FI_DP_RN]
+    ldrb w14, [x20, #FI_DP_RM]
+    ldrb w15, [x20, #FI_DP_SHIFT_IMM]
+    orr w14, w14, w15
+    cmp w13, #13
+    ccmp w14, #0, #0, eq
+    b.ne 2f
+    ldr w15, [x20, #FI_DP_IMM]
+    ldrb w14, [x20, #FI_DI_RD]
+    ldr w12, [x19, x14, lsl #2]
+    cmp w15, #2
+    b.ne 1f
+    str w12, [x19, #FI_ST_UPRW]
+    b 2f
+1:
+    cmp w15, #3
+    b.ne 2f
+    str w12, [x19, #FI_ST_URO]
+2:
+    ADVANCE
+
+L(h_Clrex):
+    ldr x9, [x25, #FI_CTX_EXCL]
+    strb wzr, [x9, #FI_EX_VALID]
+    ADVANCE
+
+// LDREX{,B,H,D}: the load and the reservation (address, value, size). An unaligned address, an
+// unmapped page or a destination of r15 are left to the C++ handler.
+.macro LDREX name, ldinsn, size, wide
+L(h_\name):
+    ldrb w14, [x20, #FI_DI_RD]
+.if \wide
+    cmp w14, #14
+    b.hs L(bail)
+.else
+    cmp w14, #15
+    b.eq L(bail)
+.endif
+    COND_CHECK L(cond_fail)
+    ldrb w13, [x20, #FI_DP_RN]
+    ldr w13, [x19, x13, lsl #2]
+.if \size > 1
+    tst w13, #(\size - 1)
+    b.ne L(bail)
+.endif
+    lsr w15, w13, #12
+    ldr x15, [x23, x15, lsl #3]
+    cbz x15, L(bail)
+    and w16, w13, #0xFFF
+.if \wide
+    ldr x12, [x15, x16]
+.else
+    \ldinsn w12, [x15, x16]
+.endif
+    ldr x9, [x25, #FI_CTX_EXCL]
+    str w13, [x9, #FI_EX_ADDR]
+    str x12, [x9, #FI_EX_VALUE]
+    mov w10, #\size
+    strb w10, [x9, #FI_EX_SIZE]
+    mov w10, #1
+    strb w10, [x9, #FI_EX_VALID]
+    str w12, [x19, x14, lsl #2]
+.if \wide
+    lsr x12, x12, #32
+    add w14, w14, #1
+    str w12, [x19, x14, lsl #2]
+.endif
+    ADVANCE
+.endm
+
+LDREX Ldrex, ldr, 4, 0
+LDREX Ldrexb, ldrb, 1, 0
+LDREX Ldrexh, ldrh, 2, 0
+LDREX Ldrexd, ldr, 8, 1
+
+// STREX{,B,H,D}: succeeds when the reservation is valid, of this address and size, and the
+// word in memory still holds the value that was loaded (a compare and swap, as the C++ handler's
+// AtomicCompareAndSwap); either way the reservation ends. Rd = 0 on success, 1 on failure.
+.macro STREX name, ldx, stx, ext, size, wide
+L(h_\name):
+    COND_CHECK L(cond_fail)
+    ldrb w13, [x20, #FI_DP_RN]
+    ldr w13, [x19, x13, lsl #2]
+    ldr x9, [x25, #FI_CTX_EXCL]
+    mov w16, #1
+    ldrb w10, [x9, #FI_EX_VALID]
+    cbz w10, 3f
+    ldr w10, [x9, #FI_EX_ADDR]
+    cmp w10, w13
+    b.ne 3f
+    ldrb w10, [x9, #FI_EX_SIZE]
+    cmp w10, #\size
+    b.ne 3f
+.if \size > 1
+    tst w13, #(\size - 1)
+    b.ne L(bail)
+.endif
+    lsr w15, w13, #12
+    ldr x15, [x23, x15, lsl #3]
+    cbz x15, L(bail)
+    and w14, w13, #0xFFF
+    add x15, x15, x14
+    ldrb w14, [x20, #FI_DP_RM]
+    ldr w12, [x19, x14, lsl #2]
+.if \wide
+    add w14, w14, #1
+    ldr w11, [x19, x14, lsl #2]
+    orr x12, x12, x11, lsl #32
+    ldr x10, [x9, #FI_EX_VALUE]
+1:
+    ldaxr x16, [x15]
+    cmp x16, x10
+    b.ne 2f
+    stlxr w11, x12, [x15]
+.else
+    ldr x10, [x9, #FI_EX_VALUE]
+    \ext w10, w10
+1:
+    \ldx w16, [x15]
+    cmp w16, w10
+    b.ne 2f
+    \stx w11, w12, [x15]
+.endif
+    cbnz w11, 1b
+    dmb ish
+    mov w16, #0
+    b 3f
+2:
+    clrex
+    mov w16, #1
+3:
+    strb wzr, [x9, #FI_EX_VALID]
+    ldrb w14, [x20, #FI_DI_RD]
+    str w16, [x19, x14, lsl #2]
+    ADVANCE
+.endm
+
+STREX Strex, ldaxr, stlxr, mov, 4, 0
+STREX Strexb, ldaxrb, stlxrb, uxtb, 1, 0
+STREX Strexh, ldaxrh, stlxrh, uxth, 2, 0
+STREX Strexd, ldaxr, stlxr, mov, 8, 1
+
+// SVC: the PC and the ticks go to the state and the timer, the kernel call is C++ (the trampoline
+// of ExecuteBlock), and the block ends: the kernel may have switched the thread.
+.macro SWI name
+L(h_\name):
+    COND_CHECK L(cond_fail)
+    ldrb w9, [x20, #FI_DI_INST_SIZE]
+    add w21, w21, w9
+    str w21, [x19, #60]
+    ldrb w9, [x20, #FI_DI_TICKS]
+    add w22, w22, w9
+    mov x0, x25
+    ldr w1, [x20, #FI_DI_IMM32]
+    and w1, w1, #0xFF
+    mov w2, w22
+    ldr x9, [x25, #FI_CTX_SWI]
+    blr x9
+    ldr w21, [x19, #60]
+    mov w22, #0
+    mov w9, #1
+    str w9, [x25, #FI_CTX_EXIT]
+    mov x0, #0
+    b L(exit)
+.endm
+
+SWI Swi
+SWI ThumbSwi
+
+L(h_Invalid):
+    mov w9, #1
+    str w9, [x25, #FI_CTX_EXIT]
+    mov x0, #0
+    b L(exit)
+
+// ---------------------------------------------------------------------------------------------
 // The jump table: the offset of each opcode's handler from the table, bail for the ones that are
 // not written in assembly yet.
 // ---------------------------------------------------------------------------------------------

@@ -840,12 +840,28 @@ u64 ARM_FastInterp::ExecuteBlock(BasicBlock* block) {
 
 #ifdef FASTINTERP_ASM
 asm_run : {
-    AsmCtx ctx{block, chain_count, 0};
+    static_assert(offsetof(ExclusiveReservation, addr) == FI_EX_ADDR &&
+                  offsetof(ExclusiveReservation, value) == FI_EX_VALUE &&
+                  offsetof(ExclusiveReservation, size) == FI_EX_SIZE &&
+                  offsetof(ExclusiveReservation, valid) == FI_EX_VALID);
+    // SVC: the assembly has put the PC and ticks away; the kernel call is made here (a lambda of
+    // this member function, so it may use the private svc_context_ and the timer)
+    void (*const swi_fn)(AsmCtx*, u32, u32) = [](AsmCtx* c, u32 svc_num, u32 ticks) {
+        auto* self = static_cast<ARM_FastInterp*>(c->self);
+        // Flush accumulated ticks to the timer before the kernel call so it sees the right time
+        self->timer->AddTicks(static_cast<u64>(c->executed) + ticks);
+        c->executed = 0;
+        self->svc_context_->CallSVC(svc_num);
+    };
+    AsmCtx ctx{block, chain_count, 0, static_cast<u32>(executed), 0, &exclusive_, swi_fn, this};
     const AsmResult r = fastinterp_asm_run(&state_, &ctx, inst, local_pc, COND_LUT.data());
     block = ctx.block;
     chain_count = ctx.chain_count;
     local_pc = r.pc;
-    executed += r.ticks;
+    executed = ctx.executed + r.ticks;
+    if (ctx.exit) {
+        goto done; // An SVC or an invalid instruction ended the block
+    }
     if (r.inst == nullptr) {
         goto chain; // The assembly ended on a branch whose next block it does not know
     }

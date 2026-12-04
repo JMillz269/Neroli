@@ -51,8 +51,21 @@ struct AsmResult {
 struct AsmCtx {
     BasicBlock* block; ///< The block being run (the assembly follows chains from it)
     u32 chain_count;   ///< Blocks chained so far (limited to MAX_CHAINS)
+    u32 exit;          ///< Set by the assembly when the block is over (SVC, Invalid)
+    u32 executed;      ///< Ticks run before the call (the SVC flushes them to the timer)
     u32 reserved;
+    void* excl;        ///< The exclusive monitor (ExclusiveReservation) of the interpreter
+    void (*swi)(AsmCtx* ctx, u32 svc_num, u32 ticks); ///< Calls the kernel for an SVC
+    void* self;        ///< The interpreter, for the SVC trampoline
 };
+static_assert(offsetof(AsmCtx, block) == FI_CTX_BLOCK && offsetof(AsmCtx, chain_count) == FI_CTX_CHAIN &&
+              offsetof(AsmCtx, exit) == FI_CTX_EXIT && offsetof(AsmCtx, executed) == FI_CTX_EXECUTED &&
+              offsetof(AsmCtx, excl) == FI_CTX_EXCL && offsetof(AsmCtx, swi) == FI_CTX_SWI &&
+              offsetof(AsmCtx, self) == FI_CTX_SELF);
+static_assert(offsetof(InterpreterState, cp15_thread_uprw) == FI_ST_UPRW &&
+              offsetof(InterpreterState, cp15_thread_uro) == FI_ST_URO &&
+              offsetof(InterpreterState, thumb_mode) == FI_ST_THUMB &&
+              offsetof(InterpreterState, cpsr_other) == FI_ST_CPSR_OTHER);
 
 #ifdef FASTINTERP_ASM
 extern "C" AsmResult fastinterp_asm_run(InterpreterState* state, AsmCtx* ctx,

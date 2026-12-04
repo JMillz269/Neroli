@@ -28,6 +28,14 @@ namespace {
 constexpr u32 ARENA_PAGES = 16;
 constexpr u32 PAGE_BYTES = 4096;
 std::vector<u8> g_arena;
+u64 g_log = 14695981039346656037ull; // the timer ticks and SVC numbers, in order
+void Log(u64 a, u64 b) {
+    u64 v[2] = {a, b};
+    const u8* p = reinterpret_cast<const u8*>(v);
+    for (size_t i = 0; i < sizeof(v); ++i) {
+        g_log = (g_log ^ p[i]) * 1099511628211ull;
+    }
+}
 
 u8* ArenaAt(u32 addr) {
     return addr < g_arena.size() - 8 ? g_arena.data() + addr : nullptr;
@@ -43,7 +51,9 @@ namespace Core {
 u64 TicksForInstruction(bool, u32) {
     return 1;
 }
-void Timing::Timer::AddTicks(u64) {}
+void Timing::Timer::AddTicks(u64 t) {
+    Log(1, t);
+}
 s64 Timing::Timer::GetDowncount() const {
     return 0;
 }
@@ -53,7 +63,9 @@ namespace Kernel {
 class SVC {}; // The real one is private to svc.cpp; the stub SVCContext needs a complete type
 SVCContext::SVCContext(Core::System&) {}
 SVCContext::~SVCContext() = default;
-void SVCContext::CallSVC(u32) {}
+void SVCContext::CallSVC(u32 n) {
+    Log(2, n);
+}
 } // namespace Kernel
 
 namespace Memory {
@@ -124,6 +136,9 @@ struct AsmTestAccess {
     }
     static InterpreterState& State(ARM_FastInterp& interp) {
         return interp.state_;
+    }
+    static auto& Excl(ARM_FastInterp& interp) {
+        return interp.exclusive_;
     }
     static BlockCache& Cache(ARM_FastInterp& interp) {
         return interp.cache_;
@@ -347,6 +362,22 @@ constexpr Opcode MISC_OPS[] = {
     Opcode::Smulwy,
     Opcode::Smlawy,
     Opcode::Smlalxy,
+    Opcode::Invalid,
+    Opcode::Swi,
+    Opcode::ThumbSwi,
+    Opcode::Mrs,
+    Opcode::Msr,
+    Opcode::Mrc,
+    Opcode::Mcr,
+    Opcode::Ldrex,
+    Opcode::Strex,
+    Opcode::Ldrexb,
+    Opcode::Strexb,
+    Opcode::Ldrexh,
+    Opcode::Strexh,
+    Opcode::Ldrexd,
+    Opcode::Strexd,
+    Opcode::Clrex,
 };
 
 bool IsOneOf(Opcode op, const Opcode* list, size_t n) {
@@ -416,6 +447,12 @@ int main(int argc, char** argv) {
                 st.regs[i] = rng() % 300; // shift amounts, including 32 and more
             }
         }
+        if (rng() % 2) {
+            st.regs[1] &= ~7u; // aligned for the exclusives
+            st.regs[2] = st.regs[1] ^ (rng() % 4 == 0 ? 8u : 0u);
+        }
+        st.cp15_thread_uprw = R(rng);
+        st.cp15_thread_uro = R(rng);
         st.regs[15] = 0;
         st.lazy_flags = LazyFlags{};
         st.lazy_flags.nzcv = R(rng) & 0xF0000000u;
@@ -487,6 +524,9 @@ int main(int argc, char** argv) {
                 if (const char* only = std::getenv("FI_MISC_ONLY")) {
                     d.opcode = MISC_OPS[std::atoi(only) % std::size(MISC_OPS)];
                 }
+                if (std::getenv("FI_NEW_ONLY")) { // the last 16 of MISC_OPS
+                    d.opcode = MISC_OPS[std::size(MISC_OPS) - 16 + rng() % 16];
+                }
                 const bool is_misc = IsOneOf(d.opcode, MISC_OPS, std::size(MISC_OPS));
                 const bool is_vfp = IsOneOf(d.opcode, VFP_OPS, std::size(VFP_OPS));
                 const bool is_fused = IsOneOf(d.opcode, FUSED_OPS, std::size(FUSED_OPS));
@@ -527,6 +567,44 @@ int main(int argc, char** argv) {
                         break;
                     case Opcode::Usada8:
                         d.dp.imm = rng() % 10;
+                        break;
+                    case Opcode::Invalid:
+                    case Opcode::Swi:
+                    case Opcode::ThumbSwi:
+                        if (rng() % 4 != 0 && !std::getenv("FI_MISC_ONLY")) {
+                            d.opcode = Opcode::Mrs; // these end the block: only now and then
+                        } else if (d.opcode == Opcode::ThumbSwi) {
+                            d.inst_size = 2;
+                            d.cond = 0xE;
+                        }
+                        d.imm32 = R(rng);
+                        break;
+                    case Opcode::Msr:
+                        d.dp.flags = static_cast<u8>(rng() % 16);
+                        d.dp.rm = rng() % 3 == 0 ? 0xFF : static_cast<u8>(rng() % 10);
+                        d.dp.imm = R(rng);
+                        break;
+                    case Opcode::Mrc:
+                    case Opcode::Mcr:
+                        d.dp.rn = rng() % 4 ? 13 : static_cast<u8>(rng() % 16);
+                        d.dp.rm = rng() % 4 ? 0 : static_cast<u8>(rng() % 3);
+                        d.dp.shift_imm = rng() % 8 ? 0 : 1;
+                        d.dp.imm = rng() % 5 == 0 ? rng() % 6 : 2 + rng() % 2;
+                        if (d.opcode == Opcode::Mrc && rng() % 6 == 0) {
+                            d.rd = 15;
+                        }
+                        break;
+                    case Opcode::Ldrex:
+                    case Opcode::Strex:
+                    case Opcode::Ldrexb:
+                    case Opcode::Strexb:
+                    case Opcode::Ldrexh:
+                    case Opcode::Strexh:
+                    case Opcode::Ldrexd:
+                    case Opcode::Strexd:
+                        d.dp.rn = static_cast<u8>(1 + rng() % 2);
+                        d.rd = static_cast<u8>(rng() % 8); // Rd and Rd + 1 below r15
+                        d.dp.rm = static_cast<u8>(rng() % 8);
                         break;
                     case Opcode::Sxtab16:
                     case Opcode::Uxtab16:
@@ -915,6 +993,15 @@ int main(int argc, char** argv) {
         h = Fnv(h, &st.cpsr_other, 4);
         h = Fnv(h, st.vfp_regs.data(), sizeof(st.vfp_regs));
         h = Fnv(h, &st.fpscr, 4);
+        h = Fnv(h, &st.cp15_thread_uprw, 8);
+        h = Fnv(h, &g_log, 8);
+        {
+            auto& ex = AsmTestAccess::Excl(interp);
+            h = Fnv(h, &ex.addr, 4);
+            h = Fnv(h, &ex.value, 8);
+            h = Fnv(h, &ex.size, 1);
+            h = Fnv(h, &ex.valid, 1);
+        }
         if (std::getenv("FI_DUMP") && it == static_cast<u32>(std::atoi(std::getenv("FI_DUMP")))) {
             for (int i = 0; i < 32; ++i) {
                 std::printf("%08x ", st.vfp_regs[i]);
