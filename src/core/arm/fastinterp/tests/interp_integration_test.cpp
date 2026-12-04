@@ -125,6 +125,9 @@ struct AsmTestAccess {
     static InterpreterState& State(ARM_FastInterp& interp) {
         return interp.state_;
     }
+    static BlockCache& Cache(ARM_FastInterp& interp) {
+        return interp.cache_;
+    }
 };
 
 namespace {
@@ -210,57 +213,105 @@ int main(int argc, char** argv) {
         st.thumb_mode = false;
         st.page_pointers = table.data();
 
-        std::memset(block.get(), 0, sizeof(BasicBlock));
-        block->start_pc = 0x100000 + 4 * (rng() % 1000);
-        const u32 count = 1 + rng() % 30;
-        u32 pc = block->start_pc;
-        for (u32 i = 0; i < count; ++i) {
-            DecodedInst d{};
-            std::memset(&d, 0, sizeof(d));
-            d.opcode = OPS[rng() % std::size(OPS)];
-            d.cond = rng() % 3 == 0 ? static_cast<u8>(rng() % 15) : 0xE;
-            d.rd = static_cast<u8>(rng() % 15);
-            d.dp.rn = static_cast<u8>(rng() % 15);
-            d.dp.rm = rng() % 3 == 0 ? 0xFF : static_cast<u8>(rng() % 15);
-            d.dp.rs = rng() % 4 == 0 ? static_cast<u8>(rng() % 15) : 0xFF;
-            d.dp.flags = static_cast<u8>(rng() % 4); // carry from the immediate, ORN
-            d.dp.shift_type = static_cast<ShiftType>(rng() % 4);
-            d.dp.shift_imm = static_cast<u8>(rng() % 32);
-            d.dp.imm = Interesting(rng);
-            d.inst_size = 4;
-            d.ticks = static_cast<u8>(1 + rng() % 4);
-            if (d.opcode == Opcode::LdrImm || d.opcode == Opcode::StrImm ||
-                d.opcode == Opcode::LdrBImm || d.opcode == Opcode::StrBImm ||
-                d.opcode == Opcode::LdrHImm || d.opcode == Opcode::StrHImm) {
-                d.ls.rn = d.dp.rn;
-                d.ls.offset = static_cast<s32>(rng() % 12 == 0 ? Interesting(rng)
-                                                               : rng() % 2048 - 1024);
+        // A few blocks in the cache that branch to each other (and to places with no block): the
+        // chaining, the self loops, the limit on chains and the switches of mode all run.
+        BlockCache& cache = AsmTestAccess::Cache(interp);
+        cache.Clear();
+        constexpr u32 NB = 4;
+        u32 pcs[NB];
+        BasicBlock* blocks[NB];
+        for (u32 k = 0; k < NB; ++k) {
+            pcs[k] = 0x100000 + 0x40 * k;
+            bool hit;
+            blocks[k] = cache.LookupOrAllocate(pcs[k], hit);
+            blocks[k]->flags = static_cast<u16>(rng() % 4 == 0 ? BLOCK_FLAG_THUMB : 0);
+        }
+        // Registers a Bx / Blx can branch through
+        for (u32 i = 10; i < 13; ++i) {
+            st.regs[i] = pcs[rng() % NB] | (rng() % 5 == 0 ? 1u : 0u);
+            if (rng() % 6 == 0) {
+                st.regs[i] = 0x300000 + 4 * (rng() % 100);
             }
-            block->instructions[i] = d;
-            pc += 4;
         }
-        DecodedInst end{};
-        if (rng() % 2) {
-            end.opcode = Opcode::B;
-            end.cond = rng() % 3 == 0 ? static_cast<u8>(rng() % 15) : 0xE;
-            end.branch.target = 0x200000 + 4 * (rng() % 1000);
-            end.inst_size = 4;
-            end.ticks = 3;
-            block->instructions[count] = end;
-            end = DecodedInst{};
+        const auto target = [&]() { return rng() % 6 != 0 ? pcs[rng() % NB] : 0x400000 + 4 * (rng() % 50); };
+        for (u32 k = 0; k < NB; ++k) {
+            BasicBlock* blk = blocks[k];
+            const u32 count = 1 + rng() % 20;
+            u32 pc = blk->start_pc;
+            for (u32 i = 0; i < count; ++i) {
+                DecodedInst d{};
+                std::memset(&d, 0, sizeof(d));
+                d.opcode = OPS[rng() % std::size(OPS)];
+                d.cond = rng() % 3 == 0 ? static_cast<u8>(rng() % 15) : 0xE;
+                d.rd = static_cast<u8>(rng() % 10); // not the registers the branches use
+                d.dp.rn = static_cast<u8>(rng() % 10);
+                d.dp.rm = rng() % 3 == 0 ? 0xFF : static_cast<u8>(rng() % 10);
+                d.dp.rs = rng() % 4 == 0 ? static_cast<u8>(rng() % 10) : 0xFF;
+                d.dp.shift_type = static_cast<ShiftType>(rng() % 4);
+                d.dp.shift_imm = static_cast<u8>(rng() % 32);
+                d.dp.imm = Interesting(rng);
+                d.dp.flags = static_cast<u8>(rng() % 4);
+                d.inst_size = 4;
+                d.ticks = static_cast<u8>(1 + rng() % 4);
+                if (d.opcode == Opcode::LdrImm || d.opcode == Opcode::StrImm ||
+                    d.opcode == Opcode::LdrBImm || d.opcode == Opcode::StrBImm ||
+                    d.opcode == Opcode::LdrHImm || d.opcode == Opcode::StrHImm) {
+                    d.ls.rn = d.dp.rn;
+                    d.ls.offset = static_cast<s32>(rng() % 12 == 0 ? Interesting(rng)
+                                                                   : rng() % 2048 - 1024);
+                }
+                blk->instructions[i] = d;
+                pc += 4;
+            }
+            u32 real = count;
+            const u32 kind = rng() % 8;
+            if (kind != 0) {
+                DecodedInst t{};
+                t.cond = rng() % 3 == 0 ? static_cast<u8>(rng() % 15) : 0xE;
+                t.inst_size = 4;
+                t.ticks = 3;
+                switch (kind) {
+                case 1:
+                case 2:
+                    t.opcode = Opcode::B;
+                    t.branch.target = target();
+                    break;
+                case 3:
+                    t.opcode = Opcode::Bl;
+                    t.branch.target = target();
+                    t.branch.lr = pc + 4;
+                    break;
+                case 4:
+                    t.opcode = Opcode::Bx;
+                    t.branch.rm = static_cast<u8>(10 + rng() % 3);
+                    break;
+                case 5:
+                    t.opcode = Opcode::Blx;
+                    t.branch.rm = static_cast<u8>(10 + rng() % 3);
+                    break;
+                default:
+                    t.opcode = Opcode::BlxImm;
+                    t.branch.target = target();
+                    t.branch.lr = pc + 4;
+                    t.branch.rm = static_cast<u8>(rng() % 2);
+                    break;
+                }
+                blk->instructions[real++] = t;
+                pc += 4;
+            }
+            DecodedInst end{};
             end.opcode = Opcode::EndBlock;
-            block->instructions[count + 1] = end;
-            block->inst_count = static_cast<u16>(count + 1);
-        } else {
-            end.opcode = Opcode::EndBlock;
-            block->instructions[count] = end;
-            block->inst_count = static_cast<u16>(count);
+            blk->instructions[real] = end;
+            blk->inst_count = static_cast<u16>(real);
+            blk->end_pc = pc;
         }
-        block->end_pc = pc;
+        BasicBlock* block0 = blocks[0];
+        (void)block;
 
-        const u64 executed = AsmTestAccess::Run(interp, block.get());
-
+        u64 executed = 0;
         u64 h = 1469598103934665603ull;
+        for (u32 run = 0; run < 3; ++run) {
+            executed = AsmTestAccess::Run(interp, block0);
         h = Fnv(h, st.regs.data(), 64);
         // The flags as the guest sees them: the C++ side may keep them lazy, the assembly packs them
         st.lazy_flags.Materialize();
@@ -268,6 +319,18 @@ int main(int argc, char** argv) {
         h = Fnv(h, &st.thumb_mode, 1);
         h = Fnv(h, &executed, 8);
         h = Fnv(h, g_arena.data(), g_arena.size());
+        // What the chaining left in the blocks: how often each ran, and where it chains to
+        for (u32 k = 0; k < NB; ++k) {
+            h = Fnv(h, &blocks[k]->exec_count, 4);
+            u32 target_index = 0xFF;
+            for (u32 j = 0; j < NB; ++j) {
+                if (blocks[k]->chain_target == blocks[j]) {
+                    target_index = j;
+                }
+            }
+            h = Fnv(h, &target_index, 4);
+        }
+        }
         std::printf("%u %016llx\n", it, static_cast<unsigned long long>(h));
     }
     return 0;

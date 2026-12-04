@@ -4,13 +4,15 @@
 
 // The arm64 assembly core of the interpreter, see fastinterp_asm.h.
 //
-//   AsmResult fastinterp_asm_run(InterpreterState* state, const DecodedInst* inst, u32 pc,
-//                                const u16* cond_lut);
+//   AsmResult fastinterp_asm_run(InterpreterState* state, AsmCtx* ctx, const DecodedInst* inst,
+//                                u32 pc, const u16* cond_lut);
 //
 // Registers (callee saved, so the state stays in host registers for the whole run):
 //   x19 state          x20 inst (the instruction being run)     w21 guest pc
 //   w22 ticks so far   x23 page pointer table                   x24 condition table
-// Scratch: x9-x15. The result is x0 = inst, x1 = pc | ticks << 32.
+//   x25 ctx            x26 the block being run                  w27 chain count
+// Scratch: x9-x17. The result is x0 = inst (null: go on at the chain slow path), x1 = pc | ticks
+// << 32; ctx gets the block and the chain count back.
 //
 // Every handler starts by checking that nothing it would have to do is out of its reach, and
 // returns to the C++ handler (`bail`) before it has changed anything when it is: the C++
@@ -58,6 +60,51 @@
     add w21, w21, w9
     add x20, x20, #FI_DI_SIZEOF
     DISPATCH
+.endm
+
+// After a taken branch (w21 = the target, the mode in the state, the ticks added): go on in the
+// block it chains to, as the chain code of the C++ interpreter does (a self loop, or the chain
+// target when it is the right block); anything else, or a chain of MAX_CHAINS, is its to do.
+.macro CHAIN
+    cmp w27, #FI_MAX_CHAINS
+    b.hs L(exit_chain)
+    ldr w11, [x26, #FI_BB_START_PC]
+    cmp w21, w11
+    b.ne 81f
+    ldrh w13, [x26, #FI_BB_INST_COUNT]
+    cbz w13, L(exit_chain)
+    add w27, w27, #1
+    ldr w12, [x26, #FI_BB_EXEC_COUNT]
+    add w12, w12, #1
+    str w12, [x26, #FI_BB_EXEC_COUNT]
+    add x20, x26, #FI_BB_INSTS
+    DISPATCH
+81:
+    ldr x12, [x26, #FI_BB_CHAIN_TARGET]
+    cbz x12, L(exit_chain)
+    ldr w13, [x12, #FI_BB_START_PC]
+    cmp w13, w21
+    b.ne L(exit_chain)
+    ldrh w13, [x12, #FI_BB_FLAGS]
+    and w13, w13, #1
+    ldrb w14, [x19, #FI_ST_THUMB]
+    cmp w13, w14
+    b.ne L(exit_chain)
+    ldrh w13, [x12, #FI_BB_INST_COUNT]
+    cbz w13, L(exit_chain)
+    add w27, w27, #1
+    ldr w13, [x26, #FI_BB_EXEC_COUNT]
+    add w13, w13, #1
+    str w13, [x26, #FI_BB_EXEC_COUNT]
+    mov x26, x12
+    add x20, x26, #FI_BB_INSTS
+    DISPATCH
+.endm
+
+// The ticks of the instruction are added (a taken branch).
+.macro TICKS
+    ldrb w9, [x20, #FI_DI_TICKS]
+    add w22, w22, w9
 .endm
 
 // Checks the instruction's condition: falls through when it passes, goes to `fail` when it does
@@ -383,28 +430,44 @@ LP\name:
 // ---------------------------------------------------------------------------------------------
 
 SYM(fastinterp_asm_run):
-    stp x29, x30, [sp, #-96]!
+    stp x29, x30, [sp, #-112]!
     mov x29, sp
     stp x19, x20, [sp, #16]
     stp x21, x22, [sp, #32]
     stp x23, x24, [sp, #48]
+    stp x25, x26, [sp, #64]
+    str x27, [sp, #80]
     mov x19, x0
-    mov x20, x1
-    mov w21, w2
+    mov x25, x1
+    mov x20, x2
+    mov w21, w3
+    mov x24, x4
     mov w22, #0
+    ldr x26, [x25, #FI_CTX_BLOCK]
+    ldr w27, [x25, #FI_CTX_CHAIN]
     ldr x23, [x19, #FI_ST_PAGE_POINTERS]
-    mov x24, x3
     DISPATCH
 
+// Back to the C++ handler of the instruction at x20.
 L(bail):
     mov x0, x20
+L(exit):
+    str x26, [x25, #FI_CTX_BLOCK]
+    str w27, [x25, #FI_CTX_CHAIN]
     mov w1, w21
     orr x1, x1, x22, lsl #32
     ldp x19, x20, [sp, #16]
     ldp x21, x22, [sp, #32]
     ldp x23, x24, [sp, #48]
-    ldp x29, x30, [sp], #96
+    ldp x25, x26, [sp, #64]
+    ldr x27, [sp, #80]
+    ldp x29, x30, [sp], #112
     ret
+
+// A branch that the C++ chain code takes on (the next block is not known, or the chain is long).
+L(exit_chain):
+    mov x0, #0
+    b L(exit)
 
 // The condition of the instruction failed: it only takes its ticks and its place.
 L(cond_fail):
@@ -413,6 +476,57 @@ L(cond_fail):
 // ---------------------------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------------------------
+
+L(h_EndBlock):
+    CHAIN
+
+L(h_B):
+    COND_CHECK L(cond_fail)
+    ldr w21, [x20, #FI_BR_TARGET]
+    TICKS
+    CHAIN
+
+L(h_Bl):
+    COND_CHECK L(cond_fail)
+    ldr w9, [x20, #FI_BR_LR]
+    str w9, [x19, #56]          // r14
+    ldr w21, [x20, #FI_BR_TARGET]
+    TICKS
+    CHAIN
+
+L(h_Bx):
+    COND_CHECK L(cond_fail)
+    ldrb w9, [x20, #FI_BR_RM]
+    ldr w10, [x19, x9, lsl #2]
+    and w11, w10, #1
+    strb w11, [x19, #FI_ST_THUMB]
+    bic w21, w10, #1
+    TICKS
+    CHAIN
+
+L(h_Blx):
+    COND_CHECK L(cond_fail)
+    add w9, w21, #4             // the link: the PC of the instruction plus 4
+    str w9, [x19, #56]
+    ldrb w9, [x20, #FI_BR_RM]
+    ldr w10, [x19, x9, lsl #2]
+    and w11, w10, #1
+    strb w11, [x19, #FI_ST_THUMB]
+    bic w21, w10, #1
+    TICKS
+    CHAIN
+
+L(h_BlxImm):
+    COND_CHECK L(cond_fail)
+    ldr w9, [x20, #FI_BR_LR]
+    str w9, [x19, #56]
+    ldrb w9, [x20, #FI_BR_RM]
+    cmp w9, #0
+    cset w9, ne
+    strb w9, [x19, #FI_ST_THUMB]
+    ldr w21, [x20, #FI_BR_TARGET]
+    TICKS
+    CHAIN
 
 L(h_Nop):
     ADVANCE

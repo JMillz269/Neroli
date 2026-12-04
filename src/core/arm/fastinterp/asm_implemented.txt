@@ -34,3 +34,9 @@ OrrS
 BicS
 MovS
 MvnS
+EndBlock
+B
+Bl
+Bx
+Blx
+BlxImm

@@ -32,3 +32,9 @@ case Opcode::OrrS:
 case Opcode::BicS:
 case Opcode::MovS:
 case Opcode::MvnS:
+case Opcode::EndBlock:
+case Opcode::B:
+case Opcode::Bl:
+case Opcode::Bx:
+case Opcode::Blx:
+case Opcode::BlxImm:

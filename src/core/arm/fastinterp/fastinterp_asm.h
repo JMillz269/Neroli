@@ -25,14 +25,22 @@
 namespace Core::FastInterp {
 
 struct AsmResult {
-    const DecodedInst* inst; ///< Where the C++ handlers go on: the first one not run
-    u32 pc;                  ///< The guest PC (the sum of the sizes of the ones that ran)
+    const DecodedInst* inst; ///< Where the C++ handlers go on: the first one not run; null when
+                             ///< the assembly ended on a branch the C++ chain code takes on
+    u32 pc;                  ///< The guest PC
     u32 ticks;               ///< The ticks of the ones that ran
 };
 
+/// What the assembly needs of ExecuteBlock's locals, and gives back.
+struct AsmCtx {
+    BasicBlock* block; ///< The block being run (the assembly follows chains from it)
+    u32 chain_count;   ///< Blocks chained so far (limited to MAX_CHAINS)
+    u32 reserved;
+};
+
 #ifdef FASTINTERP_ASM
-extern "C" AsmResult fastinterp_asm_run(InterpreterState* state, const DecodedInst* inst, u32 pc,
-                                        const u16* cond_lut);
+extern "C" AsmResult fastinterp_asm_run(InterpreterState* state, AsmCtx* ctx,
+                                        const DecodedInst* inst, u32 pc, const u16* cond_lut);
 #endif
 
 /// Whether the assembly core implements the opcode (it runs it, or leaves it for the C++ handler

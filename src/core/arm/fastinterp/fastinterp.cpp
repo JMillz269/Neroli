@@ -803,10 +803,17 @@ u64 ARM_FastInterp::ExecuteBlock(BasicBlock* block) {
 
 #ifdef FASTINTERP_ASM
 asm_run : {
-    const AsmResult r = fastinterp_asm_run(&state_, inst, local_pc, COND_LUT.data());
-    inst = r.inst;
+    AsmCtx ctx{block, chain_count, 0};
+    const AsmResult r = fastinterp_asm_run(&state_, &ctx, inst, local_pc, COND_LUT.data());
+    block = ctx.block;
+    chain_count = ctx.chain_count;
     local_pc = r.pc;
     executed += r.ticks;
+    if (r.inst == nullptr) {
+        goto chain; // The assembly ended on a branch whose next block it does not know
+    }
+    inst = r.inst;
+    end = block->instructions.data() + block->inst_count;
     goto* dispatch_table[static_cast<size_t>(inst->opcode)];
 }
 #endif
