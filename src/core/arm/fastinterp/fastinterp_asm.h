@@ -39,20 +39,7 @@ extern "C" AsmResult fastinterp_asm_run(InterpreterState* state, const DecodedIn
 /// for a reason that depends on its operands).
 constexpr bool AsmImplements(Opcode op) {
     switch (op) {
-    case Opcode::Nop:
-    case Opcode::And:
-    case Opcode::Eor:
-    case Opcode::Sub:
-    case Opcode::Rsb:
-    case Opcode::Add:
-    case Opcode::Orr:
-    case Opcode::Mov:
-    case Opcode::Bic:
-    case Opcode::Mvn:
-    case Opcode::LdrImm:
-    case Opcode::StrImm:
-    case Opcode::LdrBImm:
-    case Opcode::StrBImm:
+#include "core/arm/fastinterp/fastinterp_asm_impl.inc"
         return true;
     default:
         return false;

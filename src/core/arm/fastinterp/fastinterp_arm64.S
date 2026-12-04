@@ -77,46 +77,195 @@
 90:
 .endm
 
-// w12 = the second operand of a data processing instruction. A register shifted by a register,
-// and RRX (ROR #0, which needs the carry flag), are left to the C++ handler.
-.macro GET_OP2
+// w16 = the flags word (NZCV in bits 31-28), which must be packed: a flag operation still pending
+// (lazy flags) is left to the C++ handler, which packs them.
+.macro LOAD_FLAGS
+    ldrb w9, [x19, #FI_ST_LAZY_OP]
+    cbnz w9, L(bail)
+    ldr w17, [x19, #FI_ST_NZCV]
+.endm
+
+// w12 = the second operand of a data processing instruction, and with `wantc` also w16 = the
+// carry of the barrel shifter (bit 0). `wantc` needs w17 = the flags (LOAD_FLAGS first). Without
+// it the flags are only read for RRX. It follows ShiftImm / ShiftReg / ShiftNoCarry of the C++
+// interpreter, including the shifts of 32 and more of a register shift.
+.macro OP2 wantc
+.if \wantc
+    ubfx w16, w17, #29, #1
+.endif
     ldrb w13, [x20, #FI_DP_RM]
     cmp w13, #0xFF
     b.ne 10f
     ldr w12, [x20, #FI_DP_IMM]
-    b 20f
+.if \wantc
+    ldrb w14, [x20, #FI_DP_FLAGS]
+    tbz w14, #0, 99f
+    lsr w15, w12, #31           // carry-out is bit 31 of the immediate, flipped for ORN
+    eor w15, w15, w14, lsr #1
+    and w16, w15, #1
+.endif
+    b 99f
 10:
+    ldr w12, [x19, x13, lsl #2]
     ldrb w14, [x20, #FI_DP_RS]
     cmp w14, #0xFF
-    b.ne L(bail)
-    ldr w12, [x19, x13, lsl #2]
+    b.ne 50f
+    // ---- shift by an immediate: w14 = amount, w15 = type
     ldrb w14, [x20, #FI_DP_SHIFT_IMM]
     ldrb w15, [x20, #FI_DP_SHIFT_TYPE]
     cbnz w15, 11f
-    lsl w12, w12, w14           // LSL #n (n = 0 is no shift)
-    b 20f
+    // LSL
+    cbz w14, 99f                // LSL #0: the value, the carry stays
+.if \wantc
+    mov w9, #32
+    sub w9, w9, w14
+    lsr w9, w12, w9
+    and w16, w9, #1
+.endif
+    lsl w12, w12, w14
+    b 99f
 11:
     cmp w15, #1
     b.ne 12f
-    cbz w14, 14f                // LSR #0 is LSR #32
+    // LSR (#0 is #32)
+    cbz w14, 14f
+.if \wantc
+    sub w9, w14, #1
+    lsr w9, w12, w9
+    and w16, w9, #1
+.endif
     lsr w12, w12, w14
-    b 20f
+    b 99f
 14:
+.if \wantc
+    lsr w16, w12, #31
+.endif
     mov w12, #0
-    b 20f
+    b 99f
 12:
     cmp w15, #2
     b.ne 13f
-    cbz w14, 15f                // ASR #0 is ASR #32
+    // ASR (#0 is #32)
+    cbz w14, 15f
+.if \wantc
+    sub w9, w14, #1
+    lsr w9, w12, w9
+    and w16, w9, #1
+.endif
     asr w12, w12, w14
-    b 20f
+    b 99f
 15:
+.if \wantc
+    lsr w16, w12, #31
+.endif
     asr w12, w12, #31
-    b 20f
+    b 99f
 13:
-    cbz w14, L(bail)            // ROR #0 is RRX
+    // ROR (#0 is RRX: through the carry)
+    cbz w14, 16f
+.if \wantc
+    sub w9, w14, #1
+    lsr w9, w12, w9
+    and w16, w9, #1
+.endif
     ror w12, w12, w14
-20:
+    b 99f
+16:
+.if \wantc == 0
+    ldrb w9, [x19, #FI_ST_LAZY_OP]
+    cbnz w9, L(bail)
+    ldr w17, [x19, #FI_ST_NZCV]
+    ubfx w16, w17, #29, #1
+.endif
+    and w9, w12, #1             // the old bit 0 is the new carry
+    lsr w12, w12, #1
+    bfi w12, w16, #31, #1       // the old carry goes in at the top
+.if \wantc
+    mov w16, w9
+.endif
+    b 99f
+50:
+    // ---- shift by a register: w14 = the register, then the amount (its low byte)
+    ldr w14, [x19, x14, lsl #2]
+    and w14, w14, #0xFF
+    cbz w14, 99f                // a shift by 0: the value, the carry stays
+    ldrb w15, [x20, #FI_DP_SHIFT_TYPE]
+    cbnz w15, 51f
+    // LSL by 1-255
+    cmp w14, #32
+    b.hs 60f
+.if \wantc
+    mov w9, #32
+    sub w9, w9, w14
+    lsr w9, w12, w9
+    and w16, w9, #1
+.endif
+    lsl w12, w12, w14
+    b 99f
+60:
+.if \wantc
+    and w9, w12, #1             // 32: the old bit 0, more: nothing
+    cmp w14, #32
+    csel w16, w9, wzr, eq
+.endif
+    mov w12, #0
+    b 99f
+51:
+    cmp w15, #1
+    b.ne 52f
+    // LSR by 1-255
+    cmp w14, #32
+    b.hs 61f
+.if \wantc
+    sub w9, w14, #1
+    lsr w9, w12, w9
+    and w16, w9, #1
+.endif
+    lsr w12, w12, w14
+    b 99f
+61:
+.if \wantc
+    lsr w9, w12, #31            // 32: the old bit 31, more: nothing
+    cmp w14, #32
+    csel w16, w9, wzr, eq
+.endif
+    mov w12, #0
+    b 99f
+52:
+    cmp w15, #2
+    b.ne 53f
+    // ASR by 1-255
+    cmp w14, #32
+    b.hs 62f
+.if \wantc
+    sub w9, w14, #1
+    lsr w9, w12, w9
+    and w16, w9, #1
+.endif
+    asr w12, w12, w14
+    b 99f
+62:
+.if \wantc
+    lsr w16, w12, #31
+.endif
+    asr w12, w12, #31
+    b 99f
+53:
+    // ROR by 1-255 (a multiple of 32 leaves the value, the carry is its bit 31)
+    ands w14, w14, #31
+    b.ne 63f
+.if \wantc
+    lsr w16, w12, #31
+.endif
+    b 99f
+63:
+.if \wantc
+    sub w9, w14, #1
+    lsr w9, w12, w9
+    and w16, w9, #1
+.endif
+    ror w12, w12, w14
+99:
 .endm
 
 // A data processing instruction without flags: rd = rn <op> op2.
@@ -127,7 +276,7 @@ LP\name:
     cmp w14, #15                // a write to the PC is a branch
     b.eq L(bail)
     COND_CHECK L(cond_fail)
-    GET_OP2
+    OP2 0
 .if \form == 0
     ldrb w13, [x20, #FI_DP_RN]
     ldr w13, [x19, x13, lsl #2]
@@ -141,6 +290,78 @@ LP\name:
 .endif
     ldrb w14, [x20, #FI_DI_RD]
     str w12, [x19, x14, lsl #2]
+    ADVANCE
+.endm
+
+// Arithmetic with a carry in and/or flags out: dst = rn <op> op2 (or reversed).
+//   cin: the carry flag is an input (adc, sbc)   setflags: the flags are written (adds, subs...)
+//   store: the result goes to rd (compares have none)
+.macro ARITH name, dst, op, rev, cin, setflags, store
+LP\name:
+.if \store
+    ldrb w14, [x20, #FI_DI_RD]
+    cmp w14, #15
+    b.eq L(bail)
+.endif
+    COND_CHECK L(cond_fail)
+.if \cin
+    LOAD_FLAGS
+.endif
+    OP2 0
+    ldrb w13, [x20, #FI_DP_RN]
+    ldr w13, [x19, x13, lsl #2]
+.if \cin
+    msr nzcv, x17
+.endif
+.if \rev
+    \op \dst, w12, w13
+.else
+    \op \dst, w13, w12
+.endif
+.if \setflags
+    mrs x9, nzcv
+    strb wzr, [x19, #FI_ST_LAZY_OP]
+    str w9, [x19, #FI_ST_NZCV]
+.endif
+.if \store
+    ldrb w14, [x20, #FI_DI_RD]
+    str w12, [x19, x14, lsl #2]
+.endif
+    ADVANCE
+.endm
+
+// A logical operation that sets flags: N and Z from the result, C from the barrel shifter, V as it
+// was. form 0: rn <op> op2, form 1: op2 (Mov), form 2: ~op2 (Mvn).
+.macro LOGICAL_S name, op, store, form
+LP\name:
+.if \store
+    ldrb w14, [x20, #FI_DI_RD]
+    cmp w14, #15
+    b.eq L(bail)
+.endif
+    COND_CHECK L(cond_fail)
+    LOAD_FLAGS
+    OP2 1
+.if \form == 0
+    ldrb w13, [x20, #FI_DP_RN]
+    ldr w13, [x19, x13, lsl #2]
+    \op w15, w13, w12
+.elseif \form == 1
+    mov w15, w12
+.else
+    mvn w15, w12
+.endif
+    tst w15, w15
+    mrs x9, nzcv
+    and w9, w9, #0xC0000000
+    bfi w9, w16, #29, #1
+    and w10, w17, #0x10000000
+    orr w9, w9, w10
+    str w9, [x19, #FI_ST_NZCV]
+.if \store
+    ldrb w14, [x20, #FI_DI_RD]
+    str w15, [x19, x14, lsl #2]
+.endif
     ADVANCE
 .endm
 
@@ -193,20 +414,41 @@ L(cond_fail):
 // Handlers
 // ---------------------------------------------------------------------------------------------
 
-L(h_nop):
+L(h_Nop):
     ADVANCE
 
-    ALU_HANDLER h_and, and, 0
-    ALU_HANDLER h_eor, eor, 0
-    ALU_HANDLER h_sub, sub, 0
-    ALU_HANDLER h_rsb, sub, 1
-    ALU_HANDLER h_add, add, 0
-    ALU_HANDLER h_orr, orr, 0
-    ALU_HANDLER h_mov, mov, 2
-    ALU_HANDLER h_bic, bic, 0
-    ALU_HANDLER h_mvn, mvn, 3
+    ALU_HANDLER h_And, and, 0
+    ALU_HANDLER h_Eor, eor, 0
+    ALU_HANDLER h_Sub, sub, 0
+    ALU_HANDLER h_Rsb, sub, 1
+    ALU_HANDLER h_Add, add, 0
+    ALU_HANDLER h_Orr, orr, 0
+    ALU_HANDLER h_Mov, mov, 2
+    ALU_HANDLER h_Bic, bic, 0
+    ALU_HANDLER h_Mvn, mvn, 3
 
-L(h_ldr_imm):
+    ARITH h_Adc, w12, adc, 0, 1, 0, 1
+    ARITH h_Sbc, w12, sbc, 0, 1, 0, 1
+    ARITH h_Rsc, w12, sbc, 1, 1, 0, 1
+    ARITH h_Cmp, wzr, subs, 0, 0, 1, 0
+    ARITH h_Cmn, wzr, adds, 0, 0, 1, 0
+    ARITH h_SubS, w12, subs, 0, 0, 1, 1
+    ARITH h_RsbS, w12, subs, 1, 0, 1, 1
+    ARITH h_AddS, w12, adds, 0, 0, 1, 1
+    ARITH h_AdcS, w12, adcs, 0, 1, 1, 1
+    ARITH h_SbcS, w12, sbcs, 0, 1, 1, 1
+    ARITH h_RscS, w12, sbcs, 1, 1, 1, 1
+
+    LOGICAL_S h_Tst, and, 0, 0
+    LOGICAL_S h_Teq, eor, 0, 0
+    LOGICAL_S h_AndS, and, 1, 0
+    LOGICAL_S h_EorS, eor, 1, 0
+    LOGICAL_S h_OrrS, orr, 1, 0
+    LOGICAL_S h_BicS, bic, 1, 0
+    LOGICAL_S h_MovS, mov, 1, 1
+    LOGICAL_S h_MvnS, mvn, 1, 2
+
+L(h_LdrImm):
     COND_CHECK L(cond_fail)
     MEM_ADDR
     ldr w12, [x15, x13]
@@ -214,7 +456,7 @@ L(h_ldr_imm):
     str w12, [x19, x14, lsl #2]
     ADVANCE
 
-L(h_str_imm):
+L(h_StrImm):
     COND_CHECK L(cond_fail)
     MEM_ADDR
     ldrb w14, [x20, #FI_DI_RD]
@@ -222,7 +464,7 @@ L(h_str_imm):
     str w12, [x15, x13]
     ADVANCE
 
-L(h_ldrb_imm):
+L(h_LdrBImm):
     COND_CHECK L(cond_fail)
     MEM_ADDR
     ldrb w12, [x15, x13]
@@ -230,7 +472,7 @@ L(h_ldrb_imm):
     str w12, [x19, x14, lsl #2]
     ADVANCE
 
-L(h_strb_imm):
+L(h_StrBImm):
     COND_CHECK L(cond_fail)
     MEM_ADDR
     ldrb w14, [x20, #FI_DI_RD]
@@ -245,28 +487,7 @@ L(h_strb_imm):
 
     .p2align 2
 L(jtab):
-    .long L(bail) - L(jtab)                              // 0 Invalid
-    .long L(h_nop) - L(jtab)                             // 1 Nop
-    .long L(bail) - L(jtab)                              // 2 EndBlock
-    .long L(h_and) - L(jtab)                             // 3
-    .long L(h_eor) - L(jtab)                             // 4
-    .long L(h_sub) - L(jtab)                             // 5
-    .long L(h_rsb) - L(jtab)                             // 6
-    .long L(h_add) - L(jtab)                             // 7
-    .rept FI_OP_ORR - FI_OP_ADD - 1
-    .long L(bail) - L(jtab)
-    .endr
-    .long L(h_orr) - L(jtab)                             // 15
-    .long L(h_mov) - L(jtab)                             // 16
-    .long L(h_bic) - L(jtab)                             // 17
-    .long L(h_mvn) - L(jtab)                             // 18
-    .rept FI_OP_LDR_IMM - FI_OP_MVN - 1
-    .long L(bail) - L(jtab)
-    .endr
-    .long L(h_ldr_imm) - L(jtab)                         // 270
-    .long L(h_str_imm) - L(jtab)                         // 271
-    .long L(h_ldrb_imm) - L(jtab)                        // 272
-    .long L(h_strb_imm) - L(jtab)                        // 273
+#include "fastinterp_asm_jtab.inc"
 
 #ifdef __ELF__
     .size SYM(fastinterp_asm_run), . - SYM(fastinterp_asm_run)

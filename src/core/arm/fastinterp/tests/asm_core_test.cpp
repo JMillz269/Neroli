@@ -39,20 +39,7 @@ static_assert(offsetof(InterpreterState, regs) == 0);
 static_assert(offsetof(InterpreterState, page_pointers) == FI_ST_PAGE_POINTERS);
 static_assert(offsetof(InterpreterState, lazy_flags) + offsetof(LazyFlags, op) == FI_ST_LAZY_OP);
 static_assert(offsetof(InterpreterState, lazy_flags) + offsetof(LazyFlags, nzcv) == FI_ST_NZCV);
-static_assert(static_cast<int>(Opcode::Nop) == FI_OP_NOP);
-static_assert(static_cast<int>(Opcode::And) == FI_OP_AND);
-static_assert(static_cast<int>(Opcode::Eor) == FI_OP_EOR);
-static_assert(static_cast<int>(Opcode::Sub) == FI_OP_SUB);
-static_assert(static_cast<int>(Opcode::Rsb) == FI_OP_RSB);
-static_assert(static_cast<int>(Opcode::Add) == FI_OP_ADD);
-static_assert(static_cast<int>(Opcode::Orr) == FI_OP_ORR);
-static_assert(static_cast<int>(Opcode::Mov) == FI_OP_MOV);
-static_assert(static_cast<int>(Opcode::Bic) == FI_OP_BIC);
-static_assert(static_cast<int>(Opcode::Mvn) == FI_OP_MVN);
-static_assert(static_cast<int>(Opcode::LdrImm) == FI_OP_LDR_IMM);
-static_assert(static_cast<int>(Opcode::StrImm) == FI_OP_STR_IMM);
-static_assert(static_cast<int>(Opcode::LdrBImm) == FI_OP_LDRB_IMM);
-static_assert(static_cast<int>(Opcode::StrBImm) == FI_OP_STRB_IMM);
+#include "core/arm/fastinterp/fastinterp_asm_check.inc"
 
 namespace {
 

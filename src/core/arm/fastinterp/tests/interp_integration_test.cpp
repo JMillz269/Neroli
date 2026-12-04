@@ -144,7 +144,9 @@ constexpr Opcode OPS[] = {
     Opcode::StrBImm,
     // Not yet: they run in the C++ handlers between the assembly runs (flags become lazy)
     Opcode::Adc, Opcode::Sbc, Opcode::Rsc, Opcode::AddS, Opcode::SubS, Opcode::AndS, Opcode::MovS,
-    Opcode::Cmp, Opcode::Tst, Opcode::OrrS, Opcode::EorS, Opcode::LdrHImm, Opcode::StrHImm,
+    Opcode::Cmp, Opcode::Tst, Opcode::OrrS, Opcode::EorS, Opcode::Cmn, Opcode::Teq, Opcode::RsbS,
+    Opcode::AdcS, Opcode::SbcS, Opcode::RscS, Opcode::BicS, Opcode::MvnS,
+    Opcode::LdrHImm, Opcode::StrHImm,
 };
 
 u32 R(std::mt19937& rng) {
@@ -190,6 +192,11 @@ int main(int argc, char** argv) {
             st.regs[i] = rng() % 5 != 0 ? (rng() % ARENA_PAGES) * PAGE_BYTES + rng() % PAGE_BYTES
                                         : Interesting(rng);
         }
+        for (u32 i = 0; i < 15; ++i) {
+            if (rng() % 3 == 0) {
+                st.regs[i] = rng() % 300; // shift amounts, including 32 and more
+            }
+        }
         st.regs[15] = 0;
         st.lazy_flags = LazyFlags{};
         st.lazy_flags.nzcv = R(rng) & 0xF0000000u;
@@ -215,7 +222,8 @@ int main(int argc, char** argv) {
             d.rd = static_cast<u8>(rng() % 15);
             d.dp.rn = static_cast<u8>(rng() % 15);
             d.dp.rm = rng() % 3 == 0 ? 0xFF : static_cast<u8>(rng() % 15);
-            d.dp.rs = rng() % 25 == 0 ? static_cast<u8>(rng() % 15) : 0xFF;
+            d.dp.rs = rng() % 4 == 0 ? static_cast<u8>(rng() % 15) : 0xFF;
+            d.dp.flags = static_cast<u8>(rng() % 4); // carry from the immediate, ORN
             d.dp.shift_type = static_cast<ShiftType>(rng() % 4);
             d.dp.shift_imm = static_cast<u8>(rng() % 32);
             d.dp.imm = Interesting(rng);
@@ -254,7 +262,9 @@ int main(int argc, char** argv) {
 
         u64 h = 1469598103934665603ull;
         h = Fnv(h, st.regs.data(), 64);
-        h = Fnv(h, &st.lazy_flags, sizeof(st.lazy_flags));
+        // The flags as the guest sees them: the C++ side may keep them lazy, the assembly packs them
+        st.lazy_flags.Materialize();
+        h = Fnv(h, &st.lazy_flags.nzcv, 4);
         h = Fnv(h, &st.thumb_mode, 1);
         h = Fnv(h, &executed, 8);
         h = Fnv(h, g_arena.data(), g_arena.size());

@@ -1,0 +1,36 @@
+# Opcodes the arm64 assembly core implements, one per line (names of fastinterp_types.h's Opcode).
+# tools: gen_asm.py turns this into fastinterp_asm_defs.h, fastinterp_asm_jtab.inc and
+# fastinterp_asm_impl.inc. A handler of the same name (h_<Name>) must exist in fastinterp_arm64.S.
+Nop
+And
+Eor
+Sub
+Rsb
+Add
+Orr
+Mov
+Bic
+Mvn
+LdrImm
+StrImm
+LdrBImm
+StrBImm
+Adc
+Sbc
+Rsc
+Cmp
+Cmn
+SubS
+RsbS
+AddS
+AdcS
+SbcS
+RscS
+Tst
+Teq
+AndS
+EorS
+OrrS
+BicS
+MovS
+MvnS
