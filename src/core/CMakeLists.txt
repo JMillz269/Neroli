@@ -567,9 +567,9 @@ if ("x86_64" IN_LIST ARCHITECTURE OR "arm64" IN_LIST ARCHITECTURE)
     target_link_libraries(citra_core PRIVATE dynarmic)
 endif()
 
-# FastInterp's dispatch loop requires GCC/Clang computed goto; MSVC builds
-# fall back to DynCom when the JIT is off.
-if (NOT MSVC)
+# FastInterp is written for arm64 hosts (its core is arm64 assembly) and its dispatch loop requires
+# GCC/Clang computed goto; other hosts (and MSVC) fall back to DynCom when the JIT is off.
+if (NOT MSVC AND "arm64" IN_LIST ARCHITECTURE)
     target_compile_definitions(citra_core PUBLIC HAVE_FASTINTERP)
     target_sources(citra_core PRIVATE
         arm/fastinterp/fastinterp.cpp
@@ -582,15 +582,11 @@ if (NOT MSVC)
         arm/fastinterp/fastinterp_asm_defs.h
     )
 
-    # The core of the interpreter in arm64 assembly (fastinterp_asm.h), where the host is arm64.
-    # The C++ interpreter stays the reference and the fallback for what it does not implement.
-    option(FASTINTERP_ASM "Run FastInterp's hot instructions in arm64 assembly" ON)
-    if (FASTINTERP_ASM AND "arm64" IN_LIST ARCHITECTURE)
-        target_sources(citra_core PRIVATE arm/fastinterp/fastinterp_arm64.S)
-        set_source_files_properties(arm/fastinterp/fastinterp_arm64.S PROPERTIES LANGUAGE ASM)
-        target_compile_definitions(citra_core PRIVATE FASTINTERP_USE_ASM=1)
-        message(STATUS "FastInterp: arm64 assembly core")
-    endif()
+    # The interpreter's instructions run in arm64 assembly (fastinterp_asm.h); the C++ handlers are
+    # what the assembly hands an instruction to when it needs a slow path.
+    target_sources(citra_core PRIVATE arm/fastinterp/fastinterp_arm64.S)
+    set_source_files_properties(arm/fastinterp/fastinterp_arm64.S PROPERTIES LANGUAGE ASM)
+    target_compile_definitions(citra_core PRIVATE FASTINTERP_USE_ASM=1)
 endif()
 
 if (CITRA_USE_PRECOMPILED_HEADERS)

@@ -25,9 +25,10 @@ namespace Core::FastInterp {
 static u8* empty_page_table[1 << (32 - FASTINTERP_PAGE_BITS)];
 
 // Included inside the namespace: the macros reference LazyFlags and CondPassed.
-#ifdef __aarch64__
-#include "core/arm/fastinterp/fastinterp_arm64.inc"
+#ifndef __aarch64__
+#error "FastInterp is written for arm64 hosts (CMake builds it only there)"
 #endif
+#include "core/arm/fastinterp/fastinterp_arm64.inc"
 
 ARM_FastInterp::ARM_FastInterp(Core::System& system, Memory::MemorySystem& memory, u32 id,
                                std::shared_ptr<Core::Timing::Timer> timer)
@@ -770,7 +771,6 @@ u64 ARM_FastInterp::ExecuteBlock(BasicBlock* block) {
         memory_.Write32(addr, value);
     };
 
-    #ifdef __aarch64__
     // The VFP multiply-accumulates are single fused instructions (as in the assembly core). They are
     // spelled out here: a compiler may otherwise turn `a + b * c` into a fused or a separate
     // multiply and add, and `std::fma(-b, c, -a)` into a negated fma, which differ in the sign of a NaN.
@@ -805,7 +805,6 @@ u64 ARM_FastInterp::ExecuteBlock(BasicBlock* block) {
     VFP_BINARY_FN(VfpFmul, "fmul")
     VFP_BINARY_FN(VfpFnmul, "fnmul")
     #undef VFP_BINARY_FN
-    #endif
 
     // Entry guard: poisoned blocks (inst_count = 0 from InvalidateRange/Clear)
     // must not execute their stale instructions.

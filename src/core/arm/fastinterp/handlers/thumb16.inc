@@ -73,19 +73,10 @@ handle_ThumbAddReg3: {
     const u8 rm = inst->dp.rm;
     u32 op1 = state_.regs[rn];
     u32 op2 = state_.regs[rm];
-#ifdef __aarch64__
     u32 result, nzcv;
     ARM64_ADDS(result, op1, op2, nzcv);
     state_.regs[rd] = result;
     state_.lazy_flags.SetPacked(nzcv);
-#else
-    u32 result = op1 + op2;
-    state_.regs[rd] = result;
-    state_.lazy_flags.op = FlagOp::Add;
-    state_.lazy_flags.result = result;
-    state_.lazy_flags.operand1 = op1;
-    state_.lazy_flags.operand2 = op2;
-#endif
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
@@ -97,19 +88,10 @@ handle_ThumbSubReg3: {
     const u8 rm = inst->dp.rm;
     u32 op1 = state_.regs[rn];
     u32 op2 = state_.regs[rm];
-#ifdef __aarch64__
     u32 result, nzcv;
     ARM64_SUBS(result, op1, op2, nzcv);
     state_.regs[rd] = result;
     state_.lazy_flags.SetPacked(nzcv);
-#else
-    u32 result = op1 - op2;
-    state_.regs[rd] = result;
-    state_.lazy_flags.op = FlagOp::Sub;
-    state_.lazy_flags.result = result;
-    state_.lazy_flags.operand1 = op1;
-    state_.lazy_flags.operand2 = op2;
-#endif
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
@@ -120,19 +102,10 @@ handle_ThumbAddImm3: {
     const u8 rn = inst->dp.rn;
     const u32 imm3 = inst->dp.imm;
     u32 op1 = state_.regs[rn];
-#ifdef __aarch64__
     u32 result, nzcv;
     ARM64_ADDS(result, op1, imm3, nzcv);
     state_.regs[rd] = result;
     state_.lazy_flags.SetPacked(nzcv);
-#else
-    u32 result = op1 + imm3;
-    state_.regs[rd] = result;
-    state_.lazy_flags.op = FlagOp::Add;
-    state_.lazy_flags.result = result;
-    state_.lazy_flags.operand1 = op1;
-    state_.lazy_flags.operand2 = imm3;
-#endif
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
@@ -143,19 +116,10 @@ handle_ThumbSubImm3: {
     const u8 rn = inst->dp.rn;
     const u32 imm3 = inst->dp.imm;
     u32 op1 = state_.regs[rn];
-#ifdef __aarch64__
     u32 result, nzcv;
     ARM64_SUBS(result, op1, imm3, nzcv);
     state_.regs[rd] = result;
     state_.lazy_flags.SetPacked(nzcv);
-#else
-    u32 result = op1 - imm3;
-    state_.regs[rd] = result;
-    state_.lazy_flags.op = FlagOp::Sub;
-    state_.lazy_flags.result = result;
-    state_.lazy_flags.operand1 = op1;
-    state_.lazy_flags.operand2 = imm3;
-#endif
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
@@ -165,16 +129,9 @@ handle_ThumbMovImm8: {
     const u8 rd = inst->rd;
     const u32 imm8 = inst->dp.imm;
     const u32 old_nzcv = state_.lazy_flags.GetPacked();
-#ifdef __aarch64__
     u32 nzcv;
     ARM64_MOVS(state_.regs[rd], imm8, nzcv, ARM64_CV_KEEP(old_nzcv));
     state_.lazy_flags.SetPacked(nzcv);
-#else
-    state_.regs[rd] = imm8;
-    state_.lazy_flags.op = FlagOp::Mov;
-    state_.lazy_flags.result = imm8;
-    state_.lazy_flags.shifter_carry = (old_nzcv >> 29) & 1;
-#endif
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
@@ -184,17 +141,9 @@ handle_ThumbCmpImm8: {
     const u8 rn = inst->rd;
     const u32 imm8 = inst->dp.imm;
     u32 op1 = state_.regs[rn];
-#ifdef __aarch64__
     u32 nzcv;
     ARM64_CMP(op1, imm8, nzcv);
     state_.lazy_flags.SetPacked(nzcv);
-#else
-    u32 result = op1 - imm8;
-    state_.lazy_flags.op = FlagOp::Cmp;
-    state_.lazy_flags.result = result;
-    state_.lazy_flags.operand1 = op1;
-    state_.lazy_flags.operand2 = imm8;
-#endif
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
@@ -204,19 +153,10 @@ handle_ThumbAddImm8: {
     const u8 rd = inst->rd;
     const u32 imm8 = inst->dp.imm;
     u32 op1 = state_.regs[rd];
-#ifdef __aarch64__
     u32 result, nzcv;
     ARM64_ADDS(result, op1, imm8, nzcv);
     state_.regs[rd] = result;
     state_.lazy_flags.SetPacked(nzcv);
-#else
-    u32 result = op1 + imm8;
-    state_.regs[rd] = result;
-    state_.lazy_flags.op = FlagOp::Add;
-    state_.lazy_flags.result = result;
-    state_.lazy_flags.operand1 = op1;
-    state_.lazy_flags.operand2 = imm8;
-#endif
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
@@ -226,19 +166,10 @@ handle_ThumbSubImm8: {
     const u8 rd = inst->rd;
     const u32 imm8 = inst->dp.imm;
     u32 op1 = state_.regs[rd];
-#ifdef __aarch64__
     u32 result, nzcv;
     ARM64_SUBS(result, op1, imm8, nzcv);
     state_.regs[rd] = result;
     state_.lazy_flags.SetPacked(nzcv);
-#else
-    u32 result = op1 - imm8;
-    state_.regs[rd] = result;
-    state_.lazy_flags.op = FlagOp::Sub;
-    state_.lazy_flags.result = result;
-    state_.lazy_flags.operand1 = op1;
-    state_.lazy_flags.operand2 = imm8;
-#endif
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
@@ -250,18 +181,10 @@ handle_ThumbAnd: {
     u32 op1 = state_.regs[rd];
     u32 op2 = state_.regs[rm];
     const u32 old_nzcv = state_.lazy_flags.GetPacked();
-#ifdef __aarch64__
     u32 result, nzcv;
     ARM64_ANDS(result, op1, op2, nzcv, ARM64_CV_KEEP(old_nzcv));
     state_.regs[rd] = result;
     state_.lazy_flags.SetPacked(nzcv);
-#else
-    u32 result = op1 & op2;
-    state_.regs[rd] = result;
-    state_.lazy_flags.op = FlagOp::And;
-    state_.lazy_flags.result = result;
-    state_.lazy_flags.shifter_carry = (old_nzcv >> 29) & 1;
-#endif
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
@@ -273,18 +196,10 @@ handle_ThumbEor: {
     u32 op1 = state_.regs[rd];
     u32 op2 = state_.regs[rm];
     const u32 old_nzcv = state_.lazy_flags.GetPacked();
-#ifdef __aarch64__
     u32 result, nzcv;
     ARM64_EORS(result, op1, op2, nzcv, ARM64_CV_KEEP(old_nzcv));
     state_.regs[rd] = result;
     state_.lazy_flags.SetPacked(nzcv);
-#else
-    u32 result = op1 ^ op2;
-    state_.regs[rd] = result;
-    state_.lazy_flags.op = FlagOp::Eor;
-    state_.lazy_flags.result = result;
-    state_.lazy_flags.shifter_carry = (old_nzcv >> 29) & 1;
-#endif
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
@@ -374,20 +289,10 @@ handle_ThumbAdc: {
     u32 op1 = state_.regs[rd];
     u32 op2 = state_.regs[rm];
     u32 carry_in = state_.lazy_flags.GetC() ? 1 : 0;
-#ifdef __aarch64__
     u32 result, nzcv;
     ARM64_ADCS(result, op1, op2, carry_in, nzcv);
     state_.regs[rd] = result;
     state_.lazy_flags.SetPacked(nzcv);
-#else
-    u32 result = op1 + op2 + carry_in;
-    state_.regs[rd] = result;
-    state_.lazy_flags.op = FlagOp::Adc;
-    state_.lazy_flags.result = result;
-    state_.lazy_flags.operand1 = op1;
-    state_.lazy_flags.operand2 = op2;
-    state_.lazy_flags.shifter_carry = carry_in;
-#endif
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
@@ -399,20 +304,10 @@ handle_ThumbSbc: {
     u32 op1 = state_.regs[rd];
     u32 op2 = state_.regs[rm];
     u32 carry_in = state_.lazy_flags.GetC() ? 1 : 0;
-#ifdef __aarch64__
     u32 result, nzcv;
     ARM64_SBCS(result, op1, op2, carry_in, nzcv);
     state_.regs[rd] = result;
     state_.lazy_flags.SetPacked(nzcv);
-#else
-    u32 result = op1 - op2 - (1 - carry_in);
-    state_.regs[rd] = result;
-    state_.lazy_flags.op = FlagOp::Sbc;
-    state_.lazy_flags.result = result;
-    state_.lazy_flags.operand1 = op1;
-    state_.lazy_flags.operand2 = op2;
-    state_.lazy_flags.shifter_carry = carry_in;
-#endif
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
@@ -448,16 +343,9 @@ handle_ThumbTst: {
     u32 op1 = state_.regs[rn];
     u32 op2 = state_.regs[rm];
     const u32 old_nzcv = state_.lazy_flags.GetPacked();
-#ifdef __aarch64__
     u32 nzcv;
     ARM64_TST(op1, op2, nzcv, ARM64_CV_KEEP(old_nzcv));
     state_.lazy_flags.SetPacked(nzcv);
-#else
-    u32 result = op1 & op2;
-    state_.lazy_flags.op = FlagOp::And;
-    state_.lazy_flags.result = result;
-    state_.lazy_flags.shifter_carry = (old_nzcv >> 29) & 1;
-#endif
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
@@ -467,19 +355,10 @@ handle_ThumbNeg: {
     const u8 rd = inst->rd;
     const u8 rm = inst->dp.rm;
     u32 op2 = state_.regs[rm];
-#ifdef __aarch64__
     u32 result, nzcv;
     ARM64_SUBS(result, 0, op2, nzcv);
     state_.regs[rd] = result;
     state_.lazy_flags.SetPacked(nzcv);
-#else
-    u32 result = 0 - op2;
-    state_.regs[rd] = result;
-    state_.lazy_flags.op = FlagOp::Rsb;
-    state_.lazy_flags.result = result;
-    state_.lazy_flags.operand1 = op2;
-    state_.lazy_flags.operand2 = 0;
-#endif
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
@@ -490,17 +369,9 @@ handle_ThumbCmpReg: {
     const u8 rm = inst->dp.rm;
     u32 op1 = state_.regs[rn];
     u32 op2 = state_.regs[rm];
-#ifdef __aarch64__
     u32 nzcv;
     ARM64_CMP(op1, op2, nzcv);
     state_.lazy_flags.SetPacked(nzcv);
-#else
-    u32 result = op1 - op2;
-    state_.lazy_flags.op = FlagOp::Cmp;
-    state_.lazy_flags.result = result;
-    state_.lazy_flags.operand1 = op1;
-    state_.lazy_flags.operand2 = op2;
-#endif
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
@@ -511,17 +382,9 @@ handle_ThumbCmn: {
     const u8 rm = inst->dp.rm;
     u32 op1 = state_.regs[rn];
     u32 op2 = state_.regs[rm];
-#ifdef __aarch64__
     u32 nzcv;
     ARM64_CMN(op1, op2, nzcv);
     state_.lazy_flags.SetPacked(nzcv);
-#else
-    u32 result = op1 + op2;
-    state_.lazy_flags.op = FlagOp::Cmn;
-    state_.lazy_flags.result = result;
-    state_.lazy_flags.operand1 = op1;
-    state_.lazy_flags.operand2 = op2;
-#endif
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
@@ -533,18 +396,10 @@ handle_ThumbOrr: {
     u32 op1 = state_.regs[rd];
     u32 op2 = state_.regs[rm];
     const u32 old_nzcv = state_.lazy_flags.GetPacked();
-#ifdef __aarch64__
     u32 result, nzcv;
     ARM64_ORRS(result, op1, op2, nzcv, ARM64_CV_KEEP(old_nzcv));
     state_.regs[rd] = result;
     state_.lazy_flags.SetPacked(nzcv);
-#else
-    u32 result = op1 | op2;
-    state_.regs[rd] = result;
-    state_.lazy_flags.op = FlagOp::Orr;
-    state_.lazy_flags.result = result;
-    state_.lazy_flags.shifter_carry = (old_nzcv >> 29) & 1;
-#endif
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();

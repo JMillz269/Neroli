@@ -37,10 +37,21 @@ reference and the fallback.
    transfers, VLDR/VSTR, VLDM/VSTM.
 7. The fused compare-and-branch opcodes and the unrolled loops.
 
-Left in C++ on purpose: SVC, MSR/MRS, coprocessor access, exclusive monitors, exceptions
-(cold, and complicated enough that assembly adds risk for no speed); saturating and parallel
-arithmetic (Q/GE flags); anything that writes the PC other than the branches above; a load or
-store that crosses a page.
+8. Status registers (MRS, MSR), the CP15 thread registers (MRC, MCR), the exclusive monitor
+   (LDREX/STREX in every size, CLREX; a compare and swap with `ldaxr`/`stlxr`), SVC (the PC and
+   ticks are put away, the kernel call is made through a small C++ trampoline, the block ends) and
+   Invalid.
+9. Saturating, packing, parallel add/subtract, SEL, USAD8 and the 16-bit multiplies.
+
+Every opcode has an assembly handler (279 of 279). The C++ handlers stay as the targets of the
+slow paths, which the assembly leaves *before* it changes anything: a page without a direct
+pointer (MMIO, unmapped), an access that crosses a page, an unaligned exclusive, a write to the PC
+other than the branches above, a flag operation still pending in the lazy form, and a destination
+of r15 in the cases that need it. The kernel call of an SVC is C++ (it is the kernel).
+
+FastInterp is arm64 only: CMake builds it (with the assembly, unconditionally) only for arm64
+hosts, and other hosts use DynCom as MSVC does. The C++-only build (no `FASTINTERP_USE_ASM`)
+remains only as the reference the tests compare the assembly with.
 
 ## Tests
 
@@ -51,8 +62,8 @@ ones, linked so that chaining, self loops, mode switches and the chain limit all
 real `ExecuteBlock` built with and without the assembly, and compares everything they leave
 behind: registers, flags, mode, ticks, VFP registers and FPSCR, memory, the blocks' execution
 counts and chain targets. `FI_OPT=-O2` builds with optimisation. For debugging: a third argument
-traces one case, `FI_LIMIT` / `FI_LIMIT_BLOCK` cut a block short, `FI_FINITE=1` keeps the VFP
-numbers finite, and `tests/run_one_group.sh VFP|FUSED <count>` runs one opcode of a group at a
+traces one case, `FI_LIMIT` / `FI_LIMIT_BLOCK` cut a block short, `FI_NEW_ONLY=1` picks only the status/exclusive/SVC opcodes, `FI_FINITE=1` keeps the VFP
+numbers finite, and `tests/run_one_group.sh VFP|FUSED|MISC <count>` runs one opcode of a group at a
 time to see which differs.
 
 Each new handler is added to the test's generator before it is relied on, and has been checked by
@@ -69,4 +80,4 @@ payload of a NaN, so the interpreter's results would depend on the compiler.
 This was developed and tested without an arm64 device, and the iOS build of the assembly (the
 `.S` in Xcode, the CMake wiring) has not been run. Whether (and by how much) the assembly is
 faster has to be measured on a phone: compare `emulation thread CPU ... ms per frame` in the log
-with the interpreter running (JIT off), assembly core on and off (`-DFASTINTERP_ASM=OFF`).
+with the previous build of the interpreter (JIT off).

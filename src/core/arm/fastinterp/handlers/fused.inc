@@ -88,24 +88,10 @@ handle_FusedCmpBcc: {
     u32 op1 = state_.regs[inst->fused.rn];
     u32 op2 = inst->fused.imm;
 
-#ifdef __aarch64__
     // ARM64: native CMP + LUT-based condition check
     u32 take_branch, nzcv;
     ARM64_CMP_COND(op1, op2, inst->fused.branch_cond, take_branch, nzcv);
     state_.lazy_flags.SetPacked(nzcv);
-#else
-    u32 result = op1 - op2;
-
-    const u32 n = result >> 31;
-    const u32 z = (result == 0) ? 1u : 0u;
-    const u32 c = (op1 >= op2) ? 1u : 0u;
-    const u32 v = ((op1 ^ op2) & (op1 ^ result)) >> 31;
-    const u32 nzcv = (n << 31) | (z << 30) | (c << 29) | (v << 28);
-
-    state_.lazy_flags.SetPacked(nzcv);
-
-    const bool take_branch = CondPassed(inst->fused.branch_cond, nzcv);
-#endif
 
     executed += inst->ticks;
 
@@ -122,24 +108,10 @@ handle_FusedCmpRegBcc: {
     u32 op1 = state_.regs[inst->fused.rn];
     u32 op2 = state_.regs[inst->fused.rm];
 
-#ifdef __aarch64__
     // ARM64: native CMP + LUT-based condition check
     u32 take_branch, nzcv;
     ARM64_CMP_COND(op1, op2, inst->fused.branch_cond, take_branch, nzcv);
     state_.lazy_flags.SetPacked(nzcv);
-#else
-    u32 result = op1 - op2;
-
-    const u32 n = result >> 31;
-    const u32 z = (result == 0) ? 1u : 0u;
-    const u32 c = (op1 >= op2) ? 1u : 0u;
-    const u32 v = ((op1 ^ op2) & (op1 ^ result)) >> 31;
-    const u32 nzcv = (n << 31) | (z << 30) | (c << 29) | (v << 28);
-
-    state_.lazy_flags.SetPacked(nzcv);
-
-    const bool take_branch = CondPassed(inst->fused.branch_cond, nzcv);
-#endif
 
     executed += inst->ticks;
 
@@ -193,24 +165,10 @@ handle_ThumbFusedCmpBcc: {
     u32 op1 = state_.regs[inst->fused.rn];
     u32 op2 = inst->fused.imm;
 
-#ifdef __aarch64__
     // ARM64: native CMP + LUT-based condition check
     u32 take_branch, nzcv;
     ARM64_CMP_COND(op1, op2, inst->fused.branch_cond, take_branch, nzcv);
     state_.lazy_flags.SetPacked(nzcv);
-#else
-    u32 result = op1 - op2;
-
-    const u32 n = result >> 31;
-    const u32 z = (result == 0) ? 1u : 0u;
-    const u32 c = (op1 >= op2) ? 1u : 0u;
-    const u32 v = ((op1 ^ op2) & (op1 ^ result)) >> 31;
-    const u32 nzcv = (n << 31) | (z << 30) | (c << 29) | (v << 28);
-
-    state_.lazy_flags.SetPacked(nzcv);
-
-    const bool take_branch = CondPassed(inst->fused.branch_cond, nzcv);
-#endif
 
     executed += inst->ticks;
 
@@ -227,41 +185,11 @@ handle_ThumbFusedCmpRegBcc: {
     u32 op1 = state_.regs[inst->fused.rn];
     u32 op2 = state_.regs[inst->fused.rm];
 
-#ifdef __aarch64__
     // ARM64: native CMP + LUT-based condition check
     u32 take_branch, nzcv;
     ARM64_CMP_COND(op1, op2, inst->fused.branch_cond, take_branch, nzcv);
     state_.lazy_flags.SetPacked(nzcv);
     executed += inst->ticks;
-#else
-    u32 result = op1 - op2;
-
-    // Fast path for NE (most common loop condition)
-    if (inst->fused.branch_cond == 1) {
-        state_.lazy_flags.op = FlagOp::Cmp;
-        state_.lazy_flags.result = result;
-        state_.lazy_flags.operand1 = op1;
-        state_.lazy_flags.operand2 = op2;
-        executed += inst->ticks;
-        if (result != 0) {
-            SET_PC(inst->fused.branch_target);
-            goto chain;
-        }
-        SET_PC(GET_PC() + inst->fused.combined_size);
-        DISPATCH();
-    }
-
-    const u32 n = result >> 31;
-    const u32 z = (result == 0) ? 1u : 0u;
-    const u32 c = (op1 >= op2) ? 1u : 0u;
-    const u32 v = ((op1 ^ op2) & (op1 ^ result)) >> 31;
-    const u32 nzcv = (n << 31) | (z << 30) | (c << 29) | (v << 28);
-
-    state_.lazy_flags.SetPacked(nzcv);
-    executed += inst->ticks;
-
-    const bool take_branch = CondPassed(inst->fused.branch_cond, nzcv);
-#endif
 
     if (take_branch) {
         SET_PC(inst->fused.branch_target);

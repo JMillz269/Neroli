@@ -83,16 +83,9 @@ handle_Tst: {
     bool carry = (old_nzcv >> 29) & 1;
     u32 op2 = GetOp2(carry);
     u32 op1 = state_.regs[inst->dp.rn];
-#ifdef __aarch64__
     u32 nzcv;
     ARM64_TST(op1, op2, nzcv, ARM64_CV_SHIFTER(carry, old_nzcv));
     state_.lazy_flags.SetPacked(nzcv);
-#else
-    u32 result = op1 & op2;
-    state_.lazy_flags.op = FlagOp::And;
-    state_.lazy_flags.result = result;
-    state_.lazy_flags.shifter_carry = carry ? 1 : 0;
-#endif
     ADVANCE_AND_DISPATCH();
 }
 
@@ -102,16 +95,9 @@ handle_Teq: {
     bool carry = (old_nzcv >> 29) & 1;
     u32 op2 = GetOp2(carry);
     u32 op1 = state_.regs[inst->dp.rn];
-#ifdef __aarch64__
     u32 nzcv;
     ARM64_TEQ(op1, op2, nzcv, ARM64_CV_SHIFTER(carry, old_nzcv));
     state_.lazy_flags.SetPacked(nzcv);
-#else
-    u32 result = op1 ^ op2;
-    state_.lazy_flags.op = FlagOp::Eor;
-    state_.lazy_flags.result = result;
-    state_.lazy_flags.shifter_carry = carry ? 1 : 0;
-#endif
     ADVANCE_AND_DISPATCH();
 }
 
@@ -119,17 +105,9 @@ handle_Cmp: {
     CHECK_COND();
     u32 op1 = state_.regs[inst->dp.rn];
     u32 op2 = GetOp2Fast();
-#ifdef __aarch64__
     u32 nzcv;
     ARM64_CMP(op1, op2, nzcv);
     state_.lazy_flags.SetPacked(nzcv);
-#else
-    u32 result = op1 - op2;
-    state_.lazy_flags.op = FlagOp::Cmp;
-    state_.lazy_flags.result = result;
-    state_.lazy_flags.operand1 = op1;
-    state_.lazy_flags.operand2 = op2;
-#endif
     ADVANCE_AND_DISPATCH();
 }
 
@@ -137,17 +115,9 @@ handle_Cmn: {
     CHECK_COND();
     u32 op1 = state_.regs[inst->dp.rn];
     u32 op2 = GetOp2Fast();
-#ifdef __aarch64__
     u32 nzcv;
     ARM64_CMN(op1, op2, nzcv);
     state_.lazy_flags.SetPacked(nzcv);
-#else
-    u32 result = op1 + op2;
-    state_.lazy_flags.op = FlagOp::Cmn;
-    state_.lazy_flags.result = result;
-    state_.lazy_flags.operand1 = op1;
-    state_.lazy_flags.operand2 = op2;
-#endif
     ADVANCE_AND_DISPATCH();
 }
 
