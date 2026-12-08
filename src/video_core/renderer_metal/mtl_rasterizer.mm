@@ -251,17 +251,6 @@ bool RasterizerMetal::AccelerateDrawBatch(bool is_indexed) {
         return false;
     }
 
-    // A flash over the whole picture (lightning) must not count as a text box or menu change
-    // (EndOverlayFrame). Where a draw lands is only known on the CPU vertex path, so a 2D draw of
-    // one or two triangles takes it while that check is in use (not with the game's motion).
-    const auto& merger = regs.framebuffer.output_merger;
-    if (GetQualityOptions().frame_generation > 0 && !GetQualityOptions().game_motion &&
-        regs.pipeline.num_vertices <= 6 && merger.depth_write_enable == 0 &&
-        (merger.depth_test_enable == 0 ||
-         merger.depth_test_func.Value() == Pica::FramebufferRegs::CompareFunc::Always)) {
-        return false;
-    }
-
     HardwareDraw draw;
     draw.is_indexed = is_indexed;
     draw.vertex = pipeline_cache.UseVertexShader(regs, pica.vs_setup);
@@ -1011,35 +1000,8 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
                                       : vertex_batch.size() * sizeof(HardwareVertex);
         if (data != nullptr) {
             data_hash = Common::ComputeHash64(data, bytes);
-            // One or two triangles over (nearly) all of the top screen: a flash or a tint.
-            bool full_screen = false;
-            if (overlay_draw && hw_draw == nullptr && !vertex_batch.empty() &&
-                vertex_batch.size() <= 6) {
-                f32 left = 1.0f, right = -1.0f, bottom = 1.0f, top = -1.0f;
-                for (const auto& vertex : vertex_batch) {
-                    const Common::Vec4f& p = vertex.position;
-                    if (!(p.w > 1e-6f)) {
-                        continue;
-                    }
-                    const f32 x = std::clamp(p.x / p.w, -1.0f, 1.0f);
-                    const f32 y = std::clamp(p.y / p.w, -1.0f, 1.0f);
-                    left = std::min(left, x);
-                    right = std::max(right, x);
-                    bottom = std::min(bottom, y);
-                    top = std::max(top, y);
-                }
-                // The viewport too (the top screen is 240x400, turned): its registers hold half
-                // the size.
-                const f32 width =
-                    2.0f * Pica::f24::FromRaw(regs.rasterizer.viewport_size_x).ToFloat32();
-                const f32 height =
-                    2.0f * Pica::f24::FromRaw(regs.rasterizer.viewport_size_y).ToFloat32();
-                full_screen = right > left && top > bottom &&
-                              (right - left) * (top - bottom) >= 0.95f * 4.0f && width >= 200.0f &&
-                              height >= 380.0f;
-            }
             NoteDrawFingerprint(framebuffer->Attachment(SurfaceType::Color), data_hash,
-                                hw_draw != nullptr, overlay_draw, full_screen);
+                                hw_draw != nullptr, overlay_draw);
         }
     }
     // The positions these vertices had in the frame before: the same draw (where its vertices
@@ -1931,7 +1893,7 @@ void RasterizerMetal::ClearAll(bool flush) {
 }
 
 void RasterizerMetal::NoteDrawFingerprint(id<MTLTexture> color, u64 data_hash, bool hardware,
-                                          bool overlay, bool full_screen) {
+                                          bool overlay) {
     // Where it is (the vertices, and with the hardware vertex shader the uniforms that place
     // them) and what it shows (the texture).
     u64 hash = data_hash;
@@ -1961,19 +1923,6 @@ void RasterizerMetal::NoteDrawFingerprint(id<MTLTexture> color, u64 data_hash, b
         if (it != target_fingerprints.end()) {
             hash = Common::HashCombine(hash, it->second);
         }
-    }
-    // A flash or tint over the whole screen is no text box or menu. One that pastes a picture
-    // rendered this frame stays in: a text box may be drawn into a texture of its own first.
-    const bool pastes_rendered = regs.texturing.main_config.texture0_enable != 0 && shown != nil &&
-                                 target_fingerprints.contains((__bridge void*)shown);
-    if (full_screen && !pastes_rendered) {
-        if (++full_screen_skipped % 60 == 1) {
-            LOG_INFO(Render,
-                     "Frame generation: {} full-screen 2D draws (flashes, tints) left out of the "
-                     "check for text boxes and menus so far",
-                     full_screen_skipped);
-        }
-        return;
     }
     // The same draw in the frames before: what it shows, in which color buffer, and how many
     // such draws came before it (more letters of a text box do not shift the others).

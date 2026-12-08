@@ -299,9 +299,7 @@ private:
     /// Fingerprints a draw into its color buffer's fingerprint of the frame, and, when it is 2D
     /// drawing over the 3D picture, into the overlay's, with what was drawn into the texture it
     /// shows.
-    void NoteDrawFingerprint(id<MTLTexture> color, u64 data_hash, bool hardware, bool overlay,
-                             bool full_screen);
-    u32 full_screen_skipped = 0; ///< Full-screen 2D draws left out of the overlay check
+    void NoteDrawFingerprint(id<MTLTexture> color, u64 data_hash, bool hardware, bool overlay);
     std::unordered_map<void*, u64> target_fingerprints;
     u64 overlay_hash = 0;
     u64 overlay_hash_before = 0;
