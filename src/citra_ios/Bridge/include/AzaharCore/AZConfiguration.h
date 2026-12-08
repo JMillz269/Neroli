@@ -83,6 +83,8 @@ typedef NS_ENUM(NSInteger, AZPortraitLayoutOption) {
 /// Frame generation pauses while its frames come too late (even at the smallest adaptive size)
 /// and comes back when the scene gets lighter.
 @property(nonatomic) BOOL frameGenerationPause;
+/// Diagnostic: extra GPU work at every refresh while frame generation runs.
+@property(nonatomic) BOOL keepGPUBusy;
 /// One more frame kept waiting before frames are shown: steadier, one refresh more latency.
 @property(nonatomic) BOOL frameGenerationBuffer;
 /// Show the frames of frame generation from a display link at the display's refreshes (iOS 17).

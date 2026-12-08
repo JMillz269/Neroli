@@ -295,6 +295,10 @@ final class AppSettings: ObservableObject {
     @Published var frameGenerationPause: Bool {
         didSet { save(frameGenerationPause, "frameGenerationPause") }
     }
+    /// Diagnostic: extra GPU work while frame generation runs.
+    @Published var keepGPUBusy: Bool {
+        didSet { save(keepGPUBusy, "keepGPUBusy") }
+    }
     /// One more frame kept waiting before frames are shown (steadier, a refresh more latency).
     @Published var frameGenerationBuffer: Bool {
         didSet { save(frameGenerationBuffer, "frameGenerationBuffer") }
@@ -573,6 +577,7 @@ final class AppSettings: ObservableObject {
         frameGenerationSize = value("frameGenerationSize", value("frameGenerationFast", false) ? 2 : 1)
         frameGenerationTopOnly = value("frameGenerationTopOnly", false)
         frameGenerationPause = value("frameGenerationPause", false)
+        keepGPUBusy = value("keepGPUBusy", false)
         frameGenerationBuffer = value("frameGenerationBuffer", false)
         frameGenerationDisplayPaced = value("frameGenerationDisplayPaced", false)
         frameGenerationMetalFX = value("frameGenerationMetalFX", false)
@@ -756,6 +761,7 @@ final class AppSettings: ObservableObject {
         config.frameGenerationSize = frameGenerationSize
         config.frameGenerationTopOnly = frameGenerationTopOnly
         config.frameGenerationPause = frameGenerationPause
+        config.keepGPUBusy = keepGPUBusy
         config.frameGenerationBuffer = frameGenerationBuffer
         config.frameGenerationDisplayPaced = frameGenerationDisplayPaced
         config.frameGenerationMetalFX = frameGenerationMetalFX

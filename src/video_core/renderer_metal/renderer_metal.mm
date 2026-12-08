@@ -674,6 +674,20 @@ private:
     int fga_before_level{};      ///< The size before going smaller
     int fga_floor_level{3};      ///< No smaller than this: a smaller size did not help
     void AdaptFrameGeneration();
+    /// QualityOptions::keep_gpu_busy.
+    void KeepGpuBusy();
+    struct BusyState {
+        std::atomic<bool> running{false};
+        std::mutex mutex;
+        u32 runs = 0;
+        double total_ms = 0.0;
+        double shortest_ms = 0.0;
+    };
+    std::shared_ptr<BusyState> busy_state = std::make_shared<BusyState>();
+    id<MTLCommandQueue> busy_queue = nil;
+    id<MTLComputePipelineState> busy_pipeline = nil;
+    id<MTLBuffer> busy_buffer = nil;
+    bool busy_failed = false;
     int FrameGenerationSize() const;
     std::chrono::steady_clock::time_point fg_last_frame{};
     double fg_interval{};
@@ -5049,6 +5063,72 @@ void RendererMetal::WaitForPreviousFrame() {
     fg_game_tick = 0;
 }
 
+void RendererMetal::KeepGpuBusy() {
+    if (!GetQualityOptions().keep_gpu_busy || GetQualityOptions().frame_generation <= 0 ||
+        !fg_ready || busy_failed) {
+        return;
+    }
+    if (busy_pipeline == nil) {
+        id<MTLDevice> device = instance.GetDevice();
+        NSString* source = @"#include <metal_stdlib>\n"
+                            "using namespace metal;\n"
+                            "kernel void keep_busy(device float* out [[buffer(0)]],\n"
+                            "                      uint id [[thread_position_in_grid]]) {\n"
+                            "    float x = float(id & 1023u) * 0.001f;\n"
+                            "    for (uint i = 0; i < 3072u; i++) {\n"
+                            "        x = fma(x, 0.999f, 0.001f);\n"
+                            "    }\n"
+                            "    out[id & 1023u] = x;\n"
+                            "}\n";
+        NSError* error = nil;
+        id<MTLLibrary> library = [device newLibraryWithSource:source options:nil error:&error];
+        id<MTLFunction> function = [library newFunctionWithName:@"keep_busy"];
+        if (function != nil) {
+            busy_pipeline = [device newComputePipelineStateWithFunction:function error:&error];
+        }
+        busy_queue = [device newCommandQueue];
+        busy_buffer = [device newBufferWithLength:1024 * sizeof(float)
+                                          options:MTLResourceStorageModePrivate];
+        if (busy_pipeline == nil || busy_queue == nil || busy_buffer == nil) {
+            busy_failed = true;
+            LOG_WARNING(Render, "Keep GPU busy could not be set up");
+            return;
+        }
+    }
+    // Never more than one waiting: a slow GPU gets less of it, not a growing queue.
+    if (busy_state->running.exchange(true)) {
+        return;
+    }
+    id<MTLCommandBuffer> buffer = [busy_queue commandBuffer];
+    id<MTLComputeCommandEncoder> encoder = [buffer computeCommandEncoder];
+    [encoder setComputePipelineState:busy_pipeline];
+    [encoder setBuffer:busy_buffer offset:0 atIndex:0];
+    const NSUInteger group = std::min<NSUInteger>(busy_pipeline.maxTotalThreadsPerThreadgroup, 256);
+    [encoder dispatchThreads:MTLSizeMake(256 * 1024, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
+    [encoder endEncoding];
+    const std::shared_ptr<BusyState> state = busy_state;
+    [buffer addCompletedHandler:^(id<MTLCommandBuffer> done) {
+      // The work is always the same, so the shortest time tells how fast the GPU runs.
+      const double ms = (done.GPUEndTime - done.GPUStartTime) * 1000.0;
+      {
+          std::scoped_lock lock{state->mutex};
+          state->total_ms += ms;
+          if (state->runs == 0 || ms < state->shortest_ms) {
+              state->shortest_ms = ms;
+          }
+          if (++state->runs >= 60) {
+              LOG_INFO(Render, "Keep GPU busy: {} runs, {:.2f} ms shortest, {:.2f} ms average",
+                       state->runs, state->shortest_ms, state->total_ms / state->runs);
+              state->runs = 0;
+              state->total_ms = 0.0;
+          }
+      }
+      state->running.store(false);
+    }];
+    [buffer commit];
+}
+
 void RendererMetal::SwapBuffers() {
     MICROPROFILE_SCOPE(Metal_RenderFrame);
     system.perf_stats->StartSwap();
@@ -5096,6 +5176,7 @@ void RendererMetal::SwapBuffers() {
     RenderScreenshot();
     fg_swaps++;
     NoteFrameRhythm();
+    KeepGpuBusy();
 
     // A frame with a draw that was skipped (shader still being built) would show up with parts
     // missing for a moment: keep the previous frame instead.

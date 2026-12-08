@@ -388,6 +388,7 @@ struct GraphicsSettingsView: View {
             HelpItem("Frame Generation Size", "The size the in-between frames are made at (the real frames are always full size): Full is sharpest and slowest, each step down is less work and heat with softer in-between frames. If the device can't make frames that size, frame generation stays off. Adaptive starts at Half and goes down to Quarter while in-between frames are being lost (heavy scenes such as water), then back up when there has been room for a while; each change of size makes the game stutter briefly."),
             HelpItem("Top Screen Only", "Leaves the bottom screen at the game's own frame rate, which halves the work in most layouts."),
             HelpItem("Pause When Behind", "Shows the game's own frames, at a steady rate, only while made frames are actually being lost (several a second) and no smaller size helps, and tries frame generation again after 5 seconds."),
+            HelpItem("Keep GPU Busy (Test)", "A test, off by default. Gives the GPU a little extra work at every refresh while frame generation runs, to see whether made frames come late because the GPU slows itself down. Uses more battery and makes the device warmer. Takes effect the next time a game starts."),
             HelpItem("Frame Buffer", "Keeps one more frame waiting before showing them, so a frame that comes a little late still makes its refresh: steadier (most noticeable at 120 Hz) for one refresh more input latency."),
             HelpItem("Display-Driven Pacing", "Lets the display pick up each frame at its own refresh instead of timing the frames in advance (iOS 17 or later)."),
             HelpItem("Also 60 FPS Games (120 Hz)", "Makes 60 FPS games show 120 frames per second; needs Display-Driven Pacing and the display at 120 Hz, adds about 8 ms of delay and twice the heat."),
@@ -649,6 +650,8 @@ struct GraphicsSettingsView: View {
             Toggle("Top Screen Only", isOn: $settings.frameGenerationTopOnly)
                 .disabled(settings.frameGeneration == 0)
             Toggle("Pause When Behind", isOn: $settings.frameGenerationPause)
+                .disabled(settings.frameGeneration == 0)
+            Toggle("Keep GPU Busy (Test)", isOn: $settings.keepGPUBusy)
                 .disabled(settings.frameGeneration == 0)
             Toggle("Frame Buffer", isOn: $settings.frameGenerationBuffer)
                 .disabled(settings.frameGeneration == 0)

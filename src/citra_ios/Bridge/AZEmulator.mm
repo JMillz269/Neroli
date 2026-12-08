@@ -762,6 +762,7 @@ const char* ThermalStateName() {
     quality.frame_generation_size = static_cast<int>(configuration.frameGenerationSize);
     quality.frame_generation_top_only = configuration.frameGenerationTopOnly;
     quality.frame_generation_pause = configuration.frameGenerationPause;
+    quality.keep_gpu_busy = configuration.keepGPUBusy;
     quality.frame_generation_buffer = configuration.frameGenerationBuffer;
     // With display sync the display link owns the layer, so frame generation goes through it too.
     quality.display_sync = configuration.displaySync;

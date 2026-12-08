@@ -200,6 +200,9 @@ struct QualityOptions {
     /// Frame generation pauses (the game's own frames are shown) while the made frames come too
     /// late even at the smallest size it may use, and comes back when the scene gets lighter.
     bool frame_generation_pause = false;
+    /// Diagnostic: a fixed amount of extra compute work at every refresh while frame generation
+    /// runs, to see whether the GPU lowering its clock is what makes made frames late.
+    bool keep_gpu_busy = false;
     /// The display link keeps one more frame waiting before it shows them, so a frame that comes
     /// a little late still makes its refresh (steadier, one refresh more latency).
     bool frame_generation_buffer = false;
