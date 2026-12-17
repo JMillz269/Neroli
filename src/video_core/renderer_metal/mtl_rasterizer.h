@@ -292,6 +292,7 @@ public:
     void EndMotionFrame();
     u32 refreshes_without_motion_end = 0;
     u64 pictures_copied = 0; ///< Fresh copies at display transfers (DepthSnapshot::picture)
+    u32 color_draws_since_transfer = 0; ///< Draws into a color buffer since the last one
 
 private:
     /// Fingerprint of this frame's 2D drawing over the 3D picture: draws without depth test or

@@ -495,6 +495,9 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
     // Sync and compile the fragment shader
     const bool has_color = framebuffer->Attachment(SurfaceType::Color) != nil && !shadow_rendering;
     const bool has_depth = framebuffer->Attachment(SurfaceType::Depth) != nil && !shadow_rendering;
+    if (has_color) {
+        color_draws_since_transfer++; // (SnapshotDepth: a picture copied out again)
+    }
     if ((GetQualityOptions().frame_generation > 0 || GetQualityOptions().temporal_jitter) &&
         has_color) {
         id<MTLTexture> color = framebuffer->Attachment(SurfaceType::Color);
@@ -2588,9 +2591,14 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
     const PAddr output = config.GetPhysicalOutputAddress();
     const PAddr input = config.GetPhysicalInputAddress();
     // A picture copied out again without a draw in between (Dragon Quest VIII copies each frame
-    // to two framebuffers): the depth saved at the first copy is its depth too.
+    // to two framebuffers): the depth saved at the first copy is its depth too. Only without a
+    // draw: a picture drawn without enough depth draws (Pokemon X and Y's battle intro, 2D over
+    // the color buffer the field was drawn in) is a new picture, and the old snapshot of that
+    // buffer kept its number, so temporal anti-aliasing showed the field's last frame instead.
+    const bool drawn_since = color_draws_since_transfer != 0;
+    color_draws_since_transfer = 0;
     const DepthSnapshot* again = nullptr;
-    if (best == nullptr) {
+    if (best == nullptr && !drawn_since) {
         for (const auto& snapshot : depth_snapshots) {
             if (snapshot.output != 0 && snapshot.input == input && snapshot.texture != nil) {
                 again = &snapshot;
