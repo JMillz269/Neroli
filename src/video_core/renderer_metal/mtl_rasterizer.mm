@@ -2605,6 +2605,11 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
     }
     if (top_picture) {
         EndPicture();
+        if (top_copies_frame != swap_frames) {
+            top_copies_frame = swap_frames;
+            top_copies = 0;
+        }
+        top_copies++;
     }
     const PAddr output = config.GetPhysicalOutputAddress();
     const PAddr input = config.GetPhysicalInputAddress();
@@ -2756,10 +2761,13 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
                         "has none: a hardware vertex shader draw without motion outputs"};
                     LOG_INFO(Render,
                              "Game motion vectors: the top screen's picture {} (picture {}, {} "
-                             "draws, motion frame {}, {}x{} copied)",
-                             REASONS[reason], slot->picture, best->draws,
-                             motion_frame, config.output_width.Value(),
-                             config.output_height.Value());
+                             "draws, motion frame {}, {}x{} copied from {:#010x} to {:#010x}, "
+                             "copy {} of the top screen's in this frame; its motion last cleared "
+                             "in motion frame {})",
+                             REASONS[reason], slot->picture, best->draws, motion_frame,
+                             config.output_width.Value(), config.output_height.Value(), input,
+                             output, top_copies,
+                             it == motion_textures.end() ? 0 : it->second.cleared_frame);
                 }
             }
             if (motion_source != nil && GetQualityOptions().game_motion) {

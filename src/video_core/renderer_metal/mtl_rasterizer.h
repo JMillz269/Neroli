@@ -225,6 +225,8 @@ private:
     std::array<DepthSnapshot, 8> depth_snapshots{};
     u64 swap_frames = 0; ///< Frames swapped (TickFrame), the age of the snapshots
     int motion_reason_logged = -1; ///< SnapshotDepth: why the top picture has (no) motion
+    u64 top_copies_frame = 0; ///< swap_frames of top_copies
+    u32 top_copies = 0;       ///< Copies of the top screen's picture in that frame (for the log)
 
     void NoteDepthDraw(id<MTLTexture> color, id<MTLTexture> depth, bool greater, bool less);
 

@@ -49,13 +49,9 @@ constexpr std::size_t MAX_ENTRIES = 400'000;
 /// The same for the fast interpreter's block arena (24 MiB, see fastinterp_cache.h): once it is
 /// full its oldest blocks make room, which may be code the game runs.
 constexpr std::size_t KEEP_FREE_INTERP = 8 * 1024 * 1024;
-/// The blocks of a module the game just loaded (CodeInvalidated) are compiled ahead of time down
-/// to this much room instead: the game is about to run them, so compiled now or as it runs they
-/// take the same room, and compiled now they do not stall its first frames (Pokemon Y's battles
-/// stuttered for seconds after the warm-up had stopped in the field, the cache over the limit
-/// above).
-[[maybe_unused]] constexpr std::size_t KEEP_FREE_MODULE = 4 * 1024 * 1024;
-constexpr std::size_t KEEP_FREE_MODULE_INTERP = 3 * 1024 * 1024;
+/// A module this big or bigger loaded while the cache is past the limit above gets the cache
+/// cleared, once, for its blocks (see IdleWork). Smaller loads (patches) do not.
+constexpr std::size_t MIN_MODULE_SIZE = 64 * 1024;
 /// Compiling ahead of time stops this long before the frame limiter's deadline, so the next frame
 /// starts on time even when a block takes long.
 constexpr auto DEADLINE_MARGIN = std::chrono::microseconds{2000};
@@ -82,14 +78,26 @@ struct State {
 
     std::unordered_set<u64> known; ///< Descriptors in the file or recorded since
     std::vector<Entry> fresh;      ///< Recorded since the last save
-    /// The blocks of the profile file by guest address, for queueing a range of them again.
-    std::vector<std::pair<u32, Entry>> by_address;
+    /// The blocks of the profile file in its order (the order earlier runs first ran them), and by
+    /// guest address with their place in that order, for queueing a range of them again.
+    std::vector<Entry> profile;
+    struct ProfileBlock {
+        u32 address;
+        u32 order;
+        Entry entry;
+    };
+    std::vector<ProfileBlock> by_address;
     std::deque<Entry> queue; ///< Blocks to compile ahead of time
-    /// Blocks of code just loaded (a module), compiled before the queue and even while the cache
-    /// is low (KEEP_FREE_MODULE).
+    /// Blocks of code just loaded (a module), compiled before the queue.
     std::deque<Entry> module_queue;
+    /// All the blocks queued for modules since the cache was last cleared for one, compiled again
+    /// first when it is (some of them already were, and are thrown away with it).
+    std::vector<Entry> module_blocks;
+    /// A module was loaded since the cache was last cleared for one: when the cache is too full
+    /// for its blocks, it is cleared (IdleWork).
+    bool module_clear_allowed = false;
     bool cache_low = false;
-    bool module_cache_low = false; ///< The module queue stopped at KEEP_FREE_MODULE
+    bool module_cache_low = false; ///< The module queue stopped at KEEP_FREE
     bool precompiling = false;
 
     // Since the last log line.
@@ -99,6 +107,7 @@ struct State {
     u64 ahead_ns = 0;
     u64 requeued = 0;
     u64 skipped = 0; ///< Not compiled ahead of time: other code (or none) at that address now
+    u64 cleared_for_module = 0;
     Clock::time_point last_log{};
     Clock::time_point last_save{};
 };
@@ -153,11 +162,13 @@ void Load() {
     for (const Entry& entry : entries) {
         if (!IsSingleStep(entry.descriptor) && g_state.known.insert(entry.descriptor).second) {
             g_state.queue.push_back(entry);
-            g_state.by_address.emplace_back(AddressOf(entry.descriptor), entry);
+            g_state.by_address.push_back({AddressOf(entry.descriptor),
+                                          static_cast<u32>(g_state.profile.size()), entry});
+            g_state.profile.push_back(entry);
         }
     }
     std::sort(g_state.by_address.begin(), g_state.by_address.end(),
-              [](const auto& a, const auto& b) { return a.first < b.first; });
+              [](const auto& a, const auto& b) { return a.address < b.address; });
 }
 
 void Save() {
@@ -184,20 +195,19 @@ void Save() {
 #ifdef AZAHAR_CODE_WARMUP
 /// Prepares a block on the core the game runs on (core 0): compiled by the JIT, or decoded by the
 /// fast interpreter. Results as Precompile's: 0 done, 1 the cache is getting full, 2 not now.
-int PrecompileOnAppCore(u64 descriptor, bool module) {
+int PrecompileOnAppCore(u64 descriptor) {
     if (g_state.system == nullptr || g_state.system->GetNumCores() == 0) {
         return 2;
     }
     Core::ARM_Interface& core = g_state.system->GetCore(0);
 #ifdef AZAHAR_JIT_WARMUP
     if (auto* const jit = dynamic_cast<Core::ARM_Dynarmic*>(&core)) {
-        return jit->Precompile(descriptor, module ? KEEP_FREE_MODULE : KEEP_FREE);
+        return jit->Precompile(descriptor, KEEP_FREE);
     }
 #endif
 #ifdef HAVE_FASTINTERP
     if (auto* const interp = dynamic_cast<Core::FastInterp::ARM_FastInterp*>(&core)) {
-        return interp->Precompile(descriptor,
-                                  module ? KEEP_FREE_MODULE_INTERP : KEEP_FREE_INTERP);
+        return interp->Precompile(descriptor, KEEP_FREE_INTERP);
     }
 #endif
     return 1; // A core that has nothing to prepare
@@ -225,11 +235,32 @@ void IdleWork(Clock::time_point deadline) {
             g_state.skipped++;
             continue;
         }
-        const int result = PrecompileOnAppCore(entry.descriptor, module);
+        const int result = PrecompileOnAppCore(entry.descriptor);
         if (result == 2) {
             break; // Executing, try again at the next frame
         }
         if (result == 1) {
+            if (module && g_state.module_clear_allowed && g_state.system != nullptr) {
+                // The game just loaded a module (a scene change: Pokemon Y's field and battle
+                // are modules at the same address), and the cache is full of code of the scenes
+                // before. It would fill up as the new scene runs and be thrown away then, in the
+                // middle of it (a stutter right after a battle ended); thrown away now, during the
+                // load, the new module's blocks are compiled first and then the rest of the
+                // profile, while the game shows its transition.
+                g_state.module_clear_allowed = false;
+                g_state.system->GetCore(0).ClearInstructionCache();
+                g_state.cache_low = false;
+                g_state.module_cache_low = false;
+                g_state.queue.assign(g_state.profile.begin(), g_state.profile.end());
+                g_state.module_queue.assign(g_state.module_blocks.begin(),
+                                            g_state.module_blocks.end());
+                g_state.cleared_for_module++;
+                LOG_INFO(Frontend,
+                         "Code warm-up: the code cache was cleared for the code just loaded, {} of "
+                         "its blocks are compiled first, then the {} of the profile",
+                         queue.size(), g_state.queue.size());
+                continue;
+            }
             if (module) {
                 g_state.module_cache_low = true;
                 LOG_INFO(Frontend,
@@ -252,17 +283,29 @@ void IdleWork(Clock::time_point deadline) {
 }
 
 void CodeInvalidated(u32 start, std::size_t length) {
-    if (!g_state.enabled || length < MIN_REQUEUE_RANGE || g_state.module_cache_low) {
+    if (!g_state.enabled || length < MIN_REQUEUE_RANGE) {
         return;
+    }
+    if (length >= MIN_MODULE_SIZE) {
+        g_state.module_clear_allowed = true;
     }
     // New code was loaded there (a module): its blocks from earlier runs are compiled again from
     // it. Blocks compiled from that range before were thrown away by the invalidation.
     const u64 end = static_cast<u64>(start) + length;
-    auto it = std::lower_bound(
-        g_state.by_address.begin(), g_state.by_address.end(), start,
-        [](const std::pair<u32, Entry>& item, u32 address) { return item.first < address; });
-    for (; it != g_state.by_address.end() && it->first < end; ++it) {
-        g_state.module_queue.push_back(it->second);
+    auto it = std::lower_bound(g_state.by_address.begin(), g_state.by_address.end(), start,
+                               [](const State::ProfileBlock& item, u32 address) {
+                                   return item.address < address;
+                               });
+    // In the order earlier runs first ran them: what the new scene runs first is ready first.
+    std::vector<const State::ProfileBlock*> blocks;
+    for (; it != g_state.by_address.end() && it->address < end; ++it) {
+        blocks.push_back(&*it);
+    }
+    std::sort(blocks.begin(), blocks.end(),
+              [](const auto* a, const auto* b) { return a->order < b->order; });
+    for (const auto* block : blocks) {
+        g_state.module_queue.push_back(block->entry);
+        g_state.module_blocks.push_back(block->entry);
         g_state.requeued++;
     }
 }
@@ -313,6 +356,8 @@ void CodeCacheCleared() {
     if (!g_state.active) {
         return;
     }
+    // Later module loads start a list of their own (the blocks queued before stay queued).
+    g_state.module_blocks.clear();
     // All the room is back: compiling ahead of time can go on (with what is still queued, and the
     // blocks of modules loaded from now on).
     g_state.cache_low = false;
