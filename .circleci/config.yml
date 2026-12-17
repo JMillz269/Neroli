@@ -24,7 +24,7 @@ parameters:
   # builds with Xcode 16 or newer, use the newest image available to match the GitHub workflow.
   xcode_version:
     type: string
-    default: "26.0.0"
+    default: "26.4.1"
   # Apple silicon resource class, for example m4pro.medium or m4pro.large.
   resource_class:
     type: string
