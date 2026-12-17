@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <optional>
@@ -722,9 +723,15 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
             // A draw pasting a picture drawn with the jitter gets none (it would have it twice);
             // one pasting 2D drawn without it (a HUD drawn in a texture of its own) does.
             const bool bottom = jitter_exclude != nil && jitter_exclude == color;
+            // Nor the bottom screen's 3D drawn into the top screen's buffer (Pokemon X and Y
+            // draw both screens in one 512x1024 buffer, the bottom screen's after the top's is
+            // copied out): known by its viewport, of the bottom screen's proportions (240x320,
+            // the top's are 240x400). Jittered it trembled on the bottom screen, which temporal
+            // anti-aliasing does not take out.
+            const bool bottom_viewport = BottomScreenViewport();
             // 2D over the scene gets none: it is put back over the scaler's output as drawn.
             jitter = (into_target || ((scene_now || scene_before) && !bottom)) &&
-                     !samples_jittered && !(overlay_draw && scene_now);
+                     !bottom_viewport && !samples_jittered && !(overlay_draw && scene_now);
             // What goes into the top screen's picture, for the log (EndOverlayFrame).
             JitterStats& stats = into_target ? jitter_stats[0] : jitter_stats[1];
             stats.draws++;
@@ -732,6 +739,7 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
             stats.depth += write_depth_fb ? 1 : 0;
             stats.pastes += samples_rendered ? 1 : 0;
             stats.pastes_of_jittered += samples_jittered ? 1 : 0;
+            stats.bottom_viewport += bottom_viewport ? 1 : 0;
             if (!into_target && jitter) {
                 const std::array<u32, 2> size{static_cast<u32>(color.width),
                                               static_cast<u32>(color.height)};
@@ -2019,11 +2027,13 @@ bool RasterizerMetal::EndOverlayFrame() {
                  "other buffers {} draws ({} jittered, {} with depth, {} pasting, {} of jittered "
                  "ones), jittered ones:{}; draws that took the jitter of their depth buffer: {} "
                  "drawing only depth, {} pasting a jittered picture, {} after the jitter moved on "
-                 "(picture copied out midway), {} other",
+                 "(picture copied out midway), {} other; left without it in a viewport of the "
+                 "bottom screen: {} into the top screen's buffer, {} into others",
                  jitter_stats_frames, top.draws, top.jittered, top.depth, top.pastes,
                  top.pastes_of_jittered, other.draws, other.jittered, other.depth, other.pastes,
                  other.pastes_of_jittered, sizes.empty() ? " none" : sizes, depth_jitter_fixes[0],
-                 depth_jitter_fixes[1], depth_jitter_fixes[2], depth_jitter_fixes[3]);
+                 depth_jitter_fixes[1], depth_jitter_fixes[2], depth_jitter_fixes[3],
+                 top.bottom_viewport, other.bottom_viewport);
         jitter_stats = {};
         depth_jitter_fixes = {};
         jitter_other_sizes = {};
@@ -2192,6 +2202,16 @@ bool SameAspect(u64 width_a, u64 height_a, u64 width_b, u64 height_b) {
     return (a > b ? a - b : b - a) * 100 <= std::max(a, b);
 }
 } // Anonymous namespace
+
+bool RasterizerMetal::BottomScreenViewport() const {
+    // The viewport's size in the buffer's orientation (the screens are stored turned: 240 wide,
+    // 400 or 320 tall).
+    const f32 width =
+        Pica::f24::FromRaw(regs.rasterizer.viewport_size_x.Value()).ToFloat32() * 2.0f;
+    const f32 height =
+        Pica::f24::FromRaw(regs.rasterizer.viewport_size_y.Value()).ToFloat32() * 2.0f;
+    return width > 0.0f && std::abs(height * 3.0f - width * 4.0f) <= width * 0.08f;
+}
 
 bool RasterizerMetal::SnapshotsWanted() const {
     return (GetQualityOptions().frame_generation_depth && FrameGenerationDepthInUse()) ||
@@ -2719,6 +2739,29 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
                 motion_source = again->motion;
             }
             slot->has_motion = false;
+            if (best != nullptr && top_picture && GetQualityOptions().game_motion) {
+                // Logged when the reason the top screen's picture has (no) motion changes.
+                const auto it = motion_textures.find((__bridge void*)best->color);
+                const int reason =
+                    motion_source != nil                       ? 0
+                    : it == motion_textures.end()              ? 1
+                    : it->second.cleared_frame != motion_frame ? 2
+                                                               : 3;
+                if (reason != motion_reason_logged) {
+                    motion_reason_logged = reason;
+                    static constexpr std::array<const char*, 4> REASONS{
+                        "has them",
+                        "has none: no draw of this frame had a motion attachment",
+                        "has none: its motion was not cleared in this frame of motion",
+                        "has none: a hardware vertex shader draw without motion outputs"};
+                    LOG_INFO(Render,
+                             "Game motion vectors: the top screen's picture {} (picture {}, {} "
+                             "draws, motion frame {}, {}x{} copied)",
+                             REASONS[reason], slot->picture, best->draws,
+                             motion_frame, config.output_width.Value(),
+                             config.output_height.Value());
+                }
+            }
             if (motion_source != nil && GetQualityOptions().game_motion) {
                 if (slot->motion == nil || slot->motion.width != motion_source.width ||
                     slot->motion.height != motion_source.height ||

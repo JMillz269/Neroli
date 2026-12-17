@@ -1390,6 +1390,7 @@ const char* ThermalStateName() {
     // A code cache thrown away means everything it held is compiled again as it runs, which
     // shows as stutter: logged so it can be told whether the caches are big enough.
     Dynarmic::g_cache_clear_hook = [](int full, std::uint64_t used, std::uint64_t size) {
+        JitWarmup::CodeCacheCleared();
         if (full) {
             LOG_WARNING(Frontend, "JIT: a code cache was full ({} of {} MiB), all its compiled "
                                   "code is thrown away and compiled again as it runs",

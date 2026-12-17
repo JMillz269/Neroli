@@ -49,6 +49,13 @@ constexpr std::size_t MAX_ENTRIES = 400'000;
 /// The same for the fast interpreter's block arena (24 MiB, see fastinterp_cache.h): once it is
 /// full its oldest blocks make room, which may be code the game runs.
 constexpr std::size_t KEEP_FREE_INTERP = 8 * 1024 * 1024;
+/// The blocks of a module the game just loaded (CodeInvalidated) are compiled ahead of time down
+/// to this much room instead: the game is about to run them, so compiled now or as it runs they
+/// take the same room, and compiled now they do not stall its first frames (Pokemon Y's battles
+/// stuttered for seconds after the warm-up had stopped in the field, the cache over the limit
+/// above).
+[[maybe_unused]] constexpr std::size_t KEEP_FREE_MODULE = 4 * 1024 * 1024;
+constexpr std::size_t KEEP_FREE_MODULE_INTERP = 3 * 1024 * 1024;
 /// Compiling ahead of time stops this long before the frame limiter's deadline, so the next frame
 /// starts on time even when a block takes long.
 constexpr auto DEADLINE_MARGIN = std::chrono::microseconds{2000};
@@ -78,7 +85,11 @@ struct State {
     /// The blocks of the profile file by guest address, for queueing a range of them again.
     std::vector<std::pair<u32, Entry>> by_address;
     std::deque<Entry> queue; ///< Blocks to compile ahead of time
+    /// Blocks of code just loaded (a module), compiled before the queue and even while the cache
+    /// is low (KEEP_FREE_MODULE).
+    std::deque<Entry> module_queue;
     bool cache_low = false;
+    bool module_cache_low = false; ///< The module queue stopped at KEEP_FREE_MODULE
     bool precompiling = false;
 
     // Since the last log line.
@@ -173,59 +184,75 @@ void Save() {
 #ifdef AZAHAR_CODE_WARMUP
 /// Prepares a block on the core the game runs on (core 0): compiled by the JIT, or decoded by the
 /// fast interpreter. Results as Precompile's: 0 done, 1 the cache is getting full, 2 not now.
-int PrecompileOnAppCore(u64 descriptor) {
+int PrecompileOnAppCore(u64 descriptor, bool module) {
     if (g_state.system == nullptr || g_state.system->GetNumCores() == 0) {
         return 2;
     }
     Core::ARM_Interface& core = g_state.system->GetCore(0);
 #ifdef AZAHAR_JIT_WARMUP
     if (auto* const jit = dynamic_cast<Core::ARM_Dynarmic*>(&core)) {
-        return jit->Precompile(descriptor, KEEP_FREE);
+        return jit->Precompile(descriptor, module ? KEEP_FREE_MODULE : KEEP_FREE);
     }
 #endif
 #ifdef HAVE_FASTINTERP
     if (auto* const interp = dynamic_cast<Core::FastInterp::ARM_FastInterp*>(&core)) {
-        return interp->Precompile(descriptor, KEEP_FREE_INTERP);
+        return interp->Precompile(descriptor,
+                                  module ? KEEP_FREE_MODULE_INTERP : KEEP_FREE_INTERP);
     }
 #endif
     return 1; // A core that has nothing to prepare
 }
 
 void IdleWork(Clock::time_point deadline) {
-    if (!g_state.enabled || g_state.queue.empty() || g_state.cache_low) {
+    if (!g_state.enabled || (g_state.module_queue.empty() && (g_state.queue.empty() ||
+                                                              g_state.cache_low))) {
         return;
     }
     const Clock::time_point stop = deadline - DEADLINE_MARGIN;
     g_state.precompiling = true;
-    while (!g_state.queue.empty() && Clock::now() < stop) {
-        const Entry entry = g_state.queue.front();
+    // The module just loaded first, then the rest of the profile.
+    while (Clock::now() < stop) {
+        const bool module = !g_state.module_queue.empty();
+        if (!module && (g_state.queue.empty() || g_state.cache_low)) {
+            break;
+        }
+        std::deque<Entry>& queue = module ? g_state.module_queue : g_state.queue;
+        const Entry entry = queue.front();
         // Only the code it was recorded from: anything else at that address now (another
         // module, data, nothing mapped) is left alone, the game compiles what it really runs.
         if (CodeHash(AddressOf(entry.descriptor)) != entry.code_hash) {
-            g_state.queue.pop_front();
+            queue.pop_front();
             g_state.skipped++;
             continue;
         }
-        const int result = PrecompileOnAppCore(entry.descriptor);
+        const int result = PrecompileOnAppCore(entry.descriptor, module);
         if (result == 2) {
             break; // Executing, try again at the next frame
         }
         if (result == 1) {
-            g_state.cache_low = true;
-            LOG_INFO(Frontend,
-                     "Code warm-up: the code cache is getting full, {} blocks of earlier runs are "
-                     "left to be compiled when the game needs them",
-                     g_state.queue.size());
-            g_state.queue.clear();
-            break;
+            if (module) {
+                g_state.module_cache_low = true;
+                LOG_INFO(Frontend,
+                         "Code warm-up: the code cache is nearly full, {} blocks of the code just "
+                         "loaded are left to be compiled when the game needs them",
+                         queue.size());
+            } else {
+                g_state.cache_low = true;
+                LOG_INFO(Frontend,
+                         "Code warm-up: the code cache is getting full, {} blocks of earlier runs "
+                         "are left to be compiled when the game needs them",
+                         queue.size());
+            }
+            queue.clear();
+            continue;
         }
-        g_state.queue.pop_front();
+        queue.pop_front();
     }
     g_state.precompiling = false;
 }
 
 void CodeInvalidated(u32 start, std::size_t length) {
-    if (!g_state.enabled || length < MIN_REQUEUE_RANGE || g_state.cache_low) {
+    if (!g_state.enabled || length < MIN_REQUEUE_RANGE || g_state.module_cache_low) {
         return;
     }
     // New code was loaded there (a module): its blocks from earlier runs are compiled again from
@@ -235,7 +262,7 @@ void CodeInvalidated(u32 start, std::size_t length) {
         g_state.by_address.begin(), g_state.by_address.end(), start,
         [](const std::pair<u32, Entry>& item, u32 address) { return item.first < address; });
     for (; it != g_state.by_address.end() && it->first < end; ++it) {
-        g_state.queue.push_back(it->second);
+        g_state.module_queue.push_back(it->second);
         g_state.requeued++;
     }
 }
@@ -280,6 +307,16 @@ void Stop() {
         Save();
     }
     g_state = State{};
+}
+
+void CodeCacheCleared() {
+    if (!g_state.active) {
+        return;
+    }
+    // All the room is back: compiling ahead of time can go on (with what is still queued, and the
+    // blocks of modules loaded from now on).
+    g_state.cache_low = false;
+    g_state.module_cache_low = false;
 }
 
 bool OnBlockCompiled(u64 descriptor, u64 nanoseconds) {
@@ -328,7 +365,8 @@ void Tick() {
              "{} skipped (other code at their address now), {} blocks known",
              g_state.compiled, average_us(g_state.compiled_ns, g_state.compiled),
              static_cast<double>(g_state.compiled_ns) / 1e6, g_state.ahead,
-             average_us(g_state.ahead_ns, g_state.ahead), g_state.queue.size(), g_state.requeued,
+             average_us(g_state.ahead_ns, g_state.ahead),
+             g_state.queue.size() + g_state.module_queue.size(), g_state.requeued,
              g_state.skipped, g_state.known.size());
     g_state.compiled = g_state.compiled_ns = g_state.ahead = g_state.ahead_ns = 0;
     g_state.requeued = g_state.skipped = 0;

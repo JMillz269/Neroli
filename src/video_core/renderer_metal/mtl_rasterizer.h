@@ -224,6 +224,7 @@ private:
     };
     std::array<DepthSnapshot, 8> depth_snapshots{};
     u64 swap_frames = 0; ///< Frames swapped (TickFrame), the age of the snapshots
+    int motion_reason_logged = -1; ///< SnapshotDepth: why the top picture has (no) motion
 
     void NoteDepthDraw(id<MTLTexture> color, id<MTLTexture> depth, bool greater, bool less);
 
@@ -449,6 +450,7 @@ private:
         u32 depth = 0;
         u32 pastes = 0;
         u32 pastes_of_jittered = 0;
+        u32 bottom_viewport = 0; ///< Left without the jitter: a viewport of the bottom screen
     };
     std::array<JitterStats, 2> jitter_stats{};
     std::array<std::array<u32, 2>, 4> jitter_other_sizes{};
@@ -494,6 +496,8 @@ private:
     void SnapshotDepth(const Pica::DisplayTransferConfig& config);
     /// Whether depth or motion vectors are saved at the display transfers.
     bool SnapshotsWanted() const;
+    /// Whether the draw's viewport has the bottom screen's proportions (240x320).
+    bool BottomScreenViewport() const;
     /// Draws a depth buffer into an R32Float texture of any size (the whole of it).
     bool EncodeDepthCopy(id<MTLTexture> depth, id<MTLTexture> target);
     id<MTLRenderPipelineState> depth_copy_pipeline = nil;

@@ -44,6 +44,9 @@ void Stop();
 /// itself, whose time does not belong to the frame.
 bool OnBlockCompiled(std::uint64_t descriptor, std::uint64_t nanoseconds);
 
+/// A code cache was thrown away (full or on request): the warm-up has room again.
+void CodeCacheCleared();
+
 /// Logs what happened and saves new entries now and then. Called about once a second.
 void Tick();
 
