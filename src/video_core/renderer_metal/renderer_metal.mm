@@ -717,10 +717,11 @@ private:
     bool taa_reset = true;          ///< Its history starts over at the next frame
     bool taa_failed = false;        ///< The system made no scaler for this picture
     id<MTLTexture> taa_source = nil; ///< The picture the output was made from
-    u64 taa_frame = ~0ULL;          ///< RasterizerMetal::MotionFrame of it
+    u64 taa_frame = ~0ULL;          ///< The picture number (ScreenInfo::picture) of it
     u32 taa_frames = 0;             ///< Frames anti-aliased since the last log
     u32 taa_skipped = 0;            ///< and not (no depth or motion of the picture)
     int taa_jitter_percent_logged = 100;
+    int taa_state_logged = -1;      ///< 1 anti-aliasing, 0 skipped (for the log), -1 not yet
     id<MTLTexture> fx_motion = nil;
     // Optical flow for the motion texture (QualityOptions::frame_generation_flow).
     id<MTLComputePipelineState> fx_flow_down = nil;
@@ -3501,23 +3502,36 @@ void RendererMetal::ApplyTemporalAA() {
     if (color == nil) {
         return;
     }
+    // Without the game's depth and motion of this picture (a 2D scene: a transition, a cut
+    // scene, a menu) there is nothing to anti-alias, and the picture must be shown as it is. It
+    // must never fall back on the output of an earlier picture: that is the last 3D frame, shown
+    // frozen over whatever the game draws now.
+    const bool has_inputs = screen.picture != 0 && screen.depth != nil && screen.motion != nil &&
+                            game_motion_pipeline != nil && depth_layout_pipeline != nil;
+    const int taa_state_now = has_inputs ? 1 : 0;
+    if (taa_state_now != taa_state_logged) {
+        LOG_INFO(Render,
+                 "Temporal anti-aliasing {}: picture {}, depth {}, motion {}",
+                 has_inputs ? "applied" : "skipped (no depth or motion of this picture)",
+                 screen.picture, screen.depth != nil ? "yes" : "no",
+                 screen.motion != nil ? "yes" : "no");
+        taa_state_logged = taa_state_now;
+    }
+    if (!has_inputs) {
+        // As it is, and the history starts over once they are back. The pictures after it get
+        // no jitter until then (nothing would take it out).
+        taa_reset = true;
+        taa_skipped++;
+        rasterizer.PauseJitter(true);
+        return;
+    }
     // The same picture shown again (no new frame of the top screen's 3D, maybe of the bottom
     // screen's): the output made from it.
-    const u64 frame = screen.picture != 0 ? screen.picture : rasterizer.PictureFrame();
+    const u64 frame = screen.picture;
     // (A picture copied out again, to another framebuffer shown after it, is the same one: once
     // more through the scaler it showed two outputs in turn, a shimmer over the whole picture.)
     if (frame == taa_frame && taa_output != nil) {
         screen.texture = taa_output;
-        return;
-    }
-    if (screen.depth == nil || screen.motion == nil || game_motion_pipeline == nil ||
-        depth_layout_pipeline == nil) {
-        // Without the game's depth and motion of this picture: as it is, and the history starts
-        // over once they are back. The pictures after it get no jitter until then (nothing
-        // would take it out).
-        taa_reset = true;
-        taa_skipped++;
-        rasterizer.PauseJitter(true);
         return;
     }
     // MetalFX Temporal upscaling: the output at the size the top screen is shown at (as the
