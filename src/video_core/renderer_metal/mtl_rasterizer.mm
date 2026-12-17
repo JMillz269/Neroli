@@ -115,6 +115,7 @@ MTLVertexDescriptor* RasterizerMetal::MakeVertexDescriptor() {
 }
 
 void RasterizerMetal::TickFrame() {
+    swap_frames++;
     res_cache.TickFrame();
     runtime.TickFrame();
     pipeline_cache.TickFrame();
@@ -495,25 +496,6 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
     // Sync and compile the fragment shader
     const bool has_color = framebuffer->Attachment(SurfaceType::Color) != nil && !shadow_rendering;
     const bool has_depth = framebuffer->Attachment(SurfaceType::Depth) != nil && !shadow_rendering;
-    if (has_color) {
-        // (SnapshotDepth: whether a picture copied out again was drawn into since.)
-        id<MTLTexture> drawn = framebuffer->Attachment(SurfaceType::Color);
-        bool known = false;
-        for (const auto& color : colors_drawn_since_transfer) {
-            known |= color == drawn;
-        }
-        if (!known) {
-            bool stored = false;
-            for (auto& color : colors_drawn_since_transfer) {
-                if (color == nil) {
-                    color = drawn;
-                    stored = true;
-                    break;
-                }
-            }
-            colors_drawn_overflow |= !stored;
-        }
-    }
     if ((GetQualityOptions().frame_generation > 0 || GetQualityOptions().temporal_jitter) &&
         has_color) {
         id<MTLTexture> color = framebuffer->Attachment(SurfaceType::Color);
@@ -2574,8 +2556,6 @@ void RasterizerMetal::EndPicture() {
 
 void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
     if (!SnapshotsWanted()) {
-        colors_drawn_since_transfer.fill(nil);
-        colors_drawn_overflow = false;
         return;
     }
     // The picture copied out is the one most draws went into since the last transfer, with the
@@ -2608,28 +2588,17 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
     }
     const PAddr output = config.GetPhysicalOutputAddress();
     const PAddr input = config.GetPhysicalInputAddress();
-    // A picture copied out again without a draw into it in between (Dragon Quest VIII copies
-    // each frame to two framebuffers, so do Pokemon X and Y, drawing the bottom screen between
-    // the copies): the depth saved at the first copy is its depth too. Not after a draw into the
-    // copied color buffer: a picture drawn without enough depth draws (Pokemon X and Y's battle
-    // intro, 2D over the buffer the field was drawn in) is a new picture, and the old snapshot
-    // kept its number, so temporal anti-aliasing showed the field's last frame instead.
-    const auto drawn_into = [&](id<MTLTexture> color) {
-        if (colors_drawn_overflow) {
-            return true;
-        }
-        for (const auto& drawn : colors_drawn_since_transfer) {
-            if (drawn != nil && drawn == color) {
-                return true;
-            }
-        }
-        return false;
-    };
+    // A picture copied out again without a draw in between (Dragon Quest VIII copies each frame
+    // to two framebuffers, Pokemon X and Y draws a text box between the copies): the depth saved
+    // at the first copy is its depth too. Only in the frame it was drawn (or the one after, at 30
+    // FPS): a buffer copied out frame after frame with no picture drawn with depth in it (Pokemon
+    // X and Y's battle intro, 2D over the buffer the field was drawn in) shows new pictures, and
+    // the old snapshot kept its number, so temporal anti-aliasing showed the field's last frame.
     const DepthSnapshot* again = nullptr;
     if (best == nullptr) {
         for (const auto& snapshot : depth_snapshots) {
             if (snapshot.output != 0 && snapshot.input == input && snapshot.texture != nil &&
-                !drawn_into(snapshot.scene_color)) {
+                swap_frames - snapshot.made <= 2) {
                 again = &snapshot;
                 break;
             }
@@ -2644,20 +2613,25 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
             }
         }
         if (slot == nullptr) {
-            // A slot that is not the one copied from.
-            for (std::size_t i = 0; i < depth_snapshots.size(); ++i) {
-                DepthSnapshot* next = &depth_snapshots[depth_snapshot_next];
-                depth_snapshot_next = (depth_snapshot_next + 1) % depth_snapshots.size();
-                if (next != again) {
-                    slot = next;
+            // A free slot, or the one written longest ago that is not the one copied from. (Taking
+            // them in turn took the slot of a screen still shown when the game copies out to more
+            // framebuffers than there are slots: that screen lost its depth for a frame, and
+            // temporal anti-aliasing started over, a flicker.)
+            for (auto& snapshot : depth_snapshots) {
+                if (&snapshot == again) {
+                    continue;
+                }
+                if (snapshot.output == 0) {
+                    slot = &snapshot;
                     break;
+                }
+                if (slot == nullptr || snapshot.written < slot->written) {
+                    slot = &snapshot;
                 }
             }
         }
         if (slot == again) {
             depth_candidates.fill({});
-            colors_drawn_since_transfer.fill(nil);
-            colors_drawn_overflow = false;
             return; // The copy goes where the picture already was: its depth is there
         }
         // A new picture's depth is drawn at its full size into a float texture (3.3 MB at
@@ -2718,6 +2692,7 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
                 slot->scene_color = best->color;
                 slot->jitter = copied_jitter;
                 slot->picture = ++pictures_copied;
+                slot->made = swap_frames;
             } else {
                 const DepthSnapshot copy = *again;
                 slot->out_width = copy.out_width;
@@ -2730,6 +2705,7 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
                 slot->scene_color = copy.scene_color;
                 slot->jitter = copy.jitter;
                 slot->picture = copy.picture;
+                slot->made = copy.made;
             }
             // The motion vectors of the same picture, copied as they are.
             id<MTLTexture> motion_source = nil;
@@ -2783,6 +2759,7 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
             }
             slot->output = output;
             slot->input = input;
+            slot->written = swap_frames;
         } else {
             slot->output = 0;
         }
@@ -2795,8 +2772,6 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
         }
     }
     depth_candidates.fill({});
-    colors_drawn_since_transfer.fill(nil);
-    colors_drawn_overflow = false;
     // The top screen's picture is out, with its motion copied: the next draws are the next frame
     // of the game's motion vectors (see EndOverlayFrame).
     if (top_picture) {
@@ -2875,6 +2850,15 @@ void RasterizerMetal::FindScreenDepth(ScreenInfo& screen_info, PAddr framebuffer
         u64 signature;
     };
     static std::array<Logged, 3> logged{};
+    // The screens of an earlier run of a game (another renderer) are not these: start over with
+    // them, or the screens of this run are never logged.
+    bool known_screen = false;
+    for (const auto& entry : logged) {
+        known_screen |= entry.screen == &screen_info || entry.screen == nullptr;
+    }
+    if (!known_screen) {
+        logged.fill({});
+    }
     const u64 signature =
         depth == nil ? 0
                      : ((static_cast<u64>(depth.width) << 40) ^

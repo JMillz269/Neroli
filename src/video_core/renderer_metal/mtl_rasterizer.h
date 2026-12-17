@@ -219,9 +219,11 @@ private:
         id<MTLTexture> scene_color = nil; ///< The color buffer the picture was drawn in
         std::array<f32, 2> jitter{}; ///< The temporal jitter it was drawn with
         u64 picture = 0;             ///< Which picture it is (a new number at each fresh copy)
+        u64 made = 0;    ///< swap_frames when the picture was drawn (its fresh copy)
+        u64 written = 0; ///< swap_frames when this slot was last written
     };
-    std::array<DepthSnapshot, 4> depth_snapshots{};
-    u32 depth_snapshot_next = 0;
+    std::array<DepthSnapshot, 8> depth_snapshots{};
+    u64 swap_frames = 0; ///< Frames swapped (TickFrame), the age of the snapshots
 
     void NoteDepthDraw(id<MTLTexture> color, id<MTLTexture> depth, bool greater, bool less);
 
@@ -292,10 +294,6 @@ public:
     void EndMotionFrame();
     u32 refreshes_without_motion_end = 0;
     u64 pictures_copied = 0; ///< Fresh copies at display transfers (DepthSnapshot::picture)
-    /// The color buffers drawn into since the last display transfer (SnapshotDepth), and whether
-    /// there were more than these.
-    std::array<id<MTLTexture>, 8> colors_drawn_since_transfer{};
-    bool colors_drawn_overflow = false;
 
 private:
     /// Fingerprint of this frame's 2D drawing over the 3D picture: draws without depth test or
