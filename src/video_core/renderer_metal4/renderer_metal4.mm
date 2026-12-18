@@ -5,6 +5,7 @@
 #import <Metal/Metal.h>
 
 #include "common/logging/log.h"
+#include "video_core/renderer_base.h"
 #include "video_core/renderer_metal/renderer_metal.h"
 #include "video_core/renderer_metal4/renderer_metal4.h"
 
