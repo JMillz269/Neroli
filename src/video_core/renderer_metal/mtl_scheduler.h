@@ -394,6 +394,9 @@ private:
     void HandClassicToLane();
     /// Before classic work: the Metal 4 work recorded so far is submitted and comes first.
     void HandLaneToClassic();
+    /// The classic command buffer for a hand-off: it first waits for any earlier tick that ended
+    /// on the Metal 4 queue.
+    id<MTLCommandBuffer> ClassicBufferAfterLane();
     void AddPendingClear(const PendingClear& clear);
     /// Performs the clears that are waiting, each as a pass of its own.
     void FlushPendingClears();
@@ -441,6 +444,11 @@ private:
     std::unique_ptr<Metal4::Lane> m4_lane;
     /// Classic commands were recorded since the last hand-off to the Metal 4 queue.
     bool classic_since_handoff{};
+    /// The next classic command buffer waits for this Metal 4 hand-off value first (a tick that
+    /// ended on the Metal 4 queue, see Flush). 0: nothing to wait for.
+    u64 classic_must_wait{};
+    /// Ticks that ended on the Metal 4 queue, with the lane serial that completes them.
+    std::deque<std::pair<u64, u64>> lane_ticks;
     std::shared_ptr<std::atomic<bool>> command_buffer_waits; ///< See NoteWaitForInterpolation
     id<MTLRenderCommandEncoder> render_encoder = nil;
     id<MTLBlitCommandEncoder> blit_encoder = nil;

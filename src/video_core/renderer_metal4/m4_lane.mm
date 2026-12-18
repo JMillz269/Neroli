@@ -40,7 +40,10 @@ constexpr NSUInteger kUploadAlign = 256;
 constexpr std::size_t kMaxSlots = 64;
 
 constexpr MTLStages kAllWork = MTLStageVertex | MTLStageFragment | MTLStageDispatch | MTLStageBlit;
-constexpr MTLStages kRenderWork = MTLStageVertex | MTLStageFragment;
+/// What a render pass waits for the earlier work in. Only the fragment stage: the renderer reads
+/// no texture in vertex shaders, and its vertex data is written by the CPU, so the vertex work of
+/// a pass can overlap the fragment work before it. Attachments load in the fragment stage.
+constexpr MTLStages kRenderWork = MTLStageFragment;
 constexpr MTLStages kCopyWork = MTLStageDispatch | MTLStageBlit;
 
 } // Anonymous namespace
@@ -810,7 +813,7 @@ id<MTLRenderCommandEncoder> Lane::OpenRenderEncoder(MTLRenderPassDescriptor* des
 
     id<MTL4RenderCommandEncoder> encoder =
         [slot.command_buffer renderCommandEncoderWithDescriptor:pass];
-    // Nothing is tracked in Metal 4: the pass waits for everything before it.
+    // Nothing is tracked in Metal 4: the pass's fragment work waits for everything before it.
     [encoder barrierAfterQueueStages:kAllWork
                         beforeStages:kRenderWork
                    visibilityOptions:MTL4VisibilityOptionDevice];
@@ -896,6 +899,20 @@ u64 Lane::Submit() {
     const u64 handoff = ++impl->to_classic_value;
     [impl->queue signalEvent:impl->to_classic value:handoff];
     return handoff;
+}
+
+u64 Lane::LastSerial() const {
+    return impl->done_value;
+}
+
+bool Lane::IsDone(u64 serial) const {
+    return impl->done_event.signaledValue >= serial;
+}
+
+void Lane::WaitFor(u64 serial) {
+    if (serial != 0 && ![impl->done_event waitUntilSignaledValue:serial timeoutMS:10000]) {
+        LOG_ERROR(Render, "Metal 4: command buffer {} did not finish in 10 s", serial);
+    }
 }
 
 void Lane::WaitIdle() {

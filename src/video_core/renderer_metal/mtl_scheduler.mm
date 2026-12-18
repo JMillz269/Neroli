@@ -634,7 +634,16 @@ id<MTLCommandBuffer> Scheduler::CommandBuffer() {
     }
     // Whoever asked records classic commands next; Metal 4 work after them waits for them.
     classic_since_handoff = true;
-    return ClassicCommandBuffer();
+    return ClassicBufferAfterLane();
+}
+
+id<MTLCommandBuffer> Scheduler::ClassicBufferAfterLane() {
+    id<MTLCommandBuffer> buffer = ClassicCommandBuffer();
+    if (classic_must_wait != 0) {
+        [buffer encodeWaitForEvent:m4_lane->LaneToClassicEvent() value:classic_must_wait];
+        classic_must_wait = 0;
+    }
+    return buffer;
 }
 
 void Scheduler::HandLaneToClassic() {
@@ -645,6 +654,8 @@ void Scheduler::HandLaneToClassic() {
     }
     const u64 value = m4_lane->Submit();
     if (value != 0) {
+        // Later than any value still to wait for: one wait covers both.
+        classic_must_wait = 0;
         [ClassicCommandBuffer() encodeWaitForEvent:m4_lane->LaneToClassicEvent() value:value];
     }
 }
@@ -1641,6 +1652,17 @@ void Scheduler::Flush() {
     end_reason = nullptr;
     FlushPendingClears();
     if (m4_lane != nullptr && m4_lane->HasWork()) {
+        if (command_buffer == nil && pending_drawables.empty() && debug_group_depth == 0) {
+            // Only Metal 4 work in this tick (a readback in the middle of a frame): the tick ends
+            // on the Metal 4 queue and waiting for it waits for the lane, without a classic
+            // command buffer in between. The next classic command buffer waits for it.
+            classic_must_wait = m4_lane->Submit();
+            lane_ticks.emplace_back(current_tick, m4_lane->LastSerial());
+            classic_since_handoff = false;
+            current_tick++;
+            PruneInFlight();
+            return;
+        }
         // The tick ends with a classic command buffer that waits for the Metal 4 work: its
         // completion is what marks the tick done (gpu_tick, in_flight).
         CommandBuffer();
@@ -1712,6 +1734,12 @@ void Scheduler::Flush() {
         }
     }
     pending_drawables.clear();
+    if (m4_lane != nullptr) {
+        // The next tick's Metal 4 work comes after this one (the presentation reads the textures
+        // the next frame draws into); one queue orders it by itself in the Metal renderer.
+        [buffer encodeSignalEvent:m4_lane->ClassicToLaneEvent()
+                            value:m4_lane->NextClassicToLaneValue()];
+    }
     [buffer commit];
 
     in_flight.emplace_back(current_tick, buffer);
@@ -1744,6 +1772,10 @@ void Scheduler::Wait(u64 tick) {
         [in_flight.front().second waitUntilCompleted];
         in_flight.pop_front();
     }
+    while (!lane_ticks.empty() && lane_ticks.front().first <= tick) {
+        m4_lane->WaitFor(lane_ticks.front().second);
+        lane_ticks.pop_front();
+    }
     GpuStats& stats = Stats();
     stats.stall_ns.fetch_add(
         static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1760,6 +1792,16 @@ void Scheduler::Wait(u64 tick) {
 }
 
 void Scheduler::PruneInFlight() {
+    // Ticks that ended on the Metal 4 queue. Each waited for the classic work before it, so it
+    // being done means every tick up to it is.
+    while (!lane_ticks.empty() && m4_lane->IsDone(lane_ticks.front().second)) {
+        const u64 tick = lane_ticks.front().first;
+        lane_ticks.pop_front();
+        u64 known = gpu_tick.load(std::memory_order_relaxed);
+        while (known < tick &&
+               !gpu_tick.compare_exchange_weak(known, tick, std::memory_order_release)) {
+        }
+    }
     while (!in_flight.empty()) {
         const auto status = in_flight.front().second.status;
         if (status != MTLCommandBufferStatusCompleted && status != MTLCommandBufferStatusError) {

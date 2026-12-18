@@ -72,6 +72,15 @@ public:
      */
     u64 Submit();
 
+    /// The serial of the last submit (see IsDone, WaitFor).
+    u64 LastSerial() const;
+
+    /// Whether the submit with this serial is done on the GPU.
+    bool IsDone(u64 serial) const;
+
+    /// Waits until the submit with this serial is done on the GPU.
+    void WaitFor(u64 serial);
+
     /// Waits until everything submitted to the lane is done on the GPU.
     void WaitIdle();
 
