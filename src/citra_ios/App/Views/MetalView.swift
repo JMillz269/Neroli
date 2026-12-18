@@ -37,7 +37,13 @@ final class EmulatorLayerView: UIView {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        AZEmulator.shared.setRenderLayer(window != nil ? metalLayer : nil)
+        // Leaving only releases this view's own layer: a new game view can be attached before
+        // this one is removed, and clearing the layer then left the game without a picture.
+        if window != nil {
+            AZEmulator.shared.setRenderLayer(metalLayer)
+        } else {
+            AZEmulator.shared.releaseRenderLayer(metalLayer)
+        }
         setNeedsLayout()
     }
 

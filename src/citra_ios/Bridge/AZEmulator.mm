@@ -1013,7 +1013,22 @@ const char* ThermalStateName() {
 
 - (void)setRenderLayer:(CAMetalLayer*)layer {
     std::scoped_lock lock{_surfaceMutex};
+    if (_layer != nil && layer != nil && _layer != layer) {
+        LOG_INFO(Frontend, "Render layer replaced by a new game view");
+    }
     _layer = layer;
+    _surfaceDirty = true;
+}
+
+- (void)releaseRenderLayer:(CAMetalLayer*)layer {
+    std::scoped_lock lock{_surfaceMutex};
+    if (_layer != layer) {
+        // The view going away is not the one shown: before this, it cleared the new view's layer
+        // and the game ran without a picture.
+        LOG_INFO(Frontend, "Render layer: an old game view left, the current layer is kept");
+        return;
+    }
+    _layer = nil;
     _surfaceDirty = true;
 }
 

@@ -275,6 +275,9 @@ typedef NS_ENUM(NSInteger, AZCompressStatus) {
 
 /// Sets the Metal layer emulation is presented to and its drawable size in pixels.
 - (void)setRenderLayer:(nullable CAMetalLayer*)layer NS_SWIFT_NAME(setRenderLayer(_:));
+/// Stops rendering into `layer`, unless another layer has replaced it since (a new game view can
+/// be attached before the one it replaces is removed).
+- (void)releaseRenderLayer:(CAMetalLayer*)layer NS_SWIFT_NAME(releaseRenderLayer(_:));
 /// Recomputes the screen layout, after the layout settings changed while running.
 - (void)refreshLayout;
 /// The Metal layer of an external display and its size in pixels, or nil when it is gone. While
