@@ -8,6 +8,7 @@
 #include <array>
 #include <cstring>
 #include <memory>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -39,6 +40,9 @@ constexpr NSUInteger kUploadAlign = 256;
 /// wait for its own slots while recording one frame: this is far above the hand-offs of a frame.
 constexpr std::size_t kMaxSlots = 64;
 
+/// A resource unused for this many submits leaves the residency set (once the GPU is done with it).
+constexpr u64 kResidencyKeep = 64;
+
 constexpr MTLStages kAllWork = MTLStageVertex | MTLStageFragment | MTLStageDispatch | MTLStageBlit;
 /// What a render pass waits for the earlier work in. Only the fragment stage: the renderer reads
 /// no texture in vertex shaders, and its vertex data is written by the CPU, so the vertex work of
@@ -60,7 +64,6 @@ struct Lane::Impl {
     struct Slot {
         id<MTL4CommandAllocator> allocator = nil;
         id<MTL4CommandBuffer> command_buffer = nil;
-        id<MTLResidencySet> residency = nil;
         /// Everything the commands use, each once: kept alive (Metal 4 command buffers do not
         /// retain) until the GPU is done, and the allocations among them made resident.
         std::unordered_set<const void*> seen;
@@ -89,6 +92,48 @@ struct Lane::Impl {
     id<MTL4ArgumentTable> fragment_table = nil;
     std::vector<std::unique_ptr<Slot>> slots;
     Slot* current = nullptr;
+    /// Changes with each command buffer begun: what was noted for the command buffer being
+    /// recorded is only known under the same generation (and kept alive by it, so a pointer
+    /// cannot be reused by another object within one).
+    u64 generation = 0;
+
+    /// One residency set for the queue, holding every allocation used recently. Updated only when
+    /// one is new or has not been used for kResidencyKeep submits, instead of being rebuilt for
+    /// every command buffer.
+    struct Resident {
+        id<MTLAllocation> allocation = nil; // Kept alive while resident
+        u64 last_serial = 0;
+    };
+    id<MTLResidencySet> residency = nil;
+    std::unordered_map<const void*, Resident> residents;
+    u64 last_prune = 0;
+
+    /// What each argument table index holds, to skip binding the same thing again.
+    struct Bound {
+        const void* object = nullptr; ///< The buffer, texture or sampler (null: bytes or nothing)
+        NSUInteger offset = 0;        ///< For buffers
+        MTLGPUAddress base = 0;       ///< For buffers: the buffer's address (set*BufferOffset)
+        u64 generation = 0;           ///< The command buffer it was noted for
+    };
+    struct TableState {
+        std::array<Bound, kBufferBinds> buffers{};
+        std::array<Bound, kTextureBinds> textures{};
+        std::array<Bound, kSamplerBinds> samplers{};
+    };
+    TableState vertex_bound;
+    TableState fragment_bound;
+
+    /// Whether `bound` already holds `object` (at `offset`) for this command buffer; records it
+    /// as bound when not.
+    bool AlreadyBound(Bound& bound, id object, NSUInteger offset = 0) {
+        const void* pointer = (__bridge const void*)object;
+        if (object != nil && bound.object == pointer && bound.offset == offset &&
+            bound.generation == generation) {
+            return true;
+        }
+        bound = {object != nil ? pointer : nullptr, offset, 0, generation};
+        return false;
+    }
 
     Slot& Begin();
     /// Whether `object` is new to the command buffer being recorded (and keeps it alive).
@@ -128,14 +173,8 @@ Lane::Impl::Slot& Lane::Impl::Begin() {
         auto fresh = std::make_unique<Slot>();
         fresh->allocator = [device newCommandAllocator];
         fresh->command_buffer = [device newCommandBuffer];
-        MTLResidencySetDescriptor* residency_desc = [MTLResidencySetDescriptor new];
-        residency_desc.initialCapacity = 256;
-        residency_desc.label = @"Metal 4 lane";
-        NSError* error = nil;
-        fresh->residency = [device newResidencySetWithDescriptor:residency_desc error:&error];
-        if (fresh->allocator == nil || fresh->command_buffer == nil || fresh->residency == nil) {
-            LOG_CRITICAL(Render, "Metal 4: could not create a command buffer ({})",
-                         error ? error.localizedDescription.UTF8String : "unknown error");
+        if (fresh->allocator == nil || fresh->command_buffer == nil) {
+            LOG_CRITICAL(Render, "Metal 4: could not create a command buffer");
         }
         slot = fresh.get();
         slots.push_back(std::move(fresh));
@@ -147,8 +186,8 @@ Lane::Impl::Slot& Lane::Impl::Begin() {
     slot->upload_index = 0;
     slot->upload_offset = 0;
     [slot->command_buffer beginCommandBufferWithAllocator:slot->allocator];
-    [slot->command_buffer useResidencySet:slot->residency];
     current = slot;
+    generation++;
     return *slot;
 }
 
@@ -248,9 +287,6 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
     Metal4::Lane::Impl* _lane;
     id<MTL4RenderCommandEncoder> _encoder;
     NSString* _label;
-    /// The buffer bound at each index (its GPU address), for set*BufferOffset:atIndex:.
-    std::array<MTLGPUAddress, kBufferBinds> _vertexBase;
-    std::array<MTLGPUAddress, kBufferBinds> _fragmentBase;
 }
 
 - (instancetype)initWithLane:(Metal4::Lane::Impl*)lane
@@ -258,8 +294,6 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
     if ((self = [super init])) {
         _lane = lane;
         _encoder = encoder;
-        _vertexBase.fill(0);
-        _fragmentBase.fill(0);
     }
     return self;
 }
@@ -358,33 +392,44 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
     if (index >= kBufferBinds) {
         return;
     }
+    if (_lane->AlreadyBound(_lane->vertex_bound.buffers[index], buffer, offset)) {
+        return;
+    }
     _lane->UseBuffer(buffer);
-    _vertexBase[index] = buffer != nil ? buffer.gpuAddress : 0;
+    _lane->vertex_bound.buffers[index].base = buffer != nil ? buffer.gpuAddress : 0;
     [_lane->vertex_table setAddress:buffer != nil ? buffer.gpuAddress + offset : 0 atIndex:index];
 }
 
 - (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
-    if (index < kBufferBinds && _vertexBase[index] != 0) {
-        [_lane->vertex_table setAddress:_vertexBase[index] + offset atIndex:index];
+    if (index >= kBufferBinds) {
+        return;
     }
+    Metal4::Lane::Impl::Bound& bound = _lane->vertex_bound.buffers[index];
+    if (bound.base == 0 || bound.offset == offset) {
+        return;
+    }
+    bound.offset = offset;
+    [_lane->vertex_table setAddress:bound.base + offset atIndex:index];
 }
 
 - (void)setVertexBytes:(const void*)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
     if (index >= kBufferBinds) {
         return;
     }
-    _vertexBase[index] = 0;
+    _lane->vertex_bound.buffers[index] = {};
     [_lane->vertex_table setAddress:_lane->Upload(bytes, length) atIndex:index];
 }
 
 - (void)setVertexTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
-    if (index < kTextureBinds) {
+    if (index < kTextureBinds &&
+        !_lane->AlreadyBound(_lane->vertex_bound.textures[index], texture)) {
         [_lane->vertex_table setTexture:_lane->TextureID(texture) atIndex:index];
     }
 }
 
 - (void)setVertexSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
-    if (index < kSamplerBinds) {
+    if (index < kSamplerBinds &&
+        !_lane->AlreadyBound(_lane->vertex_bound.samplers[index], sampler)) {
         [_lane->vertex_table setSamplerState:_lane->SamplerID(sampler) atIndex:index];
     }
 }
@@ -397,34 +442,45 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
     if (index >= kBufferBinds) {
         return;
     }
+    if (_lane->AlreadyBound(_lane->fragment_bound.buffers[index], buffer, offset)) {
+        return;
+    }
     _lane->UseBuffer(buffer);
-    _fragmentBase[index] = buffer != nil ? buffer.gpuAddress : 0;
+    _lane->fragment_bound.buffers[index].base = buffer != nil ? buffer.gpuAddress : 0;
     [_lane->fragment_table setAddress:buffer != nil ? buffer.gpuAddress + offset : 0
                               atIndex:index];
 }
 
 - (void)setFragmentBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
-    if (index < kBufferBinds && _fragmentBase[index] != 0) {
-        [_lane->fragment_table setAddress:_fragmentBase[index] + offset atIndex:index];
+    if (index >= kBufferBinds) {
+        return;
     }
+    Metal4::Lane::Impl::Bound& bound = _lane->fragment_bound.buffers[index];
+    if (bound.base == 0 || bound.offset == offset) {
+        return;
+    }
+    bound.offset = offset;
+    [_lane->fragment_table setAddress:bound.base + offset atIndex:index];
 }
 
 - (void)setFragmentBytes:(const void*)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
     if (index >= kBufferBinds) {
         return;
     }
-    _fragmentBase[index] = 0;
+    _lane->fragment_bound.buffers[index] = {};
     [_lane->fragment_table setAddress:_lane->Upload(bytes, length) atIndex:index];
 }
 
 - (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
-    if (index < kTextureBinds) {
+    if (index < kTextureBinds &&
+        !_lane->AlreadyBound(_lane->fragment_bound.textures[index], texture)) {
         [_lane->fragment_table setTexture:_lane->TextureID(texture) atIndex:index];
     }
 }
 
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
-    if (index < kSamplerBinds) {
+    if (index < kSamplerBinds &&
+        !_lane->AlreadyBound(_lane->fragment_bound.samplers[index], sampler)) {
         [_lane->fragment_table setSamplerState:_lane->SamplerID(sampler) atIndex:index];
     }
 }
@@ -745,6 +801,19 @@ Lane::Lane(id<MTLDevice> device) : impl{std::make_unique<Impl>()} {
     impl->to_classic.label = @"Metal 4 lane to classic";
     impl->to_lane.label = @"classic to Metal 4 lane";
 
+    MTLResidencySetDescriptor* residency_desc = [MTLResidencySetDescriptor new];
+    residency_desc.initialCapacity = 1024;
+    residency_desc.label = @"Metal 4 lane";
+    NSError* residency_error = nil;
+    impl->residency = [device newResidencySetWithDescriptor:residency_desc error:&residency_error];
+    if (impl->residency == nil) {
+        LOG_CRITICAL(Render, "Metal 4: could not create the residency set ({})",
+                     residency_error ? residency_error.localizedDescription.UTF8String
+                                     : "unknown error");
+    } else {
+        [impl->queue addResidencySet:impl->residency];
+    }
+
     MTL4ArgumentTableDescriptor* table_desc = [MTL4ArgumentTableDescriptor new];
     table_desc.maxBufferBindCount = kBufferBinds;
     table_desc.maxTextureBindCount = kTextureBinds;
@@ -858,18 +927,41 @@ u64 Lane::Submit() {
     Impl::Slot& slot = *impl->current;
     impl->current = nullptr;
 
-    [slot.residency removeAllAllocations];
-    if (!slot.allocations.empty()) {
-        [slot.residency addAllocations:slot.allocations.data() count:slot.allocations.size()];
+    const u64 serial = ++impl->done_value;
+    bool residency_changed = false;
+    for (id<MTLAllocation> allocation : slot.allocations) {
+        auto [it, inserted] = impl->residents.try_emplace((__bridge const void*)allocation);
+        if (inserted) {
+            it->second.allocation = allocation;
+            [impl->residency addAllocation:allocation];
+            residency_changed = true;
+        }
+        it->second.last_serial = serial;
     }
-    [slot.residency commit];
+    if (serial - impl->last_prune >= kResidencyKeep) {
+        // Drop what has not been used for a while and is done on the GPU.
+        impl->last_prune = serial;
+        const u64 completed = impl->done_event.signaledValue;
+        for (auto it = impl->residents.begin(); it != impl->residents.end();) {
+            const u64 last = it->second.last_serial;
+            if (last + kResidencyKeep <= serial && last <= completed) {
+                [impl->residency removeAllocation:it->second.allocation];
+                it = impl->residents.erase(it);
+                residency_changed = true;
+            } else {
+                ++it;
+            }
+        }
+    }
+    if (residency_changed) {
+        [impl->residency commit];
+    }
     [slot.command_buffer endCommandBuffer];
 
     if (impl->pending_wait != 0) {
         [impl->queue waitForEvent:impl->to_lane value:impl->pending_wait];
         impl->pending_wait = 0;
     }
-    const u64 serial = ++impl->done_value;
     MTL4CommitOptions* options = [MTL4CommitOptions new];
     [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
       if (feedback.error != nil) {
