@@ -26,8 +26,11 @@ classic encoder calls and record them the Metal 4 way:
   address.
 - **Retention and residency:** every resource an adapter touches is kept alive and put in that
   command buffer's residency set until the GPU is done with it.
-- **Hazards:** Metal 4 tracks none, so every pass waits for all work before it on the queue, and
-  every copy waits for the copies before it in its encoder. This is conservative.
+- **Hazards:** Metal 4 tracks none. A render pass waits for all earlier work before its fragment
+  stage (and before its vertex stage after a copy into a buffer). A copy only waits when it
+  conflicts with earlier work: it reads what that work wrote, or writes what it read or wrote.
+  Views count as their parent texture and buffer textures as their buffer, so a missed conflict
+  can't come from aliasing; an unneeded wait only costs a barrier.
 
 A call the adapters do not implement is logged as `Metal 4: the render pass adapter has no <selector>`
 before the app stops. Add that call to the adapter.
@@ -36,8 +39,8 @@ before the app stops. Add that call to the adapter.
 
 - **GPU statistics:** pass timing is off in the lane, and the GPU time in the statistics only
   counts classic command buffers.
-- **Barriers:** they are full barriers. Narrowing them (per-resource or per-stage) is the next
-  performance step once the lane is correct.
+- **Render pass barriers:** still wait for all earlier work (before the fragment stage). Narrowing
+  them needs a pass's texture reads before its first draw.
 - **Pipelines:** these are still built with the classic API. `MTL4Compiler` would move shader
   compiles off the render thread.
 - **The rest of the frame:** presentation, MetalFX and frame generation would need the Metal 4

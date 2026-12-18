@@ -123,6 +123,55 @@ struct Lane::Impl {
     TableState vertex_bound;
     TableState fragment_bound;
 
+    /// What lane work since the last copy queue barrier read and wrote (by memory: a view counts
+    /// as its parent, a buffer texture as its buffer). A copy that conflicts with it waits for
+    /// all earlier work (a queue barrier); one that does not runs alongside it. A conflict seen
+    /// where there is none only costs a barrier, so these err toward more entries, never fewer.
+    std::unordered_set<const void*> read_since;
+    std::unordered_set<const void*> written_since;
+    /// A copy wrote a buffer since the last render pass that waited before its vertex stage:
+    /// the next render pass also waits before vertex work (its vertex shaders read buffers).
+    bool buffer_copied = false;
+    struct KeyEntry {
+        const void* key = nullptr;
+        u64 generation = 0;
+    };
+    /// A texture's memory key, worked out once per command buffer (a pointer cannot stand for
+    /// another texture within one: the command buffer keeps what it uses alive).
+    std::unordered_map<const void*, KeyEntry> texture_keys;
+
+    const void* TextureKey(id<MTLTexture> texture) {
+        if (texture == nil) {
+            return nullptr;
+        }
+        if (texture_keys.size() > 16384) {
+            texture_keys.clear();
+        }
+        KeyEntry& entry = texture_keys[(__bridge const void*)texture];
+        if (entry.key == nullptr || entry.generation != generation) {
+            id<MTLTexture> root = texture;
+            while (root.parentTexture != nil) {
+                root = root.parentTexture;
+            }
+            id<MTLBuffer> backing = root.buffer;
+            entry.key = backing != nil ? (__bridge const void*)backing : (__bridge const void*)root;
+            entry.generation = generation;
+        }
+        return entry.key;
+    }
+
+    void NoteRead(const void* key) {
+        if (key != nullptr) {
+            read_since.insert(key);
+        }
+    }
+
+    void NoteWrite(const void* key) {
+        if (key != nullptr) {
+            written_since.insert(key);
+        }
+    }
+
     /// Whether `bound` already holds `object` (at `offset`) for this command buffer; records it
     /// as bound when not.
     bool AlreadyBound(Bound& bound, id object, NSUInteger offset = 0) {
@@ -392,6 +441,7 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
     if (index >= kBufferBinds) {
         return;
     }
+    _lane->NoteRead((__bridge const void*)buffer);
     if (_lane->AlreadyBound(_lane->vertex_bound.buffers[index], buffer, offset)) {
         return;
     }
@@ -421,6 +471,7 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
 }
 
 - (void)setVertexTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
+    _lane->NoteRead(_lane->TextureKey(texture));
     if (index < kTextureBinds &&
         !_lane->AlreadyBound(_lane->vertex_bound.textures[index], texture)) {
         [_lane->vertex_table setTexture:_lane->TextureID(texture) atIndex:index];
@@ -442,6 +493,7 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
     if (index >= kBufferBinds) {
         return;
     }
+    _lane->NoteRead((__bridge const void*)buffer);
     if (_lane->AlreadyBound(_lane->fragment_bound.buffers[index], buffer, offset)) {
         return;
     }
@@ -472,6 +524,7 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
 }
 
 - (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
+    _lane->NoteRead(_lane->TextureKey(texture));
     if (index < kTextureBinds &&
         !_lane->AlreadyBound(_lane->fragment_bound.textures[index], texture)) {
         [_lane->fragment_table setTexture:_lane->TextureID(texture) atIndex:index];
@@ -517,6 +570,7 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
                     indexType:(MTLIndexType)indexType
                   indexBuffer:(id<MTLBuffer>)buffer
             indexBufferOffset:(NSUInteger)offset {
+    _lane->NoteRead((__bridge const void*)buffer);
     _lane->UseBuffer(buffer);
     [_encoder drawIndexedPrimitives:type
                          indexCount:count
@@ -531,6 +585,7 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
                   indexBuffer:(id<MTLBuffer>)buffer
             indexBufferOffset:(NSUInteger)offset
                 instanceCount:(NSUInteger)instances {
+    _lane->NoteRead((__bridge const void*)buffer);
     _lane->UseBuffer(buffer);
     [_encoder drawIndexedPrimitives:type
                          indexCount:count
@@ -554,7 +609,13 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
     Metal4::Lane::Impl* _lane;
     id<MTL4ComputeCommandEncoder> _encoder;
     NSString* _label;
+    /// Copies were recorded since the last barrier in the current Metal 4 encoder.
     bool _recorded;
+    /// This adapter's copies wait for all earlier lane work (a queue barrier was encoded).
+    bool _queueBarrier;
+    /// What the copies since the last barrier in this adapter read and wrote.
+    std::unordered_set<const void*> _read;
+    std::unordered_set<const void*> _written;
 }
 
 - (instancetype)initWithLane:(Metal4::Lane::Impl*)lane
@@ -563,6 +624,7 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
         _lane = lane;
         _encoder = encoder;
         _recorded = false;
+        _queueBarrier = false;
     }
     return self;
 }
@@ -573,12 +635,54 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
     [super doesNotRecognizeSelector:selector];
 }
 
-/// Before each copy: the copies before it in this encoder are done.
-- (void)order {
-    if (_recorded) {
+/// Before each copy, by what it reads and writes (memory keys, see Lane::Impl::TextureKey):
+/// - It conflicts with earlier lane work (reads what it wrote, writes what it read or wrote):
+///   it waits for all of it with a queue barrier. That barrier must come first in its encoder,
+///   so an encoder that already holds copies is ended and a new one begun.
+/// - It conflicts with a copy before it in this encoder: a barrier inside the encoder.
+/// - Otherwise it runs alongside the work before it (an upload into a texture nothing used yet).
+- (void)orderReading:(const void*)read writing:(const void*)written {
+    Metal4::Lane::Impl& lane = *_lane;
+    const auto in = [](const std::unordered_set<const void*>& set, const void* key) {
+        return key != nullptr && set.count(key) != 0;
+    };
+    const bool queue_conflict =
+        in(lane.written_since, read) || in(lane.written_since, written) ||
+        in(lane.read_since, written) ||
+        lane.read_since.size() + lane.written_since.size() > 8192;
+    if (!_queueBarrier && queue_conflict) {
+        if (_recorded) {
+            [_encoder endEncoding];
+            _encoder = [lane.current->command_buffer computeCommandEncoder];
+            if (_label != nil) {
+                _encoder.label = _label;
+            }
+        }
+        [_encoder barrierAfterQueueStages:kAllWork
+                             beforeStages:kCopyWork
+                        visibilityOptions:MTL4VisibilityOptionDevice];
+        // Everything recorded before now is done before this and any later copy starts.
+        lane.read_since.clear();
+        lane.written_since.clear();
+        _read.clear();
+        _written.clear();
+        _queueBarrier = true;
+        _recorded = false;
+    }
+    if (_recorded && (in(_written, read) || in(_written, written) || in(_read, written))) {
         [_encoder barrierAfterEncoderStages:kCopyWork
                         beforeEncoderStages:kCopyWork
                           visibilityOptions:MTL4VisibilityOptionDevice];
+        _read.clear();
+        _written.clear();
+    }
+    if (read != nullptr) {
+        _read.insert(read);
+        lane.read_since.insert(read);
+    }
+    if (written != nullptr) {
+        _written.insert(written);
+        lane.written_since.insert(written);
     }
     _recorded = true;
 }
@@ -614,7 +718,7 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
 }
 
 - (void)copyFromTexture:(id<MTLTexture>)source toTexture:(id<MTLTexture>)destination {
-    [self order];
+    [self orderReading:_lane->TextureKey(source) writing:_lane->TextureKey(destination)];
     _lane->UseTexture(source);
     _lane->UseTexture(destination);
     [_encoder copyFromTexture:source toTexture:destination];
@@ -628,7 +732,7 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
        destinationLevel:(NSUInteger)destinationLevel
              sliceCount:(NSUInteger)sliceCount
              levelCount:(NSUInteger)levelCount {
-    [self order];
+    [self orderReading:_lane->TextureKey(source) writing:_lane->TextureKey(destination)];
     _lane->UseTexture(source);
     _lane->UseTexture(destination);
     [_encoder copyFromTexture:source
@@ -650,7 +754,7 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
        destinationSlice:(NSUInteger)destinationSlice
        destinationLevel:(NSUInteger)destinationLevel
       destinationOrigin:(MTLOrigin)destinationOrigin {
-    [self order];
+    [self orderReading:_lane->TextureKey(source) writing:_lane->TextureKey(destination)];
     _lane->UseTexture(source);
     _lane->UseTexture(destination);
     [_encoder copyFromTexture:source
@@ -673,7 +777,8 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
            destinationOffset:(NSUInteger)destinationOffset
       destinationBytesPerRow:(NSUInteger)bytesPerRow
     destinationBytesPerImage:(NSUInteger)bytesPerImage {
-    [self order];
+    [self orderReading:_lane->TextureKey(source) writing:(__bridge const void*)destination];
+    _lane->buffer_copied = true;
     _lane->UseTexture(source);
     _lane->UseBuffer(destination);
     [_encoder copyFromTexture:source
@@ -697,7 +802,8 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
       destinationBytesPerRow:(NSUInteger)bytesPerRow
     destinationBytesPerImage:(NSUInteger)bytesPerImage
                      options:(MTLBlitOption)options {
-    [self order];
+    [self orderReading:_lane->TextureKey(source) writing:(__bridge const void*)destination];
+    _lane->buffer_copied = true;
     _lane->UseTexture(source);
     _lane->UseBuffer(destination);
     [_encoder copyFromTexture:source
@@ -717,7 +823,8 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
               toBuffer:(id<MTLBuffer>)destination
      destinationOffset:(NSUInteger)destinationOffset
                   size:(NSUInteger)size {
-    [self order];
+    [self orderReading:(__bridge const void*)source writing:(__bridge const void*)destination];
+    _lane->buffer_copied = true;
     _lane->UseBuffer(source);
     _lane->UseBuffer(destination);
     [_encoder copyFromBuffer:source
@@ -736,7 +843,7 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
        destinationSlice:(NSUInteger)destinationSlice
        destinationLevel:(NSUInteger)destinationLevel
       destinationOrigin:(MTLOrigin)destinationOrigin {
-    [self order];
+    [self orderReading:(__bridge const void*)source writing:_lane->TextureKey(destination)];
     _lane->UseBuffer(source);
     _lane->UseTexture(destination);
     [_encoder copyFromBuffer:source
@@ -760,7 +867,7 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
        destinationLevel:(NSUInteger)destinationLevel
       destinationOrigin:(MTLOrigin)destinationOrigin
                 options:(MTLBlitOption)options {
-    [self order];
+    [self orderReading:(__bridge const void*)source writing:_lane->TextureKey(destination)];
     _lane->UseBuffer(source);
     _lane->UseTexture(destination);
     [_encoder copyFromBuffer:source
@@ -776,13 +883,14 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
 }
 
 - (void)generateMipmapsForTexture:(id<MTLTexture>)texture {
-    [self order];
+    [self orderReading:_lane->TextureKey(texture) writing:_lane->TextureKey(texture)];
     _lane->UseTexture(texture);
     [_encoder generateMipmapsForTexture:texture];
 }
 
 - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {
-    [self order];
+    [self orderReading:nullptr writing:(__bridge const void*)buffer];
+    _lane->buffer_copied = true;
     _lane->UseBuffer(buffer);
     [_encoder fillBuffer:buffer range:range value:value];
 }
@@ -864,16 +972,22 @@ id<MTLRenderCommandEncoder> Lane::OpenRenderEncoder(MTLRenderPassDescriptor* des
         pass.colorAttachments[i] = color;
         impl->UseTexture(color.texture);
         impl->UseTexture(color.resolveTexture);
+        impl->NoteWrite(impl->TextureKey(color.texture));
+        impl->NoteWrite(impl->TextureKey(color.resolveTexture));
     }
     if (descriptor.depthAttachment.texture != nil) {
         pass.depthAttachment = descriptor.depthAttachment;
         impl->UseTexture(descriptor.depthAttachment.texture);
         impl->UseTexture(descriptor.depthAttachment.resolveTexture);
+        impl->NoteWrite(impl->TextureKey(descriptor.depthAttachment.texture));
+        impl->NoteWrite(impl->TextureKey(descriptor.depthAttachment.resolveTexture));
     }
     if (descriptor.stencilAttachment.texture != nil) {
         pass.stencilAttachment = descriptor.stencilAttachment;
         impl->UseTexture(descriptor.stencilAttachment.texture);
         impl->UseTexture(descriptor.stencilAttachment.resolveTexture);
+        impl->NoteWrite(impl->TextureKey(descriptor.stencilAttachment.texture));
+        impl->NoteWrite(impl->TextureKey(descriptor.stencilAttachment.resolveTexture));
     }
     pass.renderTargetWidth = descriptor.renderTargetWidth;
     pass.renderTargetHeight = descriptor.renderTargetHeight;
@@ -883,8 +997,11 @@ id<MTLRenderCommandEncoder> Lane::OpenRenderEncoder(MTLRenderPassDescriptor* des
     id<MTL4RenderCommandEncoder> encoder =
         [slot.command_buffer renderCommandEncoderWithDescriptor:pass];
     // Nothing is tracked in Metal 4: the pass's fragment work waits for everything before it.
+    const MTLStages before =
+        impl->buffer_copied ? (MTLStageVertex | MTLStageFragment) : kRenderWork;
+    impl->buffer_copied = false;
     [encoder barrierAfterQueueStages:kAllWork
-                        beforeStages:kRenderWork
+                        beforeStages:before
                    visibilityOptions:MTL4VisibilityOptionDevice];
     [encoder setArgumentTable:impl->vertex_table atStages:MTLRenderStageVertex];
     [encoder setArgumentTable:impl->fragment_table atStages:MTLRenderStageFragment];
@@ -895,10 +1012,8 @@ id<MTLRenderCommandEncoder> Lane::OpenRenderEncoder(MTLRenderPassDescriptor* des
 
 id<MTLBlitCommandEncoder> Lane::OpenBlitEncoder() {
     Impl::Slot& slot = impl->Begin();
+    // No barrier yet: each copy waits for the earlier work it conflicts with (orderReading:).
     id<MTL4ComputeCommandEncoder> encoder = [slot.command_buffer computeCommandEncoder];
-    [encoder barrierAfterQueueStages:kAllWork
-                        beforeStages:kCopyWork
-                   visibilityOptions:MTL4VisibilityOptionDevice];
     AZM4BlitEncoder* adapter = [[AZM4BlitEncoder alloc] initWithLane:impl.get() encoder:encoder];
     return (id<MTLBlitCommandEncoder>)(id)adapter;
 }
