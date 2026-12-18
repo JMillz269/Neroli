@@ -963,7 +963,8 @@ const char* ThermalStateName() {
         values.frame_limit = 100.0 * 60.0 / SCREEN_REFRESH_RATE;
     }
 
-    values.graphics_api = Settings::GraphicsAPI::Metal;
+    values.graphics_api = configuration.useMetal4 ? Settings::GraphicsAPI::Metal4
+                                                  : Settings::GraphicsAPI::Metal;
     // Vertex shaders run on the GPU unless disabled; draws the Metal backend cannot translate
     // (geometry shaders, untranslatable programs) still fall back to the CPU per draw.
     values.use_hw_shader = configuration.useHardwareShaders;

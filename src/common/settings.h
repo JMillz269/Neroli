@@ -24,6 +24,7 @@ enum class GraphicsAPI {
     OpenGL = 1,
     Vulkan = 2,
     Metal = 3,
+    Metal4 = 4, ///< Metal 4 backend (iOS 26 and later); falls back to Metal when unavailable.
 };
 
 enum class InitClock : u32 {
@@ -566,7 +567,7 @@ struct Values {
 // TODO: Add a null renderer backend for this, perhaps.
 #error "At least one renderer must be enabled."
 #endif
-        GraphicsAPI::Software, GraphicsAPI::Metal, Keys::graphics_api};
+        GraphicsAPI::Software, GraphicsAPI::Metal4, Keys::graphics_api};
     // clang-format on
     SwitchableSetting<u32> physical_device{0, Keys::physical_device};
     Setting<bool> use_gles{false, Keys::use_gles};

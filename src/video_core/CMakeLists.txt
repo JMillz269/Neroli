@@ -235,6 +235,8 @@ if (ENABLE_METAL)
         renderer_metal/pica_to_mtl.h
         renderer_metal/renderer_metal.h
         renderer_metal/renderer_metal.mm
+        renderer_metal4/renderer_metal4.h
+        renderer_metal4/renderer_metal4.mm
     )
     set(METAL_OBJCXX_SOURCES
         renderer_metal/mtl_instance.mm
@@ -245,6 +247,7 @@ if (ENABLE_METAL)
         renderer_metal/mtl_stream_buffer.mm
         renderer_metal/mtl_texture_runtime.mm
         renderer_metal/renderer_metal.mm
+        renderer_metal4/renderer_metal4.mm
     )
     # The Metal shader cache keeps generated MSL, which only depends on the shader generators and
     # what feeds them, not on the rest of the build. A hash of those sources marks the cache, so

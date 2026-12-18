@@ -16,6 +16,7 @@
 #endif
 #ifdef ENABLE_METAL
 #include "video_core/renderer_metal/renderer_metal.h"
+#include "video_core/renderer_metal4/renderer_metal4.h"
 #endif
 #include "video_core/video_core.h"
 
@@ -51,6 +52,8 @@ std::unique_ptr<RendererBase> CreateRenderer(Frontend::EmuWindow& emu_window,
 #ifdef ENABLE_METAL
     case Settings::GraphicsAPI::Metal:
         return Metal::CreateRenderer(system, pica, emu_window, secondary_window);
+    case Settings::GraphicsAPI::Metal4:
+        return Metal4::CreateRenderer(system, pica, emu_window, secondary_window);
 #endif
     default:
         LOG_CRITICAL(Render,

@@ -316,6 +316,8 @@ final class AppSettings: ObservableObject {
     @Published var gameMotion: Bool { didSet { save(gameMotion, "gameMotion") } }
     /// Temporal anti-aliasing of the top screen with MetalFX (needs Game Motion Vectors).
     @Published var temporalAA: Bool { didSet { save(temporalAA, "temporalAA") } }
+    /// The Metal 4 renderer (iOS 26 and later); the Metal renderer is used when it is not available.
+    @Published var useMetal4: Bool { didSet { save(useMetal4, "useMetal4") } }
     /// Sharpening of temporal anti-aliasing's output, in percent (0 off).
     @Published var taaSharpness: Int { didSet { save(taaSharpness, "taaSharpness") } }
     /// Diagnostic: the game's motion vectors over the top screen.
@@ -580,6 +582,7 @@ final class AppSettings: ObservableObject {
         frameGenerationDepth = value("frameGenerationDepth", false)
         gameMotion = value("gameMotion", false)
         temporalAA = value("temporalAA", false)
+        useMetal4 = value("useMetal4", false)
         taaSharpness = value("taaSharpness", 50)
         showGameMotion = value("showGameMotion", false)
         frameGenerationAllGames = value("frameGenerationAllGames", false)
@@ -763,6 +766,7 @@ final class AppSettings: ObservableObject {
         config.frameGenerationDepth = frameGenerationDepth
         config.gameMotion = gameMotion
         config.temporalAA = temporalAA
+        config.useMetal4 = useMetal4
         config.taaSharpness = taaSharpness
         config.showGameMotion = showGameMotion
         // The rate the display really runs at: the one chosen in the settings (never above what the

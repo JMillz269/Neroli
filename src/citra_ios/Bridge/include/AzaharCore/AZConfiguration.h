@@ -97,6 +97,9 @@ typedef NS_ENUM(NSInteger, AZPortraitLayoutOption) {
 @property(nonatomic) BOOL gameMotion;
 /// Temporal anti-aliasing of the top screen with MetalFX, see QualityOptions::temporal_aa.
 @property(nonatomic) BOOL temporalAA;
+/// Use the Metal 4 renderer (iOS 26 and later). Falls back to the Metal renderer when the device
+/// or system cannot run Metal 4, see Metal4::CreateRenderer.
+@property(nonatomic) BOOL useMetal4;
 /// Sharpening of temporal anti-aliasing's output in percent (0 off), see
 /// QualityOptions::temporal_aa_sharpness.
 @property(nonatomic) NSInteger taaSharpness;

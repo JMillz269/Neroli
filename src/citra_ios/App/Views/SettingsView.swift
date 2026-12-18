@@ -429,6 +429,9 @@ struct GraphicsSettingsView: View {
 
     @ViewBuilder private var imageQualitySection: some View {
         Section {
+            if #available(iOS 26.0, *) {
+                Toggle("Metal 4 Renderer (Experimental)", isOn: $settings.useMetal4)
+            }
             Picker("Internal Resolution", selection: $settings.resolutionFactor) {
                 ForEach(1...6, id: \.self) { factor in
                     Text(factor == 1 ? "Native (1x)" : "\(factor)x").tag(factor)

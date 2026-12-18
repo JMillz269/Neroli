@@ -38,6 +38,8 @@ std::string_view GetGraphicsAPIName(GraphicsAPI api) {
         return "Vulkan";
     case GraphicsAPI::Metal:
         return "Metal";
+    case GraphicsAPI::Metal4:
+        return "Metal 4";
     default:
         return "Invalid";
     }

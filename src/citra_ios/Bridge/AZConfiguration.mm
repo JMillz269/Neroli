@@ -77,6 +77,7 @@
     config.frameGenerationDepth = NO;
     config.gameMotion = NO;
     config.temporalAA = NO;
+    config.useMetal4 = NO;
     config.taaSharpness = 50;
     config.showGameMotion = NO;
     config.displayRefreshRate = 60;
