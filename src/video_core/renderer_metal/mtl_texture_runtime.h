@@ -5,6 +5,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <mutex>
 #include <span>
 #include <unordered_map>
@@ -273,6 +274,9 @@ private:
         u64 tick = 0;
         bool pending = false;
         std::vector<u8> last;
+        /// When the game last asked for this area: the previous result is only given while it
+        /// asks every frame or so (see Surface::Download).
+        std::chrono::steady_clock::time_point last_request{};
     };
     std::unordered_map<u64, AsyncReadback> async_readbacks;
 };

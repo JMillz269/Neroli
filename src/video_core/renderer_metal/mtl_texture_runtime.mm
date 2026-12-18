@@ -1367,6 +1367,18 @@ void Surface::Download(const VideoCore::BufferTextureCopy& download,
             readbacks.clear();
         }
         auto& entry = readbacks[async_key];
+        // Only an area the game reads every frame (or close to it) gets the previous frame's
+        // result. One read now and then (a snapshot for a transition: Pokemon Sun copied an
+        // area again 68 s later and showed the old image) waits for the current contents: the
+        // last result could be any age.
+        const auto now = std::chrono::steady_clock::now();
+        const bool recent = entry.last_request.time_since_epoch().count() != 0 &&
+                            now - entry.last_request <= std::chrono::milliseconds{100};
+        entry.last_request = now;
+        if (!recent) {
+            entry.last.clear();
+            entry.pending = false;
+        }
         if (entry.pending && scheduler->IsFree(entry.tick)) {
             entry.last.assign(static_cast<const u8*>(entry.buffer.contents),
                               static_cast<const u8*>(entry.buffer.contents) + staging.size);
@@ -1416,8 +1428,9 @@ void Surface::Download(const VideoCore::BufferTextureCopy& download,
     convert(staging.mapped.data());
     if (async_ok) {
         // The first read waited, keep its result for the next one.
-        runtime->async_readbacks[async_key].last.assign(
-            staging.mapped.data(), staging.mapped.data() + staging.size);
+        auto& entry = runtime->async_readbacks[async_key];
+        entry.last.assign(staging.mapped.data(), staging.mapped.data() + staging.size);
+        entry.pending = false;
     }
 
     runtime->download_buffer.Commit(staging.size);
