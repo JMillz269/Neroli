@@ -31,8 +31,8 @@ bool IsSupported();
 /**
  * Creates the Metal 4 renderer, or the classic Metal renderer when Metal 4 is not available.
  *
- * Stage 0 (this file): the selection, the availability check and the fallback. The returned
- * renderer is the classic Metal renderer until the stages in docs/metal4-port.md are done.
+ * With Metal 4 available this is the Metal renderer running its scheduler's passes and copies
+ * on a Metal 4 queue (see Metal4::Lane in m4_lane.h).
  */
 std::unique_ptr<VideoCore::RendererBase> CreateRenderer(Core::System& system, Pica::PicaCore& pica,
                                                         Frontend::EmuWindow& window,

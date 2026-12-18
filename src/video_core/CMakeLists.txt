@@ -235,6 +235,8 @@ if (ENABLE_METAL)
         renderer_metal/pica_to_mtl.h
         renderer_metal/renderer_metal.h
         renderer_metal/renderer_metal.mm
+        renderer_metal4/m4_lane.h
+        renderer_metal4/m4_lane.mm
         renderer_metal4/renderer_metal4.h
         renderer_metal4/renderer_metal4.mm
     )
@@ -247,6 +249,7 @@ if (ENABLE_METAL)
         renderer_metal/mtl_stream_buffer.mm
         renderer_metal/mtl_texture_runtime.mm
         renderer_metal/renderer_metal.mm
+        renderer_metal4/m4_lane.mm
         renderer_metal4/renderer_metal4.mm
     )
     # The Metal shader cache keeps generated MSL, which only depends on the shader generators and

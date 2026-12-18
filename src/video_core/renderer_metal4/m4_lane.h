@@ -1,0 +1,84 @@
+// Copyright 2026 Citra Emulator Project / Azahar Emulator Project
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
+
+#pragma once
+
+#import <Metal/Metal.h>
+
+#include <memory>
+#include "common/common_types.h"
+
+namespace Metal4 {
+
+/// Whether the Metal 4 lane should run: the Metal 4 renderer is selected in the settings and the
+/// device and system can run Metal 4 (see IsSupported in renderer_metal4.h).
+bool LaneRequested();
+
+/**
+ * The Metal 4 lane of the Metal renderer's scheduler.
+ *
+ * With the Metal 4 renderer selected, the scheduler's own render passes (game draws, clears,
+ * texture conversions) and copies are recorded into Metal 4 command buffers on a Metal 4 queue,
+ * while everything recorded directly into Scheduler::CommandBuffer() (presentation, MetalFX, frame
+ * generation) stays on the classic queue. The two are ordered with a shared event: a hand-off is
+ * signalled by the side that recorded first and waited for by the other.
+ *
+ * The encoders returned here are adapters that take the classic encoder calls the renderer makes
+ * (setFragmentTexture:atIndex:, setVertexBytes:length:atIndex:, copyFromTexture:..., ...) and
+ * record them the Metal 4 way: bindings go into argument tables, inline data into an upload ring,
+ * and every resource touched is kept alive and made resident until the GPU is done with it. Metal 4
+ * does not track hazards, so every pass waits for the passes before it (a full barrier) and every
+ * copy waits for the copies before it in the same encoder.
+ *
+ * Only include from Objective-C++. No Metal 4 type appears here, so the scheduler builds with the
+ * classic SDK types; the lane is only created once Metal 4 is known to be available.
+ */
+class Lane {
+public:
+    explicit Lane(id<MTLDevice> device);
+    ~Lane();
+
+    Lane(const Lane&) = delete;
+    Lane& operator=(const Lane&) = delete;
+
+    /// Whether the lane can record this pass: not when an attachment is a drawable (the
+    /// presentation stays classic).
+    static bool CanRender(MTLRenderPassDescriptor* descriptor);
+
+    /// Opens a render pass in the lane. The previous encoder must have been ended.
+    id<MTLRenderCommandEncoder> OpenRenderEncoder(MTLRenderPassDescriptor* descriptor);
+
+    /// Opens a copy encoder in the lane. The previous encoder must have been ended.
+    id<MTLBlitCommandEncoder> OpenBlitEncoder();
+
+    /// Whether commands were recorded since the last submit.
+    bool HasWork() const;
+
+    /// The event the classic queue signals for the lane (see NextClassicToLaneValue).
+    id<MTLSharedEvent> ClassicToLaneEvent() const;
+
+    /// The event the lane signals for the classic queue (see Submit).
+    id<MTLSharedEvent> LaneToClassicEvent() const;
+
+    /// A new value for ClassicToLaneEvent(), for the classic queue to signal. The lane's next
+    /// submit waits for it.
+    u64 NextClassicToLaneValue();
+
+    /**
+     * Submits what was recorded and returns the value of LaneToClassicEvent() the lane signals
+     * once that work is done on the GPU (the classic queue waits for it). Returns 0 when nothing
+     * was recorded.
+     */
+    u64 Submit();
+
+    /// Waits until everything submitted to the lane is done on the GPU.
+    void WaitIdle();
+
+    struct Impl;
+
+private:
+    std::unique_ptr<Impl> impl;
+};
+
+} // namespace Metal4

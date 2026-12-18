@@ -26,9 +26,10 @@ std::unique_ptr<VideoCore::RendererBase> CreateRenderer(Core::System& system, Pi
         LOG_WARNING(Render, "Metal 4 is not available on this device, using the Metal renderer");
         return Metal::CreateRenderer(system, pica, window, secondary_window);
     }
-    // Stage 0: Metal 4 is available, but its backend is not written yet (docs/metal4-port.md).
-    LOG_INFO(Render, "Metal 4 is available; the Metal 4 backend is not complete, using the Metal "
-                     "renderer");
+    // The Metal renderer, whose scheduler records the game's passes and copies on a Metal 4
+    // queue when this renderer is selected (see Metal4::Lane). Presentation, MetalFX and frame
+    // generation stay on the classic queue.
+    LOG_INFO(Render, "Metal 4 is available, using the Metal 4 lane");
     return Metal::CreateRenderer(system, pica, window, secondary_window);
 }
 

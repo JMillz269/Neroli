@@ -17,6 +17,7 @@
 #include "common/settings.h"
 #include "video_core/renderer_metal/mtl_instance.h"
 #include "video_core/renderer_metal/mtl_scheduler.h"
+#include "video_core/renderer_metal4/m4_lane.h"
 #include "video_core/renderer_metal/renderer_metal.h"
 #import <QuartzCore/QuartzCore.h>
 
@@ -340,6 +341,9 @@ void Scheduler::NotePassTimingFrame() {
 
 bool Scheduler::AttachPassTiming(MTLRenderPassDescriptor* descriptor) {
     timing_attached = false;
+    if (m4_lane != nullptr) {
+        return false; // Metal 4 passes are not timed (the timing is a classic render pass feature)
+    }
     if (!StatisticsEnabled() || !timing_batch || timing_batch->samples == nil ||
         timing_batch->keys.size() >= TIMED_PASSES_PER_BUFFER) {
         return false;
@@ -609,13 +613,67 @@ void SetPacingBuffer(int milliseconds) {
     g_pacing_buffer_ms.store(std::clamp(milliseconds, 0, 50), std::memory_order_relaxed);
 }
 
-Scheduler::Scheduler(const Instance& instance) : queue{instance.GetCommandQueue()} {}
+Scheduler::Scheduler(const Instance& instance) : queue{instance.GetCommandQueue()} {
+    if (Metal4::LaneRequested()) {
+        m4_lane = std::make_unique<Metal4::Lane>(queue.device);
+        LOG_INFO(Render, "Metal 4: game passes and copies are recorded on a Metal 4 queue");
+    }
+}
 
 Scheduler::~Scheduler() {
     Finish();
+    m4_lane.reset();
 }
 
 id<MTLCommandBuffer> Scheduler::CommandBuffer() {
+    if (m4_lane == nullptr) {
+        return ClassicCommandBuffer();
+    }
+    if (m4_lane->HasWork()) {
+        HandLaneToClassic();
+    }
+    // Whoever asked records classic commands next; Metal 4 work after them waits for them.
+    classic_since_handoff = true;
+    return ClassicCommandBuffer();
+}
+
+void Scheduler::HandLaneToClassic() {
+    if (render_encoder != nil || blit_encoder != nil) {
+        end_reason = "a classic command (Metal 4 hand-off)";
+        EndPass();
+        end_reason = nullptr;
+    }
+    const u64 value = m4_lane->Submit();
+    if (value != 0) {
+        [ClassicCommandBuffer() encodeWaitForEvent:m4_lane->LaneToClassicEvent() value:value];
+    }
+}
+
+void Scheduler::HandClassicToLane() {
+    if (classic_since_handoff && command_buffer != nil) {
+        const u64 value = m4_lane->NextClassicToLaneValue();
+        [command_buffer encodeSignalEvent:m4_lane->ClassicToLaneEvent() value:value];
+    }
+    classic_since_handoff = false;
+}
+
+id<MTLRenderCommandEncoder> Scheduler::OpenRenderEncoder(MTLRenderPassDescriptor* descriptor) {
+    if (m4_lane != nullptr && Metal4::Lane::CanRender(descriptor)) {
+        HandClassicToLane();
+        return m4_lane->OpenRenderEncoder(descriptor);
+    }
+    return [CommandBuffer() renderCommandEncoderWithDescriptor:descriptor];
+}
+
+id<MTLBlitCommandEncoder> Scheduler::OpenBlitEncoder() {
+    if (m4_lane != nullptr) {
+        HandClassicToLane();
+        return m4_lane->OpenBlitEncoder();
+    }
+    return [CommandBuffer() blitCommandEncoder];
+}
+
+id<MTLCommandBuffer> Scheduler::ClassicCommandBuffer() {
     if (command_buffer == nil) {
         @autoreleasepool {
             command_buffer = [queue commandBuffer];
@@ -963,7 +1021,7 @@ void Scheduler::FlushPendingClears() {
                         MTLStoreActionStoreAndMultisampleResolve;
                 }
             }
-            render_encoder = [CommandBuffer() renderCommandEncoderWithDescriptor:desc];
+            render_encoder = OpenRenderEncoder(desc);
             Stats().render_passes.fetch_add(1, std::memory_order_relaxed);
             pass_label = clear.is_depth ? "partial clear depth" : "partial clear color";
             pass_samples = msaa != nullptr ? static_cast<u32>(msaa->msaa.sampleCount) : 1;
@@ -1031,7 +1089,7 @@ void Scheduler::FlushPendingClears() {
                 desc.colorAttachments[0].storeAction = MTLStoreActionStoreAndMultisampleResolve;
             }
         }
-        render_encoder = [CommandBuffer() renderCommandEncoderWithDescriptor:desc];
+        render_encoder = OpenRenderEncoder(desc);
         Stats().render_passes.fetch_add(1, std::memory_order_relaxed);
         id<MTLTexture> sized = clear.texture;
         BeginPassStats(static_cast<u32>(std::max<NSUInteger>(sized.width >> clear.level, 1)),
@@ -1053,7 +1111,7 @@ id<MTLBlitCommandEncoder> Scheduler::BlitEncoder() {
     end_reason = "a blit (copy or upload)";
     EndPass();
     end_reason = nullptr;
-    blit_encoder = [CommandBuffer() blitCommandEncoder];
+    blit_encoder = OpenBlitEncoder();
     Stats().blit_passes.fetch_add(1, std::memory_order_relaxed);
     return blit_encoder;
 }
@@ -1287,9 +1345,11 @@ id<MTLRenderCommandEncoder> Scheduler::BeginRendering(const RenderTarget& target
         descriptor.defaultRasterSampleCount = 1;
     }
 
-    id<MTLCommandBuffer> buffer = CommandBuffer();
+    if (m4_lane == nullptr) {
+        CommandBuffer(); // Made first: it holds the pass timing of AttachPassTiming
+    }
     AttachPassTiming(descriptor);
-    render_encoder = [buffer renderCommandEncoderWithDescriptor:descriptor];
+    render_encoder = OpenRenderEncoder(descriptor);
     Stats().render_passes.fetch_add(1, std::memory_order_relaxed);
     BeginPassStats(target.width, target.height, target.color != nil, target.depth != nil,
                    target.has_stencil, true, &target);
@@ -1327,9 +1387,11 @@ id<MTLRenderCommandEncoder> Scheduler::BeginRendering(MTLRenderPassDescriptor* d
     NoteWritten(descriptor.colorAttachments[0].texture, reason);
     NoteWritten(descriptor.depthAttachment.texture, reason);
     pass_samples = 1;
-    id<MTLCommandBuffer> buffer = CommandBuffer();
+    if (m4_lane == nullptr) {
+        CommandBuffer(); // Made first: it holds the pass timing of AttachPassTiming
+    }
     AttachPassTiming(descriptor);
-    render_encoder = [buffer renderCommandEncoderWithDescriptor:descriptor];
+    render_encoder = OpenRenderEncoder(descriptor);
     // The descriptor may be the caller's and used again: it must not keep the sample buffer.
     descriptor.sampleBufferAttachments[0].sampleBuffer = nil;
     Stats().render_passes.fetch_add(1, std::memory_order_relaxed);
@@ -1554,6 +1616,9 @@ void Scheduler::PresentDrawable(id<CAMetalDrawable> drawable, bool measure, u32 
 }
 
 void Scheduler::PushDebugGroup(std::string_view label) {
+    if (m4_lane != nullptr) {
+        return; // Would hand the recording over to the classic queue for a label
+    }
     [CommandBuffer() pushDebugGroup:ToNSString(label)];
     debug_group_depth++;
 }
@@ -1575,6 +1640,11 @@ void Scheduler::Flush() {
     EndPass();
     end_reason = nullptr;
     FlushPendingClears();
+    if (m4_lane != nullptr && m4_lane->HasWork()) {
+        // The tick ends with a classic command buffer that waits for the Metal 4 work: its
+        // completion is what marks the tick done (gpu_tick, in_flight).
+        CommandBuffer();
+    }
     if (command_buffer == nil && pending_drawables.empty()) {
         return;
     }
@@ -1646,6 +1716,7 @@ void Scheduler::Flush() {
 
     in_flight.emplace_back(current_tick, buffer);
     command_buffer = nil;
+    classic_since_handoff = false;
     current_tick++;
     PruneInFlight();
 }

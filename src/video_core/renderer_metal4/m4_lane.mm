@@ -1,0 +1,884 @@
+// Copyright 2026 Citra Emulator Project / Azahar Emulator Project
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
+
+#import <Metal/Metal.h>
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <memory>
+#include <vector>
+
+#include "common/logging/log.h"
+#include "common/settings.h"
+#include "video_core/renderer_metal4/m4_lane.h"
+#include "video_core/renderer_metal4/renderer_metal4.h"
+
+// Everything below runs only once Metal4::IsSupported() has checked for iOS 26 / macOS 26 (the
+// lane is never created otherwise), so the availability of each Metal 4 call is not checked again.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability"
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+
+namespace {
+
+/// Bindings per stage. The classic renderer binds at most a handful of each.
+constexpr NSUInteger kBufferBinds = 31;
+constexpr NSUInteger kTextureBinds = 31;
+constexpr NSUInteger kSamplerBinds = 16;
+
+/// The upload ring holding the classic setVertexBytes/setFragmentBytes data.
+constexpr NSUInteger kUploadChunk = 512 * 1024;
+constexpr NSUInteger kUploadAlign = 256;
+
+/// Command buffers recorded but not done on the GPU yet. A lane command buffer may wait on the
+/// GPU for classic work that is only submitted at the end of the frame, so the lane must never
+/// wait for its own slots while recording one frame: this is far above the hand-offs of a frame.
+constexpr std::size_t kMaxSlots = 64;
+
+constexpr MTLStages kAllWork = MTLStageVertex | MTLStageFragment | MTLStageDispatch | MTLStageBlit;
+constexpr MTLStages kRenderWork = MTLStageVertex | MTLStageFragment;
+constexpr MTLStages kCopyWork = MTLStageDispatch | MTLStageBlit;
+
+} // Anonymous namespace
+
+namespace Metal4 {
+
+bool LaneRequested() {
+    return Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::Metal4 &&
+           IsSupported();
+}
+
+struct Lane::Impl {
+    /// One command buffer being recorded or in flight, with what it needs until the GPU is done.
+    struct Slot {
+        id<MTL4CommandAllocator> allocator = nil;
+        id<MTL4CommandBuffer> command_buffer = nil;
+        id<MTLResidencySet> residency = nil;
+        /// Everything the commands use: kept alive (Metal 4 command buffers do not retain) and
+        /// made resident.
+        NSMutableSet* used = nil;
+        std::vector<id<MTLBuffer>> uploads;
+        std::size_t upload_index = 0;
+        NSUInteger upload_offset = 0;
+        /// Free once done_event reaches it (0: never submitted).
+        u64 serial = 0;
+    };
+
+    id<MTLDevice> device = nil;
+    id<MTL4CommandQueue> queue = nil;
+    id<MTLSharedEvent> done_event = nil;
+    id<MTLSharedEvent> to_classic = nil;
+    id<MTLSharedEvent> to_lane = nil;
+    u64 done_value = 0;
+    u64 to_classic_value = 0;
+    u64 to_lane_value = 0;
+    /// The next submit waits for this value of to_lane first (0: nothing to wait for).
+    u64 pending_wait = 0;
+    /// One table per render stage, shared by every pass: the encoder takes a copy of the
+    /// bindings at each draw, so a table can be changed between draws like classic bindings.
+    id<MTL4ArgumentTable> vertex_table = nil;
+    id<MTL4ArgumentTable> fragment_table = nil;
+    std::vector<std::unique_ptr<Slot>> slots;
+    Slot* current = nullptr;
+
+    Slot& Begin();
+    void UseObject(id object);
+    void UseBuffer(id<MTLBuffer> buffer);
+    void UseTexture(id<MTLTexture> texture);
+    MTLResourceID TextureID(id<MTLTexture> texture);
+    MTLResourceID SamplerID(id<MTLSamplerState> sampler);
+    MTLGPUAddress Upload(const void* bytes, NSUInteger length);
+};
+
+Lane::Impl::Slot& Lane::Impl::Begin() {
+    if (current != nullptr) {
+        return *current;
+    }
+    const u64 completed = done_event.signaledValue;
+    Slot* slot = nullptr;
+    for (const auto& candidate : slots) {
+        if (candidate->serial <= completed) {
+            slot = candidate.get();
+            break;
+        }
+    }
+    if (slot == nullptr && slots.size() >= kMaxSlots) {
+        const auto oldest = std::min_element(
+            slots.begin(), slots.end(),
+            [](const auto& a, const auto& b) { return a->serial < b->serial; });
+        slot = oldest->get();
+        LOG_WARNING(Render, "Metal 4: {} command buffers in flight, waiting for the oldest",
+                    slots.size());
+        if (![done_event waitUntilSignaledValue:slot->serial timeoutMS:10000]) {
+            LOG_ERROR(Render, "Metal 4: a command buffer did not finish in 10 s");
+        }
+    }
+    if (slot == nullptr) {
+        auto fresh = std::make_unique<Slot>();
+        fresh->allocator = [device newCommandAllocator];
+        fresh->command_buffer = [device newCommandBuffer];
+        MTLResidencySetDescriptor* residency_desc = [MTLResidencySetDescriptor new];
+        residency_desc.initialCapacity = 256;
+        residency_desc.label = @"Metal 4 lane";
+        NSError* error = nil;
+        fresh->residency = [device newResidencySetWithDescriptor:residency_desc error:&error];
+        if (fresh->allocator == nil || fresh->command_buffer == nil || fresh->residency == nil) {
+            LOG_CRITICAL(Render, "Metal 4: could not create a command buffer ({})",
+                         error ? error.localizedDescription.UTF8String : "unknown error");
+        }
+        fresh->used = [NSMutableSet set];
+        slot = fresh.get();
+        slots.push_back(std::move(fresh));
+    }
+    [slot->allocator reset];
+    [slot->used removeAllObjects];
+    slot->upload_index = 0;
+    slot->upload_offset = 0;
+    [slot->command_buffer beginCommandBufferWithAllocator:slot->allocator];
+    [slot->command_buffer useResidencySet:slot->residency];
+    current = slot;
+    return *slot;
+}
+
+void Lane::Impl::UseObject(id object) {
+    if (object != nil) {
+        [current->used addObject:object];
+    }
+}
+
+void Lane::Impl::UseBuffer(id<MTLBuffer> buffer) {
+    if (buffer == nil) {
+        return;
+    }
+    [current->used addObject:buffer];
+    if (buffer.heap != nil) {
+        [current->used addObject:buffer.heap];
+    }
+}
+
+void Lane::Impl::UseTexture(id<MTLTexture> texture) {
+    // A view uses the memory of its parent, a buffer texture that of its buffer.
+    while (texture != nil) {
+        [current->used addObject:texture];
+        if (texture.buffer != nil) {
+            UseBuffer(texture.buffer);
+        }
+        if (texture.heap != nil) {
+            [current->used addObject:texture.heap];
+        }
+        texture = texture.parentTexture;
+    }
+}
+
+MTLResourceID Lane::Impl::TextureID(id<MTLTexture> texture) {
+    if (texture == nil) {
+        return MTLResourceID{};
+    }
+    UseTexture(texture);
+    return texture.gpuResourceID;
+}
+
+MTLResourceID Lane::Impl::SamplerID(id<MTLSamplerState> sampler) {
+    if (sampler == nil) {
+        return MTLResourceID{};
+    }
+    UseObject(sampler);
+    return sampler.gpuResourceID;
+}
+
+MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
+    Slot& slot = *current;
+    const NSUInteger size = std::max<NSUInteger>(length, 1);
+    for (;;) {
+        if (slot.upload_index == slot.uploads.size()) {
+            id<MTLBuffer> buffer =
+                [device newBufferWithLength:std::max(kUploadChunk, size)
+                                    options:MTLResourceStorageModeShared |
+                                            MTLResourceCPUCacheModeWriteCombined];
+            buffer.label = @"Metal 4 lane uploads";
+            slot.uploads.push_back(buffer);
+            slot.upload_offset = 0;
+        }
+        if (slot.upload_offset + size <= slot.uploads[slot.upload_index].length) {
+            break;
+        }
+        slot.upload_index++;
+        slot.upload_offset = 0;
+    }
+    id<MTLBuffer> buffer = slot.uploads[slot.upload_index];
+    if (bytes != nullptr && length != 0) {
+        std::memcpy(static_cast<u8*>(buffer.contents) + slot.upload_offset, bytes, length);
+    }
+    const MTLGPUAddress address = buffer.gpuAddress + slot.upload_offset;
+    slot.upload_offset = (slot.upload_offset + size + kUploadAlign - 1) & ~(kUploadAlign - 1);
+    UseBuffer(buffer);
+    return address;
+}
+
+} // namespace Metal4
+
+/// Takes the classic render encoder calls the renderer makes and records them into a Metal 4
+/// render encoder. Only the calls the renderer makes are here; any other one is logged (by its
+/// name) before the usual unrecognized-selector exception.
+@interface AZM4RenderEncoder : NSObject
+- (instancetype)initWithLane:(Metal4::Lane::Impl*)lane
+                     encoder:(id<MTL4RenderCommandEncoder>)encoder;
+@end
+
+@implementation AZM4RenderEncoder {
+    Metal4::Lane::Impl* _lane;
+    id<MTL4RenderCommandEncoder> _encoder;
+    NSString* _label;
+    /// The buffer bound at each index (its GPU address), for set*BufferOffset:atIndex:.
+    std::array<MTLGPUAddress, kBufferBinds> _vertexBase;
+    std::array<MTLGPUAddress, kBufferBinds> _fragmentBase;
+}
+
+- (instancetype)initWithLane:(Metal4::Lane::Impl*)lane
+                     encoder:(id<MTL4RenderCommandEncoder>)encoder {
+    if ((self = [super init])) {
+        _lane = lane;
+        _encoder = encoder;
+        _vertexBase.fill(0);
+        _fragmentBase.fill(0);
+    }
+    return self;
+}
+
+- (void)doesNotRecognizeSelector:(SEL)selector {
+    LOG_CRITICAL(Render, "Metal 4: the render pass adapter has no {}",
+                 NSStringFromSelector(selector).UTF8String);
+    [super doesNotRecognizeSelector:selector];
+}
+
+- (id<MTLDevice>)device {
+    return _lane->device;
+}
+
+- (NSString*)label {
+    return _label;
+}
+
+- (void)setLabel:(NSString*)label {
+    _label = [label copy];
+    _encoder.label = label;
+}
+
+- (void)endEncoding {
+    [_encoder endEncoding];
+    _encoder = nil;
+}
+
+- (void)pushDebugGroup:(NSString*)string {
+    [_encoder pushDebugGroup:string];
+}
+
+- (void)popDebugGroup {
+    [_encoder popDebugGroup];
+}
+
+- (void)insertDebugSignpost:(NSString*)string {
+    [_encoder insertDebugSignpost:string];
+}
+
+// State
+
+- (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
+    _lane->UseObject(state);
+    [_encoder setRenderPipelineState:state];
+}
+
+- (void)setDepthStencilState:(id<MTLDepthStencilState>)state {
+    _lane->UseObject(state);
+    [_encoder setDepthStencilState:state];
+}
+
+- (void)setViewport:(MTLViewport)viewport {
+    [_encoder setViewport:viewport];
+}
+
+- (void)setScissorRect:(MTLScissorRect)rect {
+    [_encoder setScissorRect:rect];
+}
+
+- (void)setCullMode:(MTLCullMode)mode {
+    [_encoder setCullMode:mode];
+}
+
+- (void)setFrontFacingWinding:(MTLWinding)winding {
+    [_encoder setFrontFacingWinding:winding];
+}
+
+- (void)setDepthClipMode:(MTLDepthClipMode)mode {
+    [_encoder setDepthClipMode:mode];
+}
+
+- (void)setTriangleFillMode:(MTLTriangleFillMode)mode {
+    [_encoder setTriangleFillMode:mode];
+}
+
+- (void)setDepthBias:(float)depthBias slopeScale:(float)slopeScale clamp:(float)clamp {
+    [_encoder setDepthBias:depthBias slopeScale:slopeScale clamp:clamp];
+}
+
+- (void)setStencilReferenceValue:(uint32_t)value {
+    [_encoder setStencilReferenceValue:value];
+}
+
+- (void)setStencilFrontReferenceValue:(uint32_t)front backReferenceValue:(uint32_t)back {
+    [_encoder setStencilFrontReferenceValue:front backReferenceValue:back];
+}
+
+- (void)setBlendColorRed:(float)red green:(float)green blue:(float)blue alpha:(float)alpha {
+    [_encoder setBlendColorRed:red green:green blue:blue alpha:alpha];
+}
+
+// Vertex bindings
+
+- (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (index >= kBufferBinds) {
+        return;
+    }
+    _lane->UseBuffer(buffer);
+    _vertexBase[index] = buffer != nil ? buffer.gpuAddress : 0;
+    [_lane->vertex_table setAddress:buffer != nil ? buffer.gpuAddress + offset : 0 atIndex:index];
+}
+
+- (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (index < kBufferBinds && _vertexBase[index] != 0) {
+        [_lane->vertex_table setAddress:_vertexBase[index] + offset atIndex:index];
+    }
+}
+
+- (void)setVertexBytes:(const void*)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (index >= kBufferBinds) {
+        return;
+    }
+    _vertexBase[index] = 0;
+    [_lane->vertex_table setAddress:_lane->Upload(bytes, length) atIndex:index];
+}
+
+- (void)setVertexTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
+    if (index < kTextureBinds) {
+        [_lane->vertex_table setTexture:_lane->TextureID(texture) atIndex:index];
+    }
+}
+
+- (void)setVertexSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
+    if (index < kSamplerBinds) {
+        [_lane->vertex_table setSamplerState:_lane->SamplerID(sampler) atIndex:index];
+    }
+}
+
+// Fragment bindings
+
+- (void)setFragmentBuffer:(id<MTLBuffer>)buffer
+                   offset:(NSUInteger)offset
+                  atIndex:(NSUInteger)index {
+    if (index >= kBufferBinds) {
+        return;
+    }
+    _lane->UseBuffer(buffer);
+    _fragmentBase[index] = buffer != nil ? buffer.gpuAddress : 0;
+    [_lane->fragment_table setAddress:buffer != nil ? buffer.gpuAddress + offset : 0
+                              atIndex:index];
+}
+
+- (void)setFragmentBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (index < kBufferBinds && _fragmentBase[index] != 0) {
+        [_lane->fragment_table setAddress:_fragmentBase[index] + offset atIndex:index];
+    }
+}
+
+- (void)setFragmentBytes:(const void*)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (index >= kBufferBinds) {
+        return;
+    }
+    _fragmentBase[index] = 0;
+    [_lane->fragment_table setAddress:_lane->Upload(bytes, length) atIndex:index];
+}
+
+- (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
+    if (index < kTextureBinds) {
+        [_lane->fragment_table setTexture:_lane->TextureID(texture) atIndex:index];
+    }
+}
+
+- (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
+    if (index < kSamplerBinds) {
+        [_lane->fragment_table setSamplerState:_lane->SamplerID(sampler) atIndex:index];
+    }
+}
+
+// Draws
+
+- (void)drawPrimitives:(MTLPrimitiveType)type
+           vertexStart:(NSUInteger)start
+           vertexCount:(NSUInteger)count {
+    [_encoder drawPrimitives:type vertexStart:start vertexCount:count];
+}
+
+- (void)drawPrimitives:(MTLPrimitiveType)type
+           vertexStart:(NSUInteger)start
+           vertexCount:(NSUInteger)count
+         instanceCount:(NSUInteger)instances {
+    [_encoder drawPrimitives:type vertexStart:start vertexCount:count instanceCount:instances];
+}
+
+- (void)drawPrimitives:(MTLPrimitiveType)type
+           vertexStart:(NSUInteger)start
+           vertexCount:(NSUInteger)count
+         instanceCount:(NSUInteger)instances
+          baseInstance:(NSUInteger)baseInstance {
+    [_encoder drawPrimitives:type
+                 vertexStart:start
+                 vertexCount:count
+               instanceCount:instances
+                baseInstance:baseInstance];
+}
+
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)type
+                   indexCount:(NSUInteger)count
+                    indexType:(MTLIndexType)indexType
+                  indexBuffer:(id<MTLBuffer>)buffer
+            indexBufferOffset:(NSUInteger)offset {
+    _lane->UseBuffer(buffer);
+    [_encoder drawIndexedPrimitives:type
+                         indexCount:count
+                          indexType:indexType
+                        indexBuffer:buffer.gpuAddress + offset
+                  indexBufferLength:buffer.length - offset];
+}
+
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)type
+                   indexCount:(NSUInteger)count
+                    indexType:(MTLIndexType)indexType
+                  indexBuffer:(id<MTLBuffer>)buffer
+            indexBufferOffset:(NSUInteger)offset
+                instanceCount:(NSUInteger)instances {
+    _lane->UseBuffer(buffer);
+    [_encoder drawIndexedPrimitives:type
+                         indexCount:count
+                          indexType:indexType
+                        indexBuffer:buffer.gpuAddress + offset
+                  indexBufferLength:buffer.length - offset
+                      instanceCount:instances];
+}
+
+@end
+
+/// Takes the classic blit encoder calls the renderer makes and records them into a Metal 4
+/// compute encoder (which does the copies in Metal 4). Copies in one classic blit encoder are
+/// ordered; Metal 4 does not order them, so each one waits for the ones before it.
+@interface AZM4BlitEncoder : NSObject
+- (instancetype)initWithLane:(Metal4::Lane::Impl*)lane
+                     encoder:(id<MTL4ComputeCommandEncoder>)encoder;
+@end
+
+@implementation AZM4BlitEncoder {
+    Metal4::Lane::Impl* _lane;
+    id<MTL4ComputeCommandEncoder> _encoder;
+    NSString* _label;
+    bool _recorded;
+}
+
+- (instancetype)initWithLane:(Metal4::Lane::Impl*)lane
+                     encoder:(id<MTL4ComputeCommandEncoder>)encoder {
+    if ((self = [super init])) {
+        _lane = lane;
+        _encoder = encoder;
+        _recorded = false;
+    }
+    return self;
+}
+
+- (void)doesNotRecognizeSelector:(SEL)selector {
+    LOG_CRITICAL(Render, "Metal 4: the copy adapter has no {}",
+                 NSStringFromSelector(selector).UTF8String);
+    [super doesNotRecognizeSelector:selector];
+}
+
+/// Before each copy: the copies before it in this encoder are done.
+- (void)order {
+    if (_recorded) {
+        [_encoder barrierAfterEncoderStages:kCopyWork
+                        beforeEncoderStages:kCopyWork
+                          visibilityOptions:MTL4VisibilityOptionDevice];
+    }
+    _recorded = true;
+}
+
+- (id<MTLDevice>)device {
+    return _lane->device;
+}
+
+- (NSString*)label {
+    return _label;
+}
+
+- (void)setLabel:(NSString*)label {
+    _label = [label copy];
+    _encoder.label = label;
+}
+
+- (void)endEncoding {
+    [_encoder endEncoding];
+    _encoder = nil;
+}
+
+- (void)pushDebugGroup:(NSString*)string {
+    [_encoder pushDebugGroup:string];
+}
+
+- (void)popDebugGroup {
+    [_encoder popDebugGroup];
+}
+
+- (void)insertDebugSignpost:(NSString*)string {
+    [_encoder insertDebugSignpost:string];
+}
+
+- (void)copyFromTexture:(id<MTLTexture>)source toTexture:(id<MTLTexture>)destination {
+    [self order];
+    _lane->UseTexture(source);
+    _lane->UseTexture(destination);
+    [_encoder copyFromTexture:source toTexture:destination];
+}
+
+- (void)copyFromTexture:(id<MTLTexture>)source
+            sourceSlice:(NSUInteger)sourceSlice
+            sourceLevel:(NSUInteger)sourceLevel
+              toTexture:(id<MTLTexture>)destination
+       destinationSlice:(NSUInteger)destinationSlice
+       destinationLevel:(NSUInteger)destinationLevel
+             sliceCount:(NSUInteger)sliceCount
+             levelCount:(NSUInteger)levelCount {
+    [self order];
+    _lane->UseTexture(source);
+    _lane->UseTexture(destination);
+    [_encoder copyFromTexture:source
+                  sourceSlice:sourceSlice
+                  sourceLevel:sourceLevel
+                    toTexture:destination
+             destinationSlice:destinationSlice
+             destinationLevel:destinationLevel
+                   sliceCount:sliceCount
+                   levelCount:levelCount];
+}
+
+- (void)copyFromTexture:(id<MTLTexture>)source
+            sourceSlice:(NSUInteger)sourceSlice
+            sourceLevel:(NSUInteger)sourceLevel
+           sourceOrigin:(MTLOrigin)sourceOrigin
+             sourceSize:(MTLSize)sourceSize
+              toTexture:(id<MTLTexture>)destination
+       destinationSlice:(NSUInteger)destinationSlice
+       destinationLevel:(NSUInteger)destinationLevel
+      destinationOrigin:(MTLOrigin)destinationOrigin {
+    [self order];
+    _lane->UseTexture(source);
+    _lane->UseTexture(destination);
+    [_encoder copyFromTexture:source
+                  sourceSlice:sourceSlice
+                  sourceLevel:sourceLevel
+                 sourceOrigin:sourceOrigin
+                   sourceSize:sourceSize
+                    toTexture:destination
+             destinationSlice:destinationSlice
+             destinationLevel:destinationLevel
+            destinationOrigin:destinationOrigin];
+}
+
+- (void)copyFromTexture:(id<MTLTexture>)source
+                 sourceSlice:(NSUInteger)sourceSlice
+                 sourceLevel:(NSUInteger)sourceLevel
+                sourceOrigin:(MTLOrigin)sourceOrigin
+                  sourceSize:(MTLSize)sourceSize
+                    toBuffer:(id<MTLBuffer>)destination
+           destinationOffset:(NSUInteger)destinationOffset
+      destinationBytesPerRow:(NSUInteger)bytesPerRow
+    destinationBytesPerImage:(NSUInteger)bytesPerImage {
+    [self order];
+    _lane->UseTexture(source);
+    _lane->UseBuffer(destination);
+    [_encoder copyFromTexture:source
+                     sourceSlice:sourceSlice
+                     sourceLevel:sourceLevel
+                    sourceOrigin:sourceOrigin
+                      sourceSize:sourceSize
+                        toBuffer:destination
+               destinationOffset:destinationOffset
+          destinationBytesPerRow:bytesPerRow
+        destinationBytesPerImage:bytesPerImage];
+}
+
+- (void)copyFromTexture:(id<MTLTexture>)source
+                 sourceSlice:(NSUInteger)sourceSlice
+                 sourceLevel:(NSUInteger)sourceLevel
+                sourceOrigin:(MTLOrigin)sourceOrigin
+                  sourceSize:(MTLSize)sourceSize
+                    toBuffer:(id<MTLBuffer>)destination
+           destinationOffset:(NSUInteger)destinationOffset
+      destinationBytesPerRow:(NSUInteger)bytesPerRow
+    destinationBytesPerImage:(NSUInteger)bytesPerImage
+                     options:(MTLBlitOption)options {
+    [self order];
+    _lane->UseTexture(source);
+    _lane->UseBuffer(destination);
+    [_encoder copyFromTexture:source
+                     sourceSlice:sourceSlice
+                     sourceLevel:sourceLevel
+                    sourceOrigin:sourceOrigin
+                      sourceSize:sourceSize
+                        toBuffer:destination
+               destinationOffset:destinationOffset
+          destinationBytesPerRow:bytesPerRow
+        destinationBytesPerImage:bytesPerImage
+                         options:options];
+}
+
+- (void)copyFromBuffer:(id<MTLBuffer>)source
+          sourceOffset:(NSUInteger)sourceOffset
+              toBuffer:(id<MTLBuffer>)destination
+     destinationOffset:(NSUInteger)destinationOffset
+                  size:(NSUInteger)size {
+    [self order];
+    _lane->UseBuffer(source);
+    _lane->UseBuffer(destination);
+    [_encoder copyFromBuffer:source
+                sourceOffset:sourceOffset
+                    toBuffer:destination
+           destinationOffset:destinationOffset
+                        size:size];
+}
+
+- (void)copyFromBuffer:(id<MTLBuffer>)source
+           sourceOffset:(NSUInteger)sourceOffset
+      sourceBytesPerRow:(NSUInteger)bytesPerRow
+    sourceBytesPerImage:(NSUInteger)bytesPerImage
+             sourceSize:(MTLSize)sourceSize
+              toTexture:(id<MTLTexture>)destination
+       destinationSlice:(NSUInteger)destinationSlice
+       destinationLevel:(NSUInteger)destinationLevel
+      destinationOrigin:(MTLOrigin)destinationOrigin {
+    [self order];
+    _lane->UseBuffer(source);
+    _lane->UseTexture(destination);
+    [_encoder copyFromBuffer:source
+                sourceOffset:sourceOffset
+           sourceBytesPerRow:bytesPerRow
+         sourceBytesPerImage:bytesPerImage
+                  sourceSize:sourceSize
+                   toTexture:destination
+            destinationSlice:destinationSlice
+            destinationLevel:destinationLevel
+           destinationOrigin:destinationOrigin];
+}
+
+- (void)copyFromBuffer:(id<MTLBuffer>)source
+           sourceOffset:(NSUInteger)sourceOffset
+      sourceBytesPerRow:(NSUInteger)bytesPerRow
+    sourceBytesPerImage:(NSUInteger)bytesPerImage
+             sourceSize:(MTLSize)sourceSize
+              toTexture:(id<MTLTexture>)destination
+       destinationSlice:(NSUInteger)destinationSlice
+       destinationLevel:(NSUInteger)destinationLevel
+      destinationOrigin:(MTLOrigin)destinationOrigin
+                options:(MTLBlitOption)options {
+    [self order];
+    _lane->UseBuffer(source);
+    _lane->UseTexture(destination);
+    [_encoder copyFromBuffer:source
+                sourceOffset:sourceOffset
+           sourceBytesPerRow:bytesPerRow
+         sourceBytesPerImage:bytesPerImage
+                  sourceSize:sourceSize
+                   toTexture:destination
+            destinationSlice:destinationSlice
+            destinationLevel:destinationLevel
+           destinationOrigin:destinationOrigin
+                     options:options];
+}
+
+- (void)generateMipmapsForTexture:(id<MTLTexture>)texture {
+    [self order];
+    _lane->UseTexture(texture);
+    [_encoder generateMipmapsForTexture:texture];
+}
+
+- (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {
+    [self order];
+    _lane->UseBuffer(buffer);
+    [_encoder fillBuffer:buffer range:range value:value];
+}
+
+@end
+
+namespace Metal4 {
+
+Lane::Lane(id<MTLDevice> device) : impl{std::make_unique<Impl>()} {
+    impl->device = device;
+    impl->queue = [device newMTL4CommandQueue];
+    impl->done_event = [device newSharedEvent];
+    impl->to_classic = [device newSharedEvent];
+    impl->to_lane = [device newSharedEvent];
+    impl->done_event.label = @"Metal 4 lane done";
+    impl->to_classic.label = @"Metal 4 lane to classic";
+    impl->to_lane.label = @"classic to Metal 4 lane";
+
+    MTL4ArgumentTableDescriptor* table_desc = [MTL4ArgumentTableDescriptor new];
+    table_desc.maxBufferBindCount = kBufferBinds;
+    table_desc.maxTextureBindCount = kTextureBinds;
+    table_desc.maxSamplerStateBindCount = kSamplerBinds;
+    table_desc.initializeBindings = YES;
+    NSError* error = nil;
+    table_desc.label = @"Metal 4 vertex bindings";
+    impl->vertex_table = [device newArgumentTableWithDescriptor:table_desc error:&error];
+    table_desc.label = @"Metal 4 fragment bindings";
+    impl->fragment_table = [device newArgumentTableWithDescriptor:table_desc error:&error];
+    if (impl->queue == nil || impl->vertex_table == nil || impl->fragment_table == nil) {
+        LOG_CRITICAL(Render, "Metal 4: could not create the queue or the argument tables ({})",
+                     error ? error.localizedDescription.UTF8String : "unknown error");
+    }
+}
+
+Lane::~Lane() {
+    if (impl->current != nullptr) {
+        // Recorded but never submitted: close it so it can be released.
+        [impl->current->command_buffer endCommandBuffer];
+        impl->current = nullptr;
+    }
+    WaitIdle();
+}
+
+bool Lane::CanRender(MTLRenderPassDescriptor* descriptor) {
+    const auto drawable = [](id<MTLTexture> texture) {
+        return texture != nil && texture.framebufferOnly;
+    };
+    for (NSUInteger i = 0; i < 8; ++i) {
+        MTLRenderPassColorAttachmentDescriptor* color = descriptor.colorAttachments[i];
+        if (drawable(color.texture) || drawable(color.resolveTexture)) {
+            return false;
+        }
+    }
+    return !drawable(descriptor.depthAttachment.texture) &&
+           !drawable(descriptor.stencilAttachment.texture);
+}
+
+id<MTLRenderCommandEncoder> Lane::OpenRenderEncoder(MTLRenderPassDescriptor* descriptor) {
+    Impl::Slot& slot = impl->Begin();
+    MTL4RenderPassDescriptor* pass = [MTL4RenderPassDescriptor new];
+    for (NSUInteger i = 0; i < 8; ++i) {
+        MTLRenderPassColorAttachmentDescriptor* color = descriptor.colorAttachments[i];
+        if (color.texture == nil) {
+            continue;
+        }
+        pass.colorAttachments[i] = color;
+        impl->UseTexture(color.texture);
+        impl->UseTexture(color.resolveTexture);
+    }
+    if (descriptor.depthAttachment.texture != nil) {
+        pass.depthAttachment = descriptor.depthAttachment;
+        impl->UseTexture(descriptor.depthAttachment.texture);
+        impl->UseTexture(descriptor.depthAttachment.resolveTexture);
+    }
+    if (descriptor.stencilAttachment.texture != nil) {
+        pass.stencilAttachment = descriptor.stencilAttachment;
+        impl->UseTexture(descriptor.stencilAttachment.texture);
+        impl->UseTexture(descriptor.stencilAttachment.resolveTexture);
+    }
+    pass.renderTargetWidth = descriptor.renderTargetWidth;
+    pass.renderTargetHeight = descriptor.renderTargetHeight;
+    pass.renderTargetArrayLength = descriptor.renderTargetArrayLength;
+    pass.defaultRasterSampleCount = descriptor.defaultRasterSampleCount;
+
+    id<MTL4RenderCommandEncoder> encoder =
+        [slot.command_buffer renderCommandEncoderWithDescriptor:pass];
+    // Nothing is tracked in Metal 4: the pass waits for everything before it.
+    [encoder barrierAfterQueueStages:kAllWork
+                        beforeStages:kRenderWork
+                   visibilityOptions:MTL4VisibilityOptionDevice];
+    [encoder setArgumentTable:impl->vertex_table atStages:MTLRenderStageVertex];
+    [encoder setArgumentTable:impl->fragment_table atStages:MTLRenderStageFragment];
+    AZM4RenderEncoder* adapter = [[AZM4RenderEncoder alloc] initWithLane:impl.get()
+                                                                 encoder:encoder];
+    return (id<MTLRenderCommandEncoder>)(id)adapter;
+}
+
+id<MTLBlitCommandEncoder> Lane::OpenBlitEncoder() {
+    Impl::Slot& slot = impl->Begin();
+    id<MTL4ComputeCommandEncoder> encoder = [slot.command_buffer computeCommandEncoder];
+    [encoder barrierAfterQueueStages:kAllWork
+                        beforeStages:kCopyWork
+                   visibilityOptions:MTL4VisibilityOptionDevice];
+    AZM4BlitEncoder* adapter = [[AZM4BlitEncoder alloc] initWithLane:impl.get() encoder:encoder];
+    return (id<MTLBlitCommandEncoder>)(id)adapter;
+}
+
+bool Lane::HasWork() const {
+    return impl->current != nullptr;
+}
+
+id<MTLSharedEvent> Lane::ClassicToLaneEvent() const {
+    return impl->to_lane;
+}
+
+id<MTLSharedEvent> Lane::LaneToClassicEvent() const {
+    return impl->to_classic;
+}
+
+u64 Lane::NextClassicToLaneValue() {
+    impl->pending_wait = ++impl->to_lane_value;
+    return impl->pending_wait;
+}
+
+u64 Lane::Submit() {
+    if (impl->current == nullptr) {
+        return 0;
+    }
+    Impl::Slot& slot = *impl->current;
+    impl->current = nullptr;
+
+    [slot.residency removeAllAllocations];
+    for (id object in slot.used) {
+        if ([object conformsToProtocol:@protocol(MTLAllocation)]) {
+            [slot.residency addAllocation:(id<MTLAllocation>)object];
+        }
+    }
+    [slot.residency commit];
+    [slot.command_buffer endCommandBuffer];
+
+    if (impl->pending_wait != 0) {
+        [impl->queue waitForEvent:impl->to_lane value:impl->pending_wait];
+        impl->pending_wait = 0;
+    }
+    const u64 serial = ++impl->done_value;
+    MTL4CommitOptions* options = [MTL4CommitOptions new];
+    [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+      if (feedback.error != nil) {
+          LOG_CRITICAL(Render, "Metal 4 command buffer {} failed: {}", serial,
+                       feedback.error.localizedDescription.UTF8String);
+      }
+    }];
+    id<MTL4CommandBuffer> buffer = slot.command_buffer;
+    [impl->queue commit:&buffer count:1 options:options];
+    [impl->queue signalEvent:impl->done_event value:serial];
+    slot.serial = serial;
+
+    const u64 handoff = ++impl->to_classic_value;
+    [impl->queue signalEvent:impl->to_classic value:handoff];
+    return handoff;
+}
+
+void Lane::WaitIdle() {
+    if (impl->done_value != 0 &&
+        ![impl->done_event waitUntilSignaledValue:impl->done_value timeoutMS:10000]) {
+        LOG_ERROR(Render, "Metal 4: the lane did not finish in 10 s");
+    }
+}
+
+} // namespace Metal4
+
+#pragma clang diagnostic pop

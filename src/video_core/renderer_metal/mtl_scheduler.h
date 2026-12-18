@@ -17,6 +17,10 @@
 #include "common/math_util.h"
 #include "video_core/renderer_metal/mtl_common.h"
 
+namespace Metal4 {
+class Lane;
+}
+
 namespace Metal {
 
 class Instance;
@@ -372,8 +376,23 @@ public:
     void PushDebugGroup(std::string_view label);
     void PopDebugGroup();
 
+    /// Whether the scheduler's passes and copies run on the Metal 4 queue (see Metal4::Lane).
+    bool UsesMetal4() const {
+        return m4_lane != nullptr;
+    }
+
 private:
     void PruneInFlight();
+    /// The classic command buffer being recorded, made when there is none.
+    id<MTLCommandBuffer> ClassicCommandBuffer();
+    /// Opens the scheduler's own encoders: on the Metal 4 queue when it is in use, else (and for
+    /// passes into a drawable) on the classic command buffer.
+    id<MTLRenderCommandEncoder> OpenRenderEncoder(MTLRenderPassDescriptor* descriptor);
+    id<MTLBlitCommandEncoder> OpenBlitEncoder();
+    /// Before Metal 4 work: what the classic command buffer recorded so far comes first.
+    void HandClassicToLane();
+    /// Before classic work: the Metal 4 work recorded so far is submitted and comes first.
+    void HandLaneToClassic();
     void AddPendingClear(const PendingClear& clear);
     /// Performs the clears that are waiting, each as a pass of its own.
     void FlushPendingClears();
@@ -417,6 +436,10 @@ private:
     std::unordered_map<std::uintptr_t, bool> depth_stored;
     id<MTLCommandQueue> queue;
     id<MTLCommandBuffer> command_buffer = nil;
+    /// The Metal 4 queue of the Metal 4 renderer, null with the Metal renderer.
+    std::unique_ptr<Metal4::Lane> m4_lane;
+    /// Classic commands were recorded since the last hand-off to the Metal 4 queue.
+    bool classic_since_handoff{};
     std::shared_ptr<std::atomic<bool>> command_buffer_waits; ///< See NoteWaitForInterpolation
     id<MTLRenderCommandEncoder> render_encoder = nil;
     id<MTLBlitCommandEncoder> blit_encoder = nil;

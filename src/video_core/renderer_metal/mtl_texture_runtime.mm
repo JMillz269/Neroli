@@ -114,6 +114,8 @@ BlitHelper::BlitHelper(const Instance& instance_, Scheduler& scheduler_)
     }
 
     MTLSamplerDescriptor* sampler_desc = [MTLSamplerDescriptor new];
+    // Metal 4 binds samplers by GPU resource ID, which needs this (no cost otherwise).
+    sampler_desc.supportArgumentBuffers = YES;
     sampler_desc.sAddressMode = MTLSamplerAddressModeClampToEdge;
     sampler_desc.tAddressMode = MTLSamplerAddressModeClampToEdge;
     sampler_desc.minFilter = MTLSamplerMinMagFilterLinear;
@@ -1562,6 +1564,8 @@ Sampler::Sampler(TextureRuntime& runtime, const VideoCore::SamplerParams& params
     using TextureConfig = VideoCore::SamplerParams::TextureConfig;
 
     MTLSamplerDescriptor* desc = [MTLSamplerDescriptor new];
+    // Metal 4 binds samplers by GPU resource ID, which needs this (no cost otherwise).
+    desc.supportArgumentBuffers = YES;
     desc.magFilter = PicaToMTL::TextureFilterMode(params.mag_filter);
     desc.minFilter = PicaToMTL::TextureFilterMode(params.min_filter);
     desc.mipFilter = PicaToMTL::TextureMipFilterMode(params.mip_filter);

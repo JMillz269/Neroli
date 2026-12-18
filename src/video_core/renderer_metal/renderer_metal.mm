@@ -1047,6 +1047,8 @@ void RendererMetal::CompilePresentPipelines() {
     present_interlaced_pipeline = make_pipeline(MTLPixelFormatBGRA8Unorm, @"present_interlaced_fs");
 
     MTLSamplerDescriptor* sampler_desc = [MTLSamplerDescriptor new];
+    // Metal 4 binds samplers by GPU resource ID, which needs this (no cost otherwise).
+    sampler_desc.supportArgumentBuffers = YES;
     sampler_desc.sAddressMode = MTLSamplerAddressModeClampToEdge;
     sampler_desc.tAddressMode = MTLSamplerAddressModeClampToEdge;
     sampler_desc.minFilter = MTLSamplerMinMagFilterLinear;
@@ -2624,6 +2626,8 @@ bool RendererMetal::PrepareFrameGenerationResources() {
             return false;
         }
         MTLSamplerDescriptor* sampler = [MTLSamplerDescriptor new];
+        // Metal 4 binds samplers by GPU resource ID, which needs this (no cost otherwise).
+        sampler.supportArgumentBuffers = YES;
         sampler.minFilter = MTLSamplerMinMagFilterLinear;
         sampler.magFilter = MTLSamplerMinMagFilterLinear;
         sampler.sAddressMode = MTLSamplerAddressModeClampToEdge;
