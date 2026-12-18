@@ -65,6 +65,7 @@
     config.dumpShaders = NO;
     config.textureCompression = 0;
     config.fastDepthReadback = YES;
+    config.fastTransferReadback = NO;
     config.holdFramesForShaders = YES;
     config.frameGeneration = 0;
     config.frameGenerationSize = 1;

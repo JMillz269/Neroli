@@ -756,6 +756,7 @@ const char* ThermalStateName() {
     quality.texture_compression = static_cast<Metal::TextureCompression>(
         std::clamp<NSInteger>(configuration.textureCompression, 0, 2));
     quality.async_depth_readback = configuration.fastDepthReadback;
+    quality.async_transfer_readback = configuration.fastTransferReadback;
     quality.hold_frames_for_shaders = configuration.holdFramesForShaders;
     quality.frame_generation = static_cast<int>(std::clamp<NSInteger>(configuration.frameGeneration, 0, 2));
     quality.display_hz = static_cast<int>(configuration.displayRefreshRate);

@@ -1341,12 +1341,14 @@ RendererMetal::UpscaleJob RendererMetal::MakeUpscaleJob(
         job.in_height = static_cast<u32>(std::lround(swap ? source_width : source_height));
         job.out_width = UpscaledSize(job.in_width, static_cast<u32>(std::lround(w)));
         job.out_height = UpscaledSize(job.in_height, static_cast<u32>(std::lround(h)));
-        // Only worth it when the screen is shown clearly larger than it is drawn: the scaler costs
-        // several milliseconds of GPU time, and for a small enlargement (such as the bottom screen
-        // at 3x) plain bilinear filtering looks the same.
+        // Only worth it when the screen is shown clearly larger than it is drawn (1.5x): the
+        // scaler costs several milliseconds of GPU time, and for a small enlargement plain
+        // bilinear filtering looks about the same. At 4x on an iPhone 16 Pro Max the top screen
+        // (1600x960 shown at 2200x1320, 1.4x) took 3.4 ms of GPU time a frame in MetalFX, a
+        // quarter of the frame's GPU work, and with the phone hot that cost the game full speed.
         job.eligible = job.in_width >= 16 && job.in_height >= 16 &&
-                       job.out_width * 4 >= job.in_width * 5 &&
-                       job.out_height * 4 >= job.in_height * 5;
+                       job.out_width * 2 >= job.in_width * 3 &&
+                       job.out_height * 2 >= job.in_height * 3;
     }
     return job;
 }

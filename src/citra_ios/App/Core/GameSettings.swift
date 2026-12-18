@@ -39,6 +39,7 @@ struct GameOverrides: Codable, Equatable {
     var texturePool: Bool?
     var realtimeAudio: Bool?
     var fastDepthReadback: Bool?
+    var fastTransferReadback: Bool?
     var asyncShaders: Bool?
     var deterministicAsync: Bool?
     var holdFramesForShaders: Bool?
@@ -141,6 +142,7 @@ struct GameOverrides: Codable, Equatable {
         if let texturePool { config.texturePool = texturePool }
         if let realtimeAudio { config.realtimeAudio = realtimeAudio }
         if let fastDepthReadback { config.fastDepthReadback = fastDepthReadback }
+        if let fastTransferReadback { config.fastTransferReadback = fastTransferReadback }
         if let asyncShaders { config.asyncShaderCompilation = asyncShaders }
         if let deterministicAsync { config.deterministicAsync = deterministicAsync }
         if let holdFramesForShaders { config.holdFramesForShaders = holdFramesForShaders }

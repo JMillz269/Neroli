@@ -348,6 +348,7 @@ final class AppSettings: ObservableObject {
     @Published var vertexFastMath: Bool { didSet { save(vertexFastMath, "vertexFastMath") } }
     @Published var texturePool: Bool { didSet { save(texturePool, "texturePool") } }
     @Published var fastDepthReadback: Bool { didSet { save(fastDepthReadback, "fastDepthReadback") } }
+    @Published var fastTransferReadback: Bool { didSet { save(fastTransferReadback, "fastTransferReadback") } }
     /// Draw-time optimizations (no fragment function for depth-only draws, hardware scissor,
     /// no-op blending dropped).
     @Published var drawOptimizations: Bool { didSet { save(drawOptimizations, "drawOptimizations") } }
@@ -600,6 +601,7 @@ final class AppSettings: ObservableObject {
         vertexFastMath = value("vertexFastMath", true)
         texturePool = value("texturePool", true)
         fastDepthReadback = value("fastDepthReadback", true)
+        fastTransferReadback = value("fastTransferReadback", false)
         hiddenSurfaceRemoval = value("hiddenSurfaceRemoval", true)
         earlyDiscard = value("earlyDiscard", true)
         drawOptimizations = value("drawOptimizations", true)
@@ -795,6 +797,7 @@ final class AppSettings: ObservableObject {
         config.vertexFastMath = vertexFastMath
         config.texturePool = texturePool
         config.fastDepthReadback = fastDepthReadback
+        config.fastTransferReadback = fastTransferReadback
         config.hiddenSurfaceRemoval = hiddenSurfaceRemoval
         config.earlyDiscard = earlyDiscard
         config.drawOptimizations = drawOptimizations

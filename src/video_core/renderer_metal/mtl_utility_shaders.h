@@ -307,6 +307,25 @@ static half3 cas_sharpen(half3 center, half3 left, half3 right, half3 up, half3 
                  half(0.0f), half(1.0f));
 }
 
+// A screen shown smaller than it is drawn by more than 2x (an internal resolution above the
+// display's: supersampling): one bilinear sample reads only 2x2 of the texels under the display
+// pixel and skips the rest, which shimmers and loses the smoothing the higher resolution paid
+// for. This averages all of them: bilinear samples placed every 2 texels each average a 2x2
+// block, spread over the pixel's footprint (texels it covers along each axis).
+static float3 present_area(texture2d<float> screen, sampler s, float2 uv, float2 footprint) {
+    const float2 size = float2(screen.get_width(), screen.get_height());
+    const int2 taps = int2(clamp(ceil(footprint * 0.5f), float2(1.0f), float2(8.0f)));
+    const float2 step = footprint / float2(taps) / size;
+    const float2 start = uv - 0.5f * footprint / size + 0.5f * step;
+    float3 sum = float3(0.0f);
+    for (int y = 0; y < taps.y; y++) {
+        for (int x = 0; x < taps.x; x++) {
+            sum += screen.sample(s, start + float2(x, y) * step).rgb;
+        }
+    }
+    return sum / float(taps.x * taps.y);
+}
+
 fragment float4 present_fs(PresentVOut in [[stage_in]], texture2d<float> screen [[texture(0)]],
                            sampler s [[sampler(0)]], constant PresentUniforms& u [[buffer(1)]]) {
     if (u.use_fill != 0) {
@@ -324,8 +343,13 @@ fragment float4 present_fs(PresentVOut in [[stage_in]], texture2d<float> screen 
         float2 blend = clamp((p - base - 0.5f) * scale + 0.5f, 0.0f, 1.0f);
         uv = (base + blend) / size;
     }
+    // Texels under this display pixel along each texture axis (rotated screens included).
+    const float2 footprint =
+        fwidth(in.tex_coord * float2(screen.get_width(), screen.get_height()));
     float3 color;
-    if (u.sharp_pixels == 0 && u.scale_filter == 1) {
+    if (u.sharp_pixels == 0 && max(footprint.x, footprint.y) > 2.0f) {
+        color = present_area(screen, s, uv, footprint);
+    } else if (u.sharp_pixels == 0 && u.scale_filter == 1) {
         color = present_catmull_rom(screen, s, uv);
     } else if (u.sharp_pixels == 0 && u.scale_filter == 2) {
         color = present_lanczos(screen, uv);

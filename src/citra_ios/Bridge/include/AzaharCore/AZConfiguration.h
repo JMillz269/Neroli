@@ -165,6 +165,9 @@ typedef NS_ENUM(NSInteger, AZPortraitLayoutOption) {
 @property(nonatomic) NSInteger textureCompression;
 /// Small depth reads by the game get the previous frame's values instead of waiting (next game).
 @property(nonatomic) BOOL fastDepthReadback;
+/// Render targets the game copies to memory each frame get the previous frame's contents instead
+/// of waiting for the GPU (next game). Can show such a copy a frame late.
+@property(nonatomic) BOOL fastTransferReadback;
 /// Holds each frame on screen for the time of a game frame so frames are evenly spaced.
 @property(nonatomic) BOOL framePacing;
 /// Frames go to the screen through a display link, and the emulation makes each one just after a

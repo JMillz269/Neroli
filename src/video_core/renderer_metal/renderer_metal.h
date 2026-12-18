@@ -185,6 +185,11 @@ struct QualityOptions {
     /// Small depth areas the CPU reads every frame get the previous frame's values instead of
     /// waiting for the GPU (Mario Kart 7's sun glare check).
     bool async_depth_readback = false;
+    /// Surfaces the game copies to memory with the GSP (a display transfer or texture copy of a
+    /// render target) get the previous frame's contents instead of waiting for the GPU, so the
+    /// emulation thread does not stop for the GPU every frame (Mario Kart 7 copies a 256x264
+    /// target each frame). A game that uses the copy at once can show it a frame late.
+    bool async_transfer_readback = false;
     /// Maximum anisotropic filtering level for linearly filtered textures, 1 disables it.
     int max_anisotropy = 4;
     /// A frame in which a draw was skipped (its shader was still being built) is not shown, the

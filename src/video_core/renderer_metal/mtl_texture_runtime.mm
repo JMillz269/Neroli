@@ -1267,9 +1267,16 @@ void Surface::Download(const VideoCore::BufferTextureCopy& download,
     // every frame for the glare): with Fast Depth Readback it gets the result of the previous
     // read while this one is copied without waiting for the GPU, so the frame is not stalled.
     const u32 async_pixels = download.texture_rect.GetWidth() * download.texture_rect.GetHeight();
-    const bool async_ok = GetQualityOptions().async_depth_readback && traits.is_depth &&
-                          async_pixels <= 16 * 16 && g_readback_reason != nullptr &&
-                          std::strcmp(g_readback_reason, "CPU access to GPU memory") == 0;
+    const bool async_depth = GetQualityOptions().async_depth_readback && traits.is_depth &&
+                             async_pixels <= 16 * 16 && g_readback_reason != nullptr &&
+                             std::strcmp(g_readback_reason, "CPU access to GPU memory") == 0;
+    // A render target the game copies to memory with the GSP every frame (Mario Kart 7, 256x264):
+    // with Fast Transfer Readback the copy gets the previous frame's contents the same way,
+    // instead of the emulation thread waiting for all the GPU work before it each frame.
+    const bool async_transfer = GetQualityOptions().async_transfer_readback &&
+                                g_readback_reason != nullptr &&
+                                std::strcmp(g_readback_reason, "memory transfer (GSP)") == 0;
+    const bool async_ok = async_depth || async_transfer;
     u64 async_key = 0;
     if (async_ok) {
         const auto& r = download.texture_rect;

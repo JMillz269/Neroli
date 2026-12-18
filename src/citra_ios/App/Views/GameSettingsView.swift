@@ -402,6 +402,7 @@ private struct GameRenderingOptimizationsView: View {
             Section {
                 OverrideToggle("Wait for GPU Each Frame", value: $overrides.waitForGPU)
                 OverrideToggle("Fast Depth Readback", value: $overrides.fastDepthReadback)
+                OverrideToggle("Fast Transfer Readback", value: $overrides.fastTransferReadback)
             } header: {
                 Text("CPU and GPU in Step")
             }
