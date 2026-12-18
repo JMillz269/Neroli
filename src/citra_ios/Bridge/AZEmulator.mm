@@ -1568,7 +1568,7 @@ const char* ThermalStateName() {
                          "{:.1f} blit passes, {:.1f} feedback copies, drawable wait {:.1f} ms "
                          "per frame; frames on screen every {:.2f} ms (spread {:.2f} ms), {:.0f} late, "
                          "emulation thread CPU {:.1f} ms per frame (worst {:.1f} ms), CPU JIT {}, shader JIT {}, "
-                         "device {}{}{}",
+                         "device {}{}{}{}",
                          _speed.load(), _fps.load(), gpu.gpu_ms, gpu.present_ms, gpu.stall_ms,
                          gpu.stalls,
                          gpu.draws, gpu.skipped, gpu.render_passes, gpu.blit_passes,
@@ -1582,6 +1582,10 @@ const char* ThermalStateName() {
                              ? fmt::format(", MSAA on ({:.1f} refreshes of multisampled copies, "
                                            "{:.1f} passes without MSAA into their textures)",
                                            gpu.msaa_refreshes, gpu.msaa_plain_passes)
+                             : std::string{},
+                         Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::Metal4
+                             ? fmt::format(", Metal 4 lane GPU {:.1f} ms of the GPU time",
+                                           gpu.lane_ms)
                              : std::string{});
                 if (gpu.fg_made > 0 || gpu.fg_skipped > 0) {
                     LOG_INFO(Frontend,

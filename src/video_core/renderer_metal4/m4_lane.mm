@@ -8,10 +8,12 @@
 #include <array>
 #include <cstring>
 #include <memory>
+#include <unordered_set>
 #include <vector>
 
 #include "common/logging/log.h"
 #include "common/settings.h"
+#include "video_core/renderer_metal/mtl_scheduler.h"
 #include "video_core/renderer_metal4/m4_lane.h"
 #include "video_core/renderer_metal4/renderer_metal4.h"
 
@@ -56,9 +58,11 @@ struct Lane::Impl {
         id<MTL4CommandAllocator> allocator = nil;
         id<MTL4CommandBuffer> command_buffer = nil;
         id<MTLResidencySet> residency = nil;
-        /// Everything the commands use: kept alive (Metal 4 command buffers do not retain) and
-        /// made resident.
-        NSMutableSet* used = nil;
+        /// Everything the commands use, each once: kept alive (Metal 4 command buffers do not
+        /// retain) until the GPU is done, and the allocations among them made resident.
+        std::unordered_set<const void*> seen;
+        std::vector<id> retained;
+        std::vector<id<MTLAllocation>> allocations;
         std::vector<id<MTLBuffer>> uploads;
         std::size_t upload_index = 0;
         NSUInteger upload_offset = 0;
@@ -84,6 +88,8 @@ struct Lane::Impl {
     Slot* current = nullptr;
 
     Slot& Begin();
+    /// Whether `object` is new to the command buffer being recorded (and keeps it alive).
+    bool Note(id object);
     void UseObject(id object);
     void UseBuffer(id<MTLBuffer> buffer);
     void UseTexture(id<MTLTexture> texture);
@@ -128,12 +134,13 @@ Lane::Impl::Slot& Lane::Impl::Begin() {
             LOG_CRITICAL(Render, "Metal 4: could not create a command buffer ({})",
                          error ? error.localizedDescription.UTF8String : "unknown error");
         }
-        fresh->used = [NSMutableSet set];
         slot = fresh.get();
         slots.push_back(std::move(fresh));
     }
     [slot->allocator reset];
-    [slot->used removeAllObjects];
+    slot->seen.clear();
+    slot->retained.clear();
+    slot->allocations.clear();
     slot->upload_index = 0;
     slot->upload_offset = 0;
     [slot->command_buffer beginCommandBufferWithAllocator:slot->allocator];
@@ -142,31 +149,38 @@ Lane::Impl::Slot& Lane::Impl::Begin() {
     return *slot;
 }
 
-void Lane::Impl::UseObject(id object) {
-    if (object != nil) {
-        [current->used addObject:object];
+bool Lane::Impl::Note(id object) {
+    if (object == nil || !current->seen.insert((__bridge const void*)object).second) {
+        return false;
     }
+    current->retained.push_back(object);
+    return true;
+}
+
+void Lane::Impl::UseObject(id object) {
+    Note(object);
 }
 
 void Lane::Impl::UseBuffer(id<MTLBuffer> buffer) {
-    if (buffer == nil) {
-        return;
+    if (!Note(buffer)) {
+        return; // Already used by this command buffer
     }
-    [current->used addObject:buffer];
-    if (buffer.heap != nil) {
-        [current->used addObject:buffer.heap];
+    current->allocations.push_back((id<MTLAllocation>)buffer);
+    id<MTLHeap> heap = buffer.heap;
+    if (Note(heap)) {
+        current->allocations.push_back((id<MTLAllocation>)heap);
     }
 }
 
 void Lane::Impl::UseTexture(id<MTLTexture> texture) {
-    // A view uses the memory of its parent, a buffer texture that of its buffer.
-    while (texture != nil) {
-        [current->used addObject:texture];
-        if (texture.buffer != nil) {
-            UseBuffer(texture.buffer);
-        }
-        if (texture.heap != nil) {
-            [current->used addObject:texture.heap];
+    // A view uses the memory of its parent, a buffer texture that of its buffer. Walked once per
+    // texture and command buffer: binds of a texture already used cost one hash lookup.
+    while (Note(texture)) {
+        current->allocations.push_back((id<MTLAllocation>)texture);
+        UseBuffer(texture.buffer);
+        id<MTLHeap> heap = texture.heap;
+        if (Note(heap)) {
+            current->allocations.push_back((id<MTLAllocation>)heap);
         }
         texture = texture.parentTexture;
     }
@@ -842,10 +856,8 @@ u64 Lane::Submit() {
     impl->current = nullptr;
 
     [slot.residency removeAllAllocations];
-    for (id object in slot.used) {
-        if ([object conformsToProtocol:@protocol(MTLAllocation)]) {
-            [slot.residency addAllocation:(id<MTLAllocation>)object];
-        }
+    if (!slot.allocations.empty()) {
+        [slot.residency addAllocations:slot.allocations.data() count:slot.allocations.size()];
     }
     [slot.residency commit];
     [slot.command_buffer endCommandBuffer];
@@ -860,6 +872,20 @@ u64 Lane::Submit() {
       if (feedback.error != nil) {
           LOG_CRITICAL(Render, "Metal 4 command buffer {} failed: {}", serial,
                        feedback.error.localizedDescription.UTF8String);
+      }
+      // The game's GPU time, like the classic command buffers' (see Scheduler::CommandBuffer).
+      const double start = feedback.GPUStartTime;
+      const double end = feedback.GPUEndTime;
+      if (end > start) {
+          const u64 ns = static_cast<u64>((end - start) * 1e9);
+          Metal::GpuStats& stats = Metal::Stats();
+          stats.gpu_ns.fetch_add(ns, std::memory_order_relaxed);
+          stats.adapt_gpu_ns.fetch_add(ns, std::memory_order_relaxed);
+          stats.lane_ns.fetch_add(ns, std::memory_order_relaxed);
+          double known_end = stats.game_end.load(std::memory_order_relaxed);
+          while (known_end < end &&
+                 !stats.game_end.compare_exchange_weak(known_end, end, std::memory_order_relaxed)) {
+          }
       }
     }];
     id<MTL4CommandBuffer> buffer = slot.command_buffer;

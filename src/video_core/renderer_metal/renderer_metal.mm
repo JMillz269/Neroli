@@ -5258,6 +5258,7 @@ FrameStats TakeFrameStats() {
     }
     const u64 gpu_ns = stats.gpu_ns.exchange(0);
     const u64 present_ns = stats.present_ns.exchange(0);
+    const u64 lane_ns = stats.lane_ns.exchange(0);
     const u64 stall_ns = stats.stall_ns.exchange(0);
     const u32 stalls = stats.stalls.exchange(0);
     const u32 draws = stats.draws.exchange(0);
@@ -5306,6 +5307,7 @@ FrameStats TakeFrameStats() {
         const double frames = static_cast<double>(result.frames);
         result.gpu_ms = static_cast<double>(gpu_ns) / 1e6 / frames;
         result.present_ms = static_cast<double>(present_ns) / 1e6 / frames;
+        result.lane_ms = static_cast<double>(lane_ns) / 1e6 / frames;
         result.stall_ms = static_cast<double>(stall_ns) / 1e6 / frames;
         result.stalls = static_cast<double>(stalls) / frames;
         result.draws = static_cast<double>(draws) / frames;

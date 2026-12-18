@@ -29,6 +29,7 @@ class Instance;
 struct GpuStats {
     std::atomic<u64> gpu_ns{};     ///< GPU execution time of the command buffers
     std::atomic<u64> present_ns{}; ///< Part of gpu_ns spent in the presentation (MetalFX, screens)
+    std::atomic<u64> lane_ns{};    ///< Part of gpu_ns spent in Metal 4 command buffers (Metal4::Lane)
     std::atomic<u64> stall_ns{};   ///< Time the emulation thread waited for the GPU
     std::atomic<u32> stalls{};     ///< Number of those waits
     std::atomic<u32> draws{};      ///< Draw calls
