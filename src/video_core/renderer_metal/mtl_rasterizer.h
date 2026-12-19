@@ -196,6 +196,12 @@ private:
         u32 draws = 0;
         u32 greater = 0; ///< Draws whose depth test keeps larger values
         u32 less = 0;    ///< Draws whose depth test keeps smaller values
+        /// The jitter most of its jittered draws were drawn with (a majority vote: votes for
+        /// it less those for others), none while jitter_votes is 0: the picture's own, which
+        /// the jitter of the moment of the copy is not when its draws took the jitter of a depth
+        /// buffer drawn before (Majora's Mask 3D draws two pictures a frame into one).
+        std::array<f32, 2> jitter{};
+        u32 jitter_votes = 0;
     };
     std::array<DepthCandidate, 8> depth_candidates{};
     /// A copy of the depth of a picture the game copied out with a display transfer, kept for
@@ -229,6 +235,8 @@ private:
     u32 top_copies = 0;       ///< Copies of the top screen's picture in that frame (for the log)
 
     void NoteDepthDraw(id<MTLTexture> color, id<MTLTexture> depth, bool greater, bool less);
+    /// The jitter the draw just noted (NoteDepthDraw) was drawn with, if any.
+    void NoteDepthJitter(id<MTLTexture> color, id<MTLTexture> depth, std::array<f32, 2> jitter);
 
 public:
     /// Ends the frame's overlay fingerprint (called when the screens are prepared). True when
@@ -443,8 +451,6 @@ private:
     std::array<id<MTLTexture>, 4> jitter_targets{}; ///< SetJitterTarget
     std::array<PAddr, 2> top_screen_addresses{}; ///< SetTopScreenAddresses
     bool top_learned_logged = false;
-    bool second_copy_logged = false;
-    u64 top_picture_frame = ~0ULL; ///< swap_frames when the top screen's picture last ended
     id<MTLTexture> jitter_exclude = nil;            ///< SetJitterExclude
     bool drew_jitter_target = false;                 ///< This frame drew into one of them
     u64 picture_frame = 0;                           ///< PictureFrame

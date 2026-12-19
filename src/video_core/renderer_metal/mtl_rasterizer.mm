@@ -836,6 +836,10 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
             jitter = jittered;
         }
     }
+    if (jitter && has_color && has_depth && write_depth_fb) {
+        NoteDepthJitter(framebuffer->Attachment(SurfaceType::Color),
+                        framebuffer->Attachment(SurfaceType::Depth), draw_jitter);
+    }
     if ((jitter || samples_jittered) && has_color && !shadow_rendering) {
         // Pictures with the jitter in them this frame (samples_jittered): drawn with it, or made
         // from such a picture (a bloom: the scene shrunk and blurred, pasted back over it, which
@@ -2242,6 +2246,26 @@ void RasterizerMetal::NoteDepthDraw(id<MTLTexture> color, id<MTLTexture> depth, 
     slot->less += less ? 1 : 0;
 }
 
+void RasterizerMetal::NoteDepthJitter(id<MTLTexture> color, id<MTLTexture> depth,
+                                      std::array<f32, 2> jitter) {
+    if (!SnapshotsWanted()) {
+        return;
+    }
+    for (auto& candidate : depth_candidates) {
+        if (candidate.depth == depth && candidate.color == color) {
+            if (candidate.jitter_votes == 0) {
+                candidate.jitter = jitter;
+                candidate.jitter_votes = 1;
+            } else if (candidate.jitter == jitter) {
+                candidate.jitter_votes++;
+            } else {
+                candidate.jitter_votes--;
+            }
+            return;
+        }
+    }
+}
+
 namespace {
 /// Whether two sizes have the same proportions (within 1%).
 bool SameAspect(u64 width_a, u64 height_a, u64 width_b, u64 height_b) {
@@ -2660,8 +2684,8 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
         }
     }
     // The top screen's picture copied out from its color buffer, drawn since the last copy:
-    // the picture is done, with the jitter it was drawn with, and the next one gets the next.
-    const std::array<f32, 2> copied_jitter = temporal_jitter;
+    // the picture is done (its jitter is the one its draws had, DepthCandidate::jitter), and
+    // the next one gets the next.
     bool top_picture = false;
     if (best != nullptr) {
         for (const auto& target : jitter_targets) {
@@ -2676,12 +2700,9 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
         for (const auto& target : jitter_targets) {
             known |= target != nil;
         }
-        // Only when the frame end is being missed (no frame of motion ended for two refreshes)
-        // and no picture ended in this one: as a rule of its own it also took a second copy in
-        // the same frame for the end of the picture, and the jitter moved on in the middle of
-        // it (half the picture with the next one, every edge doubled even standing still).
+        // Only when the frame end is being missed (no frame of motion ended for two refreshes):
+        // as a rule of its own it also took copies of other pictures for the top screen's.
         if (!top_picture && known && output_address != 0 && refreshes_without_motion_end >= 2 &&
-            top_picture_frame != swap_frames &&
             (output_address == top_screen_addresses[0] ||
              output_address == top_screen_addresses[1])) {
             SetJitterTarget(best->color);
@@ -2694,17 +2715,13 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
             }
         }
     }
-    // One end of the picture a frame: a second copy of the top screen's picture in the same
-    // frame is the same picture (and a frame of motion goes on until the next one).
-    const bool picture_ends = top_picture && top_picture_frame != swap_frames;
+    // Every copy with new draws ends a picture, also a second one in the same frame: Majora's
+    // Mask 3D draws two a frame (its two eyes, it seems) into one color buffer and copies each
+    // to its framebuffer. Taken for one picture (9e8498c), the frames of motion held both, and
+    // a quarter of the draws found no match in the frame before.
+    const bool picture_ends = top_picture;
     if (picture_ends) {
-        top_picture_frame = swap_frames;
         EndPicture();
-    } else if (top_picture && !second_copy_logged) {
-        second_copy_logged = true;
-        LOG_INFO(Render, "Temporal jitter: a second copy of the top screen's picture in one frame "
-                         "({}x{} to {:#010x}) does not end the picture again",
-                 best->color.width, best->color.height, config.GetPhysicalOutputAddress());
     }
     if (top_picture) {
         if (top_copies_frame != swap_frames) {
@@ -2817,7 +2834,12 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
                 slot->reversed = best->greater > best->less;
                 slot->draws = best->draws;
                 slot->scene_color = best->color;
-                slot->jitter = copied_jitter;
+                // The jitter its draws were drawn with (NoteDepthJitter), not the one of the
+                // moment: those testing a depth buffer drawn before took that one's (a second
+                // picture drawn over the first one's depth), and told the other one temporal
+                // anti-aliasing doubled every edge.
+                slot->jitter = best->jitter_votes > 0 ? best->jitter
+                                                      : std::array<f32, 2>{0.0f, 0.0f};
                 slot->picture = ++pictures_copied;
                 slot->made = swap_frames;
             } else {
