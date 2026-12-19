@@ -266,7 +266,7 @@ struct VSHardwareMotion {
     Common::Vec4f viewport;
     u32 write_offset; ///< In float4s
     u32 read_offset;  ///< In float4s
-    u32 flags;        ///< VS_MOTION_WRITE | VS_MOTION_READ | VS_MOTION_NONE
+    u32 flags;        ///< VS_MOTION_WRITE | VS_MOTION_READ | VS_MOTION_NONE | VS_MOTION_UNSURE
     u32 count;        ///< Vertex indices of the draw, vertex_max - vertex_min + 1
 };
 static_assert(sizeof(VSHardwareMotion) == 32, "VSHardwareMotion must match the MSL structure");
@@ -276,6 +276,9 @@ constexpr u32 VS_MOTION_READ = 2;
 /// The draw's own motion is not known (the motion_before it passes on is zero): a layer over the
 /// picture (MetalFSConfig::motion_output 3) keeps the motion behind it, others get none.
 constexpr u32 VS_MOTION_NONE = 4;
+/// Its motion is a guess (the positions of another draw of its kind, or none, see
+/// RasterizerMetal): marked for temporal anti-aliasing's reactive mask (motion_before.w).
+constexpr u32 VS_MOTION_UNSURE = 8;
 
 /**
  * Generates a hardware vertex shader from the PICA vertex shader program. Returns an empty string

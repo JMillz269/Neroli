@@ -1118,6 +1118,7 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
             hw_motion.count = count;
             auto before = hw_motion_before.find(draw_key);
             bool matched = before != hw_motion_before.end() && before->second.count == count;
+            bool shifted = false; ///< Took the positions of another one of its kind
             // A mesh drawn several times (identical braziers around a room, the posts and fences
             // of a town): when some of them are left out (out of view at some angles), the ones
             // after them would take the positions of another one, and would be drawn far from
@@ -1176,6 +1177,7 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
                     }
                     if (best != hw_motion_before.end()) {
                         before = best;
+                        shifted = true;
                         hw_motion_shifted++;
                         if (best_step < -1 || best_step > 1) {
                             hw_motion_shifted_far++;
@@ -1189,6 +1191,14 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
                 hw_motion_moved += matched ? 1 : 0;
             }
             (matched ? hw_motion_matched : hw_motion_unmatched)++;
+            // Positions of another one of its kind, or none (new in this frame): its motion is a
+            // guess, so temporal anti-aliasing takes it from this frame (VS_MOTION_UNSURE). The
+            // same place on another visit can come out either way (the game culls and orders its
+            // meshes drawn several times differently): in Majora's Mask 3D Clock Town speckled
+            // with it on one visit and not on the next.
+            if (shifted || !matched) {
+                hw_motion.flags |= VS_MOTION_UNSURE;
+            }
             // The camera's motion: draws that cannot have taken another's positions.
             if (matched && only_one && before->second.uniforms < hw_uniforms_before.size() &&
                 motion_unique_distances.size() < 8192) {

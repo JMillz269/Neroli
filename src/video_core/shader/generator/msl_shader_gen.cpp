@@ -165,8 +165,8 @@ struct VSOutput {
 #ifdef MOTION_OUTPUT
     // Where the vertex was in the frame before, in pixels of the render target times its w (so
     // the interpolation is perspective-correct), and that w. The fragment shader takes its own
-    // pixel position from [[position]].
-    float3 motion_before [[user(motion_before)]];
+    // pixel position from [[position]]. w: 1 where its motion is a guess (VS_MOTION_UNSURE).
+    float4 motion_before [[user(motion_before)]];
 #endif
 #ifdef USE_CLIP_PLANES
     float clip_distance [[clip_distance]] [3];
@@ -185,7 +185,7 @@ struct FSInput {
     float4 normquat [[user(normquat)]];
     float3 view [[user(view)]];
 #ifdef MOTION_INPUT
-    float3 motion_before [[user(motion_before)]];
+    float4 motion_before [[user(motion_before)]];
 #endif
 };
 )";
@@ -528,8 +528,11 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
             // In pixels of the render target (x to the right, y down its rows), from this pixel to
             // where it was in the frame before.
             // A vertex behind the camera in the frame before has no position on the screen there.
+            // w: 2 where the motion is a guess (VS_MOTION_UNSURE), for temporal anti-aliasing's
+            // reactive mask (taa_motion_layout_fs reads w - 1); 1 elsewhere.
             out += "    result.motion = float4(in.motion_before.z > 1e-6f ? in.motion_before.xy / "
-                   "in.motion_before.z - in.position.xy : float2(0.0f), 0.0f, 1.0f);\n";
+                   "in.motion_before.z - in.position.xy : float2(0.0f), 0.0f, "
+                   "in.motion_before.w > 0.5f ? 2.0f : 1.0f);\n";
         } else if (metal.motion_output == 2) {
             out += "    result.motion = float4(0.0f, 0.0f, 0.0f, 1.0f);\n";
         } else if (metal.motion_output == 3) {
@@ -2373,9 +2376,9 @@ vertex VSOutput {}(VSInput in [[stage_in]], constant VSUniforms& vs [[buffer({})
     prev_clip.y = -prev_clip.y;
     // To pixels of the render target as the viewport maps it (x right, y down its rows), kept
     // multiplied by w: motion_viewport holds half the size and the center of the viewport.
-    out.motion_before = float3(prev_clip.x * motion_viewport.x + prev_clip.w * motion_viewport.z,
+    out.motion_before = float4(prev_clip.x * motion_viewport.x + prev_clip.w * motion_viewport.z,
                                prev_clip.w * motion_viewport.w - prev_clip.y * motion_viewport.y,
-                               prev_clip.w);
+                               prev_clip.w, 0.0f);
     // The fragment's position has the temporal jitter in it: the position of the frame before
     // gets as much, so the motion leaves it out.
     out.motion_before.xy += float2(vs_depth.jitter.x * motion_viewport.x,
@@ -2758,15 +2761,15 @@ vertex VSOutput {}(uint vid [[vertex_id]], constant VSUniforms& vs [[buffer({})]
         }
     }
     // To pixels of the render target times w, see GenerateTrivialVertexShader.
-    out.motion_before = float3(prev_clip.x * motion.viewport.x + prev_clip.w * motion.viewport.z,
+    out.motion_before = float4(prev_clip.x * motion.viewport.x + prev_clip.w * motion.viewport.z,
                                prev_clip.w * motion.viewport.w - prev_clip.y * motion.viewport.y,
-                               prev_clip.w);
+                               prev_clip.w, (motion.flags & 8u) != 0u ? 1.0f : 0.0f);
     // Without the temporal jitter of the fragment's position, see GenerateTrivialVertexShader.
     out.motion_before.xy += float2(vs_depth.jitter.x * motion.viewport.x,
                                    -vs_depth.jitter.y * motion.viewport.y) * prev_clip.w;
     if ((motion.flags & 4u) != 0u) {
         // No motion of its own known (VS_MOTION_NONE): a layer keeps the one behind it.
-        out.motion_before = float3(0.0f);
+        out.motion_before = float4(0.0f);
     }
 #endif
 #ifdef USE_CLIP_PLANES
