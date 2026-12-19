@@ -2676,7 +2676,12 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
         for (const auto& target : jitter_targets) {
             known |= target != nil;
         }
-        if (!top_picture && known && output_address != 0 &&
+        // Only when the frame end is being missed (no frame of motion ended for two refreshes)
+        // and no picture ended in this one: as a rule of its own it also took a second copy in
+        // the same frame for the end of the picture, and the jitter moved on in the middle of
+        // it (half the picture with the next one, every edge doubled even standing still).
+        if (!top_picture && known && output_address != 0 && refreshes_without_motion_end >= 2 &&
+            top_picture_frame != swap_frames &&
             (output_address == top_screen_addresses[0] ||
              output_address == top_screen_addresses[1])) {
             SetJitterTarget(best->color);
@@ -2689,8 +2694,19 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
             }
         }
     }
-    if (top_picture) {
+    // One end of the picture a frame: a second copy of the top screen's picture in the same
+    // frame is the same picture (and a frame of motion goes on until the next one).
+    const bool picture_ends = top_picture && top_picture_frame != swap_frames;
+    if (picture_ends) {
+        top_picture_frame = swap_frames;
         EndPicture();
+    } else if (top_picture && !second_copy_logged) {
+        second_copy_logged = true;
+        LOG_INFO(Render, "Temporal jitter: a second copy of the top screen's picture in one frame "
+                         "({}x{} to {:#010x}) does not end the picture again",
+                 best->color.width, best->color.height, config.GetPhysicalOutputAddress());
+    }
+    if (top_picture) {
         if (top_copies_frame != swap_frames) {
             top_copies_frame = swap_frames;
             top_copies = 0;
@@ -2911,7 +2927,7 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
     depth_candidates.fill({});
     // The top screen's picture is out, with its motion copied: the next draws are the next frame
     // of the game's motion vectors (see EndOverlayFrame).
-    if (top_picture) {
+    if (picture_ends) {
         EndMotionFrame();
     }
 }

@@ -443,6 +443,8 @@ private:
     std::array<id<MTLTexture>, 4> jitter_targets{}; ///< SetJitterTarget
     std::array<PAddr, 2> top_screen_addresses{}; ///< SetTopScreenAddresses
     bool top_learned_logged = false;
+    bool second_copy_logged = false;
+    u64 top_picture_frame = ~0ULL; ///< swap_frames when the top screen's picture last ended
     id<MTLTexture> jitter_exclude = nil;            ///< SetJitterExclude
     bool drew_jitter_target = false;                 ///< This frame drew into one of them
     u64 picture_frame = 0;                           ///< PictureFrame
