@@ -513,9 +513,13 @@ private:
                                 u32 screen_id_r, float x, float y, float w, float h,
                                 Layout::DisplayOrientation orientation);
     void SetOpacity(id<MTLRenderCommandEncoder> encoder, float alpha);
-    /// Waits for the GPU work of the previous frame (at most one frame in flight). Not
+    /// Waits for the GPU work of the previous frame (at most one frame in flight), or of the one
+    /// before it once waiting has been holding the game back (see AdaptFramesAhead). Not
     /// RendererBase::LimitFramesAheadOfGpu: that one runs only with upstream's optional setting.
     void WaitForPreviousFrame();
+    /// Once a second: whether Wait for GPU Each Frame should let the emulation run two frames
+    /// ahead of the GPU for the rest of this game.
+    void AdaptFramesAhead();
     void DrawQuad(id<MTLRenderCommandEncoder> encoder,
                   const std::array<ScreenRectVertex, 4>& vertices, id<MTLTexture> texture,
                   const PresentUniforms& uniforms);
@@ -591,6 +595,20 @@ private:
     std::array<bool, 3> use_fill{};
     std::array<f32, 4> o_resolution{};
     u64 previous_frame_tick{};
+    /// The frame before previous_frame_tick, waited for when two_frames_ahead is set.
+    u64 older_frame_tick{};
+    /// Wait for GPU Each Frame waits for the frame before the previous one: waiting for the
+    /// previous one was holding the game back. A 30 FPS game (Majora's Mask) leaves the GPU idle
+    /// while the CPU emulates and the other way round; iOS then lowers the GPU's clock, its frames
+    /// took twice as long (9 to 22 ms) with the same work, and the game fell to 80% speed. Two
+    /// frames ahead the GPU always has the next frame queued and the CPU and GPU work overlap
+    /// (30 FPS held, at one more frame of input latency). Kept until the game is closed.
+    bool two_frames_ahead{};
+    std::chrono::steady_clock::time_point ahead_window{};
+    u64 ahead_wait_ns{};
+    u32 ahead_frames{};
+    u32 ahead_slow_frames{};
+    u32 ahead_slow_seconds{};
     u32 held_frames{};
 
     // Frame generation (see FrameGeneratorHooks). A frame of the game is drawn at full size into
@@ -5059,14 +5077,62 @@ void RendererMetal::RenderScreenshot() {
 }
 
 void RendererMetal::WaitForPreviousFrame() {
-    if (GetQualityOptions().wait_for_gpu && previous_frame_tick != 0) {
-        scheduler.Wait(previous_frame_tick);
+    if (GetQualityOptions().wait_for_gpu) {
+        const u64 tick = two_frames_ahead ? older_frame_tick : previous_frame_tick;
+        if (tick != 0) {
+            const auto start = std::chrono::steady_clock::now();
+            scheduler.Wait(tick);
+            ahead_wait_ns += static_cast<u64>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - start)
+                    .count());
+        }
+        AdaptFramesAhead();
     }
+    older_frame_tick = previous_frame_tick;
     // With a made frame, the game's work of this frame: the buffers after it wait on the GPU for
     // the made frame, and waiting for those held the emulation back by the made frame too
     // (Majora's Mask ran at 75% with 23 ms waits every other frame).
     previous_frame_tick = fg_game_tick != 0 ? fg_game_tick : scheduler.CurrentTick() - 1;
     fg_game_tick = 0;
+}
+
+void RendererMetal::AdaptFramesAhead() {
+    if (two_frames_ahead) {
+        return;
+    }
+    ahead_frames++;
+    // Slower than the 3DS: this frame took more wall time than the emulated time it covers.
+    if (system.perf_stats->GetLastFrameTimeScale() > 1.03) {
+        ahead_slow_frames++;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (ahead_window.time_since_epoch().count() == 0) {
+        ahead_window = now;
+        return;
+    }
+    if (now - ahead_window < std::chrono::seconds{1}) {
+        return;
+    }
+    // Held back by the waits: most frames late while a quarter of a frame (of the 3DS's 59.8 Hz)
+    // or more went to waiting for the GPU on average. A loading screen is slow without waiting,
+    // a game that keeps up waits without being slow.
+    constexpr double kFrameMs = 1000.0 / 59.83;
+    const double wait_ms = static_cast<double>(ahead_wait_ns) / 1e6 / ahead_frames;
+    const bool slow = ahead_slow_frames * 2 > ahead_frames;
+    ahead_slow_seconds = slow && wait_ms > kFrameMs * 0.25 ? ahead_slow_seconds + 1 : 0;
+    if (ahead_slow_seconds >= 3) {
+        two_frames_ahead = true;
+        LOG_INFO(Render,
+                 "Wait for GPU Each Frame: waiting for the GPU held the game back for 3 s ({:.1f} "
+                 "ms a frame, {} of {} frames late), it now runs two frames ahead of the GPU "
+                 "until the game is closed",
+                 wait_ms, ahead_slow_frames, ahead_frames);
+    }
+    ahead_window = now;
+    ahead_wait_ns = 0;
+    ahead_frames = 0;
+    ahead_slow_frames = 0;
 }
 
 void RendererMetal::SwapBuffers() {

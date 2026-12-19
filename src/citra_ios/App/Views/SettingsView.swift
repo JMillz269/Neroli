@@ -881,7 +881,7 @@ struct RenderingOptimizationsView: View {
             } header: {
                 InfoHeader("CPU and GPU in Step") {
                     HelpList([
-                        HelpItem("Wait for GPU Each Frame", "Keeps the emulation at most one frame ahead of the GPU, which keeps frame pacing even. Off lets it run further ahead, which can help a game whose CPU and GPU work are both heavy, at the cost of more input latency and less even pacing."),
+                        HelpItem("Wait for GPU Each Frame", "Keeps the emulation at most one frame ahead of the GPU, which keeps frame pacing even. Off lets it run further ahead, which can help a game whose CPU and GPU work are both heavy, at the cost of more input latency and less even pacing. When waiting keeps a game from full speed (30 FPS games such as Majora's Mask, where the GPU slows down between frames), it lets that game run two frames ahead instead, until it is closed."),
                         HelpItem("Fast Depth Readback", "Answers the small depth checks some games do every frame (Mario Kart 7's sun glare) with the previous frame's values instead of waiting for the GPU."),
                         HelpItem("Fast Transfer Readback", "Answers the render targets some games copy to memory every frame (Mario Kart 7) with the previous frame's copy instead of waiting for the GPU, which saves several milliseconds a frame, more when the phone is hot. A game that shows such a copy may show it a frame late. Best turned on for a single game in its settings."),
                         HelpItem(note: "These apply the next time a game starts."),
