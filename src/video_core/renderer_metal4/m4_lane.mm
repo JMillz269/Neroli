@@ -3,6 +3,8 @@
 // Refer to the LICENSE.txt file included.
 
 #import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
+#include <objc/message.h>
 
 #include <algorithm>
 #include <array>
@@ -69,6 +71,9 @@ struct Lane::Impl {
         std::unordered_set<const void*> seen;
         std::vector<id> retained;
         std::vector<id<MTLAllocation>> allocations;
+        /// Drawables this command buffer draws into: the queue waits for the display to be done
+        /// with them before it runs (see Lane::UseDrawable).
+        std::vector<id<MTLDrawable>> drawable_waits;
         std::vector<id<MTLBuffer>> uploads;
         std::size_t upload_index = 0;
         NSUInteger upload_offset = 0;
@@ -90,6 +95,21 @@ struct Lane::Impl {
     /// bindings at each draw, so a table can be changed between draws like classic bindings.
     id<MTL4ArgumentTable> vertex_table = nil;
     id<MTL4ArgumentTable> fragment_table = nil;
+    id<MTL4ArgumentTable> compute_table = nil;
+
+    // Presentation on Metal 4.
+    /// MetalFX's Metal 4 effects are made with it (see Lane::Compiler).
+    id<MTL4Compiler> compiler = nil;
+    /// Signalled once all work before an effect is done; the effect waits for it (its fence).
+    id<MTLFence> effect_fence = nil;
+    /// Completion handlers waiting for the next submit (see Lane::AddCompletedHandler).
+    NSMutableArray* pending_handlers = nil;
+    id<MTLSharedEventListener> listener = nil;
+    /// Drawables given to UseDrawable that no pass drew into yet.
+    std::vector<id<MTLDrawable>> drawables_to_wait;
+    /// Layers whose residency set (their drawables' textures) the queue has.
+    NSHashTable* resident_layers = nil;
+    id command_buffer_adapter = nil;
     std::vector<std::unique_ptr<Slot>> slots;
     Slot* current = nullptr;
     /// Changes with each command buffer begun: what was noted for the command buffer being
@@ -185,6 +205,11 @@ struct Lane::Impl {
     }
 
     Slot& Begin();
+    /// Runs the pending completion handlers once done_event reaches `serial`.
+    void RunHandlersAt(u64 serial);
+    /// A pass that waits for all earlier work and then updates effect_fence (see
+    /// Lane::CommandBufferForEffect).
+    void EffectBarrier();
     /// Whether `object` is new to the command buffer being recorded (and keeps it alive).
     bool Note(id object);
     void UseObject(id object);
@@ -232,6 +257,7 @@ Lane::Impl::Slot& Lane::Impl::Begin() {
     slot->seen.clear();
     slot->retained.clear();
     slot->allocations.clear();
+    slot->drawable_waits.clear();
     slot->upload_index = 0;
     slot->upload_offset = 0;
     [slot->command_buffer beginCommandBufferWithAllocator:slot->allocator];
@@ -267,7 +293,10 @@ void Lane::Impl::UseTexture(id<MTLTexture> texture) {
     // A view uses the memory of its parent, a buffer texture that of its buffer. Walked once per
     // texture and command buffer: binds of a texture already used cost one hash lookup.
     while (Note(texture)) {
-        current->allocations.push_back((id<MTLAllocation>)texture);
+        if (!texture.framebufferOnly) {
+            // A drawable's texture is resident through its layer's set (see UseDrawable).
+            current->allocations.push_back((id<MTLAllocation>)texture);
+        }
         UseBuffer(texture.buffer);
         id<MTLHeap> heap = texture.heap;
         if (Note(heap)) {
@@ -897,6 +926,231 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
 
 @end
 
+/// Takes the classic compute encoder calls the renderer makes on Scheduler::CommandBuffer() and
+/// records them into a Metal 4 compute encoder. Each dispatch waits for the dispatches before
+/// it; everything a dispatch binds counts as written (for the copies after it).
+@interface AZM4ComputeEncoder : NSObject
+- (instancetype)initWithLane:(Metal4::Lane::Impl*)lane
+                     encoder:(id<MTL4ComputeCommandEncoder>)encoder;
+@end
+
+@implementation AZM4ComputeEncoder {
+    Metal4::Lane::Impl* _lane;
+    id<MTL4ComputeCommandEncoder> _encoder;
+    NSString* _label;
+    bool _dispatched;
+    std::array<MTLGPUAddress, kBufferBinds> _bufferBase;
+}
+
+- (instancetype)initWithLane:(Metal4::Lane::Impl*)lane
+                     encoder:(id<MTL4ComputeCommandEncoder>)encoder {
+    if ((self = [super init])) {
+        _lane = lane;
+        _encoder = encoder;
+        _dispatched = false;
+        _bufferBase.fill(0);
+    }
+    return self;
+}
+
+- (void)doesNotRecognizeSelector:(SEL)selector {
+    LOG_CRITICAL(Render, "Metal 4: the compute adapter has no {}",
+                 NSStringFromSelector(selector).UTF8String);
+    [super doesNotRecognizeSelector:selector];
+}
+
+- (id<MTLDevice>)device {
+    return _lane->device;
+}
+
+- (NSString*)label {
+    return _label;
+}
+
+- (void)setLabel:(NSString*)label {
+    _label = [label copy];
+    _encoder.label = label;
+}
+
+- (void)endEncoding {
+    [_encoder endEncoding];
+    _encoder = nil;
+}
+
+- (void)pushDebugGroup:(NSString*)string {
+    [_encoder pushDebugGroup:string];
+}
+
+- (void)popDebugGroup {
+    [_encoder popDebugGroup];
+}
+
+- (void)insertDebugSignpost:(NSString*)string {
+    [_encoder insertDebugSignpost:string];
+}
+
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
+    _lane->UseObject(state);
+    [_encoder setComputePipelineState:state];
+}
+
+- (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
+    if (index >= kTextureBinds) {
+        return;
+    }
+    _lane->NoteWrite(_lane->TextureKey(texture));
+    [_lane->compute_table setTexture:_lane->TextureID(texture) atIndex:index];
+}
+
+- (void)setSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
+    if (index < kSamplerBinds) {
+        [_lane->compute_table setSamplerState:_lane->SamplerID(sampler) atIndex:index];
+    }
+}
+
+- (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (index >= kBufferBinds) {
+        return;
+    }
+    _lane->UseBuffer(buffer);
+    _lane->NoteWrite((__bridge const void*)buffer);
+    if (buffer != nil) {
+        _lane->buffer_copied = true; // A shader may write it; vertex work after waits for it
+    }
+    _bufferBase[index] = buffer != nil ? buffer.gpuAddress : 0;
+    [_lane->compute_table setAddress:buffer != nil ? buffer.gpuAddress + offset : 0
+                             atIndex:index];
+}
+
+- (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (index < kBufferBinds && _bufferBase[index] != 0) {
+        [_lane->compute_table setAddress:_bufferBase[index] + offset atIndex:index];
+    }
+}
+
+- (void)setBytes:(const void*)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (index >= kBufferBinds) {
+        return;
+    }
+    _bufferBase[index] = 0;
+    [_lane->compute_table setAddress:_lane->Upload(bytes, length) atIndex:index];
+}
+
+- (void)order {
+    if (_dispatched) {
+        [_encoder barrierAfterEncoderStages:kCopyWork
+                        beforeEncoderStages:kCopyWork
+                          visibilityOptions:MTL4VisibilityOptionDevice];
+    }
+    _dispatched = true;
+}
+
+- (void)dispatchThreadgroups:(MTLSize)groups threadsPerThreadgroup:(MTLSize)threads {
+    [self order];
+    [_encoder dispatchThreadgroups:groups threadsPerThreadgroup:threads];
+}
+
+- (void)dispatchThreads:(MTLSize)grid threadsPerThreadgroup:(MTLSize)threads {
+    [self order];
+    [_encoder dispatchThreads:grid threadsPerThreadgroup:threads];
+}
+
+@end
+
+/// What a completion handler added through the command buffer adapter gets as its command
+/// buffer: the work is done (Metal 4 reports GPU times per submit, not per handler).
+@interface AZM4Finished : NSObject
+@end
+
+@implementation AZM4Finished
+- (MTLCommandBufferStatus)status {
+    return MTLCommandBufferStatusCompleted;
+}
+- (NSError*)error {
+    return nil;
+}
+- (CFTimeInterval)GPUStartTime {
+    return 0.0;
+}
+- (CFTimeInterval)GPUEndTime {
+    return 0.0;
+}
+- (NSString*)label {
+    return @"Metal 4 lane";
+}
+@end
+
+/// Takes the classic command buffer calls the renderer makes on Scheduler::CommandBuffer() and
+/// records them in the lane (see Lane::CommandBufferAdapter).
+@interface AZM4CommandBufferAdapter : NSObject
+- (instancetype)initWithLane:(Metal4::Lane*)lane device:(id<MTLDevice>)device;
+@end
+
+@implementation AZM4CommandBufferAdapter {
+    Metal4::Lane* _lane;
+    id<MTLDevice> _device;
+    NSString* _label;
+}
+
+- (instancetype)initWithLane:(Metal4::Lane*)lane device:(id<MTLDevice>)device {
+    if ((self = [super init])) {
+        _lane = lane;
+        _device = device;
+    }
+    return self;
+}
+
+- (void)doesNotRecognizeSelector:(SEL)selector {
+    LOG_CRITICAL(Render, "Metal 4: the command buffer adapter has no {}",
+                 NSStringFromSelector(selector).UTF8String);
+    [super doesNotRecognizeSelector:selector];
+}
+
+- (id<MTLDevice>)device {
+    return _device;
+}
+
+- (NSString*)label {
+    return _label;
+}
+
+- (void)setLabel:(NSString*)label {
+    _label = [label copy];
+}
+
+- (void)pushDebugGroup:(NSString*)string {
+}
+
+- (void)popDebugGroup {
+}
+
+- (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:
+    (MTLRenderPassDescriptor*)descriptor {
+    return _lane->OpenRenderEncoder(descriptor);
+}
+
+- (id<MTLComputeCommandEncoder>)computeCommandEncoder {
+    return _lane->OpenComputeEncoder();
+}
+
+- (id<MTLBlitCommandEncoder>)blitCommandEncoder {
+    return _lane->OpenBlitEncoder();
+}
+
+- (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
+    _lane->SignalEvent(event, value);
+}
+
+- (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value {
+    _lane->WaitForEvent(event, value);
+}
+
+- (void)addCompletedHandler:(MTLCommandBufferHandler)handler {
+    _lane->AddCompletedHandler(handler);
+}
+
+@end
+
 namespace Metal4 {
 
 Lane::Lane(id<MTLDevice> device) : impl{std::make_unique<Impl>()} {
@@ -932,6 +1186,13 @@ Lane::Lane(id<MTLDevice> device) : impl{std::make_unique<Impl>()} {
     impl->vertex_table = [device newArgumentTableWithDescriptor:table_desc error:&error];
     table_desc.label = @"Metal 4 fragment bindings";
     impl->fragment_table = [device newArgumentTableWithDescriptor:table_desc error:&error];
+    table_desc.label = @"Metal 4 compute bindings";
+    impl->compute_table = [device newArgumentTableWithDescriptor:table_desc error:&error];
+    impl->effect_fence = [device newFence];
+    impl->effect_fence.label = @"Metal 4 effect inputs ready";
+    impl->listener = [[MTLSharedEventListener alloc] init];
+    impl->pending_handlers = [NSMutableArray array];
+    impl->resident_layers = [NSHashTable weakObjectsHashTable];
     if (impl->queue == nil || impl->vertex_table == nil || impl->fragment_table == nil) {
         LOG_CRITICAL(Render, "Metal 4: could not create the queue or the argument tables ({})",
                      error ? error.localizedDescription.UTF8String : "unknown error");
@@ -994,6 +1255,32 @@ id<MTLRenderCommandEncoder> Lane::OpenRenderEncoder(MTLRenderPassDescriptor* des
     pass.renderTargetArrayLength = descriptor.renderTargetArrayLength;
     pass.defaultRasterSampleCount = descriptor.defaultRasterSampleCount;
 
+    // A pass into a drawable given to UseDrawable: this command buffer waits for the display to
+    // be done with it, and the layer's residency set (its drawables) goes to the queue.
+    for (auto it = impl->drawables_to_wait.begin(); it != impl->drawables_to_wait.end();) {
+        id<CAMetalDrawable> drawable = (id<CAMetalDrawable>)*it;
+        bool drawn = false;
+        for (NSUInteger i = 0; i < 8 && !drawn; ++i) {
+            drawn = descriptor.colorAttachments[i].texture == drawable.texture;
+        }
+        if (!drawn) {
+            ++it;
+            continue;
+        }
+        slot.drawable_waits.push_back(*it);
+        CAMetalLayer* layer = drawable.layer;
+        SEL residency_set = NSSelectorFromString(@"residencySet");
+        if (layer != nil && ![impl->resident_layers containsObject:layer] &&
+            [layer respondsToSelector:residency_set]) {
+            id set = ((id(*)(id, SEL))objc_msgSend)(layer, residency_set);
+            if (set != nil) {
+                [impl->queue addResidencySet:(id<MTLResidencySet>)set];
+                [impl->resident_layers addObject:layer];
+            }
+        }
+        it = impl->drawables_to_wait.erase(it);
+    }
+
     id<MTL4RenderCommandEncoder> encoder =
         [slot.command_buffer renderCommandEncoderWithDescriptor:pass];
     // Nothing is tracked in Metal 4: the pass's fragment work waits for everything before it.
@@ -1018,6 +1305,154 @@ id<MTLBlitCommandEncoder> Lane::OpenBlitEncoder() {
     return (id<MTLBlitCommandEncoder>)(id)adapter;
 }
 
+void Lane::Impl::RunHandlersAt(u64 serial) {
+    if (pending_handlers.count == 0) {
+        return;
+    }
+    NSArray* handlers = [pending_handlers copy];
+    [pending_handlers removeAllObjects];
+    [done_event notifyListener:listener
+                       atValue:serial
+                         block:^(id<MTLSharedEvent>, uint64_t) {
+                           AZM4Finished* finished = [[AZM4Finished alloc] init];
+                           for (MTLCommandBufferHandler handler in handlers) {
+                               handler((id<MTLCommandBuffer>)(id)finished);
+                           }
+                         }];
+}
+
+void Lane::Impl::EffectBarrier() {
+    id<MTL4ComputeCommandEncoder> encoder = [current->command_buffer computeCommandEncoder];
+    encoder.label = @"Metal 4 effect inputs ready";
+    [encoder barrierAfterQueueStages:kAllWork
+                        beforeStages:kCopyWork
+                   visibilityOptions:MTL4VisibilityOptionDevice];
+    [encoder updateFence:effect_fence afterEncoderStages:kCopyWork];
+    [encoder endEncoding];
+    // Everything before is done for this and later dispatches and copies.
+    read_since.clear();
+    written_since.clear();
+}
+
+id<MTLComputeCommandEncoder> Lane::OpenComputeEncoder() {
+    Impl::Slot& slot = impl->Begin();
+    id<MTL4ComputeCommandEncoder> encoder = [slot.command_buffer computeCommandEncoder];
+    [encoder barrierAfterQueueStages:kAllWork
+                        beforeStages:kCopyWork
+                   visibilityOptions:MTL4VisibilityOptionDevice];
+    [encoder setArgumentTable:impl->compute_table];
+    // As after a copy's queue barrier: what came before is done for later dispatches and copies.
+    impl->read_since.clear();
+    impl->written_since.clear();
+    AZM4ComputeEncoder* adapter = [[AZM4ComputeEncoder alloc] initWithLane:impl.get()
+                                                                   encoder:encoder];
+    return (id<MTLComputeCommandEncoder>)(id)adapter;
+}
+
+id<MTLCommandBuffer> Lane::CommandBufferAdapter() {
+    if (impl->command_buffer_adapter == nil) {
+        impl->command_buffer_adapter =
+            [[AZM4CommandBufferAdapter alloc] initWithLane:this device:impl->device];
+    }
+    return (id<MTLCommandBuffer>)impl->command_buffer_adapter;
+}
+
+void Lane::SignalEvent(id<MTLEvent> event, u64 value) {
+    Submit();
+    [impl->queue signalEvent:event value:value];
+}
+
+void Lane::WaitForEvent(id<MTLEvent> event, u64 value) {
+    Submit();
+    [impl->queue waitForEvent:event value:value];
+}
+
+void Lane::AddCompletedHandler(MTLCommandBufferHandler handler) {
+    if (handler != nil) {
+        [impl->pending_handlers addObject:[handler copy]];
+    }
+}
+
+bool Lane::HasPendingHandlers() const {
+    return impl->pending_handlers.count != 0;
+}
+
+void Lane::UseDrawable(id<MTLDrawable> drawable) {
+    if (drawable != nil) {
+        impl->drawables_to_wait.push_back(drawable);
+    }
+}
+
+void Lane::SignalDrawable(id<MTLDrawable> drawable) {
+    // A drawable no pass drew into was never waited for: nothing to signal.
+    const auto waiting =
+        std::find(impl->drawables_to_wait.begin(), impl->drawables_to_wait.end(), drawable);
+    if (waiting != impl->drawables_to_wait.end()) {
+        impl->drawables_to_wait.erase(waiting);
+        return;
+    }
+    [impl->queue signalDrawable:drawable];
+}
+
+id Lane::Compiler() {
+    if (impl->compiler == nil) {
+        NSError* error = nil;
+        impl->compiler = [impl->device newCompilerWithDescriptor:[MTL4CompilerDescriptor new]
+                                                           error:&error];
+        if (impl->compiler == nil) {
+            LOG_ERROR(Render, "Metal 4: could not make a compiler for MetalFX ({})",
+                      error ? error.localizedDescription.UTF8String : "unknown error");
+        }
+    }
+    return impl->compiler;
+}
+
+id Lane::CommandBufferForEffect(id effect) {
+    Impl::Slot& slot = impl->Begin();
+    // The textures of MetalFX's effects (scalers and the frame interpolator) by their property
+    // names; the output ones are written.
+    static constexpr std::array<std::pair<const char*, bool>, 12> kTextures{{
+        {"colorTexture", false},
+        {"depthTexture", false},
+        {"motionTexture", false},
+        {"reactiveMaskTexture", false},
+        {"exposureTexture", false},
+        {"transparencyAndCompositionMaskTexture", false},
+        {"prevColorTexture", false},
+        {"uiTexture", false},
+        {"diffuseAlbedoTexture", false},
+        {"specularAlbedoTexture", false},
+        {"normalTexture", false},
+        {"outputTexture", true},
+    }};
+    std::vector<std::pair<const void*, bool>> keys;
+    for (const auto& [name, written] : kTextures) {
+        SEL getter = NSSelectorFromString(@(name));
+        if (![effect respondsToSelector:getter]) {
+            continue;
+        }
+        id<MTLTexture> texture = ((id(*)(id, SEL))objc_msgSend)(effect, getter);
+        if (texture == nil) {
+            continue;
+        }
+        impl->UseTexture(texture);
+        keys.emplace_back(impl->TextureKey(texture), written);
+    }
+    SEL set_fence = NSSelectorFromString(@"setFence:");
+    if ([effect respondsToSelector:set_fence]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(effect, set_fence, impl->effect_fence);
+    }
+    impl->EffectBarrier();
+    for (const auto& [key, written] : keys) {
+        if (written) {
+            impl->NoteWrite(key);
+        } else {
+            impl->NoteRead(key);
+        }
+    }
+    return slot.command_buffer;
+}
+
 bool Lane::HasWork() const {
     return impl->current != nullptr;
 }
@@ -1035,9 +1470,18 @@ u64 Lane::NextClassicToLaneValue() {
     return impl->pending_wait;
 }
 
-u64 Lane::Submit() {
+u64 Lane::Submit(bool presentation) {
     if (impl->current == nullptr) {
-        return 0;
+        if (impl->pending_handlers.count == 0) {
+            return 0;
+        }
+        // Nothing recorded, handlers to run: once everything submitted so far is done.
+        const u64 serial = ++impl->done_value;
+        [impl->queue signalEvent:impl->done_event value:serial];
+        impl->RunHandlersAt(serial);
+        const u64 handoff = ++impl->to_classic_value;
+        [impl->queue signalEvent:impl->to_classic value:handoff];
+        return handoff;
     }
     Impl::Slot& slot = *impl->current;
     impl->current = nullptr;
@@ -1077,6 +1521,9 @@ u64 Lane::Submit() {
         [impl->queue waitForEvent:impl->to_lane value:impl->pending_wait];
         impl->pending_wait = 0;
     }
+    for (id<MTLDrawable> drawable : slot.drawable_waits) {
+        [impl->queue waitForDrawable:drawable];
+    }
     MTL4CommitOptions* options = [MTL4CommitOptions new];
     [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
       if (feedback.error != nil) {
@@ -1092,6 +1539,9 @@ u64 Lane::Submit() {
           stats.gpu_ns.fetch_add(ns, std::memory_order_relaxed);
           stats.adapt_gpu_ns.fetch_add(ns, std::memory_order_relaxed);
           stats.lane_ns.fetch_add(ns, std::memory_order_relaxed);
+          if (presentation) {
+              stats.present_ns.fetch_add(ns, std::memory_order_relaxed);
+          }
           double known_end = stats.game_end.load(std::memory_order_relaxed);
           while (known_end < end &&
                  !stats.game_end.compare_exchange_weak(known_end, end, std::memory_order_relaxed)) {
@@ -1102,6 +1552,7 @@ u64 Lane::Submit() {
     [impl->queue commit:&buffer count:1 options:options];
     [impl->queue signalEvent:impl->done_event value:serial];
     slot.serial = serial;
+    impl->RunHandlersAt(serial);
 
     const u64 handoff = ++impl->to_classic_value;
     [impl->queue signalEvent:impl->to_classic value:handoff];

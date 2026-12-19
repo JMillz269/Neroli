@@ -6,17 +6,29 @@ to the classic Metal renderer when Metal 4 is not available.
 
 ## What runs on Metal 4 (the lane)
 
-With the toggle on, the Metal renderer's scheduler creates a `Metal4::Lane` (`m4_lane.h/.mm`):
+With the toggle on, the Metal renderer's scheduler creates a `Metal4::Lane` (`m4_lane.h/.mm`) and
+records everything on its Metal 4 queue:
 
-- **On the Metal 4 queue:** every pass and copy the scheduler opens itself (`BeginRendering`,
-  `BlitEncoder`, the clears): the game's draws, texture uploads, downloads and conversions.
-- **On the classic queue:** everything recorded directly into `Scheduler::CommandBuffer()`, which is
-  presentation, MetalFX upscaling and TAA, frame generation, game motion, and any pass into a
-  drawable.
+- **Passes and copies:** the scheduler's own passes, copies and clears (the game's draws,
+  uploads, downloads, conversions).
+- **The command buffer adapter:** everything the renderer records into
+  `Scheduler::CommandBuffer()`. That includes render and compute encoders (TAA's motion and
+  sharpening, frame generation's depth), event signals and waits, and completion handlers (a
+  shared-event listener runs them once the work before them is done).
+- **MetalFX:** the screens' spatial upscaling and TAA use MetalFX's Metal 4 effects
+  (`newSpatialScalerWithDevice:compiler:`, `newTemporalScalerWithDevice:compiler:`), encoded
+  into the lane's command buffer through `Scheduler::Metal4CommandBufferForEffect`. Before an
+  effect, all its textures go into the residency set (the Metal 4 effects write nothing when they
+  are not resident), and a pass waits for all earlier work and updates the effect's fence.
+- **Presentation:** the pass into a drawable waits for the display to be done with it
+  (`waitForDrawable:`, set up by `Scheduler::UseDrawable`). After the submit the queue signals
+  the drawable, and it is presented directly (`present`, `presentAtTime:` for pacing). The
+  layer's residency set goes to the queue.
 
-The two queues are ordered with two shared events, one for each direction. Every tick still ends
-with a classic command buffer that waits for the lane, so ticks, `Wait`, readbacks and the stream
-buffers work as before.
+Every tick ends on the lane, so waits and readbacks wait on its completion event. Frame
+generation (`fx_queue`, the frame interpolator) and the display pacer still commit to classic
+queues. Events order them with the lane, and a work-free marker command buffer on the classic
+queue waits for each tick, so what they commit there comes after it, as before.
 
 The scheduler's encoders are adapters (`AZM4RenderEncoder`, `AZM4BlitEncoder`) that take the
 classic encoder calls and record them the Metal 4 way:
@@ -43,5 +55,5 @@ before the app stops. Add that call to the adapter.
   them needs a pass's texture reads before its first draw.
 - **Pipelines:** these are still built with the classic API. `MTL4Compiler` would move shader
   compiles off the render thread.
-- **The rest of the frame:** presentation, MetalFX and frame generation would need the Metal 4
-  MetalFX classes.
+- **Frame generation:** its queue, the frame interpolator and the display pacer's queue would need
+  the Metal 4 frame interpolator. That is stage 2.

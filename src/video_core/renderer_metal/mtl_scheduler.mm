@@ -616,7 +616,8 @@ void SetPacingBuffer(int milliseconds) {
 Scheduler::Scheduler(const Instance& instance) : queue{instance.GetCommandQueue()} {
     if (Metal4::LaneRequested()) {
         m4_lane = std::make_unique<Metal4::Lane>(queue.device);
-        LOG_INFO(Render, "Metal 4: game passes and copies are recorded on a Metal 4 queue");
+        LOG_INFO(Render, "Metal 4: the renderer records on a Metal 4 queue (passes, copies, "
+                         "MetalFX, presentation)");
     }
 }
 
@@ -629,48 +630,40 @@ id<MTLCommandBuffer> Scheduler::CommandBuffer() {
     if (m4_lane == nullptr) {
         return ClassicCommandBuffer();
     }
-    if (m4_lane->HasWork()) {
-        HandLaneToClassic();
-    }
-    // Whoever asked records classic commands next; Metal 4 work after them waits for them.
-    classic_since_handoff = true;
-    return ClassicBufferAfterLane();
-}
-
-id<MTLCommandBuffer> Scheduler::ClassicBufferAfterLane() {
-    id<MTLCommandBuffer> buffer = ClassicCommandBuffer();
-    if (classic_must_wait != 0) {
-        [buffer encodeWaitForEvent:m4_lane->LaneToClassicEvent() value:classic_must_wait];
-        classic_must_wait = 0;
-    }
-    return buffer;
-}
-
-void Scheduler::HandLaneToClassic() {
+    // With Metal 4 everything is recorded in the lane: what the caller records goes after the
+    // scheduler's own pass, which ends here.
     if (render_encoder != nil || blit_encoder != nil) {
-        end_reason = "a classic command (Metal 4 hand-off)";
+        end_reason = "a command on the command buffer";
         EndPass();
         end_reason = nullptr;
     }
-    const u64 value = m4_lane->Submit();
-    if (value != 0) {
-        // Later than any value still to wait for: one wait covers both.
-        classic_must_wait = 0;
-        [ClassicCommandBuffer() encodeWaitForEvent:m4_lane->LaneToClassicEvent() value:value];
+    return m4_lane->CommandBufferAdapter();
+}
+
+void Scheduler::UseDrawable(id<CAMetalDrawable> drawable) {
+    if (m4_lane != nullptr) {
+        m4_lane->UseDrawable(drawable);
     }
 }
 
-void Scheduler::HandClassicToLane() {
-    if (classic_since_handoff && command_buffer != nil) {
-        const u64 value = m4_lane->NextClassicToLaneValue();
-        [command_buffer encodeSignalEvent:m4_lane->ClassicToLaneEvent() value:value];
+id Scheduler::Metal4CommandBufferForEffect(id effect) {
+    if (m4_lane == nullptr) {
+        return nil;
     }
-    classic_since_handoff = false;
+    if (render_encoder != nil || blit_encoder != nil) {
+        end_reason = "a MetalFX effect";
+        EndPass();
+        end_reason = nullptr;
+    }
+    return m4_lane->CommandBufferForEffect(effect);
+}
+
+id Scheduler::Metal4Compiler() {
+    return m4_lane != nullptr ? m4_lane->Compiler() : nil;
 }
 
 id<MTLRenderCommandEncoder> Scheduler::OpenRenderEncoder(MTLRenderPassDescriptor* descriptor) {
-    if (m4_lane != nullptr && Metal4::Lane::CanRender(descriptor)) {
-        HandClassicToLane();
+    if (m4_lane != nullptr) {
         return m4_lane->OpenRenderEncoder(descriptor);
     }
     return [CommandBuffer() renderCommandEncoderWithDescriptor:descriptor];
@@ -678,7 +671,6 @@ id<MTLRenderCommandEncoder> Scheduler::OpenRenderEncoder(MTLRenderPassDescriptor
 
 id<MTLBlitCommandEncoder> Scheduler::OpenBlitEncoder() {
     if (m4_lane != nullptr) {
-        HandClassicToLane();
         return m4_lane->OpenBlitEncoder();
     }
     return [CommandBuffer() blitCommandEncoder];
@@ -739,6 +731,9 @@ id<MTLCommandBuffer> Scheduler::ClassicCommandBuffer() {
 }
 
 void Scheduler::NoteWaitForInterpolation() {
+    if (m4_lane != nullptr) {
+        return; // Only for the classic command buffer's GPU time
+    }
     CommandBuffer();
     command_buffer_waits->store(true, std::memory_order_relaxed);
 }
@@ -1651,31 +1646,52 @@ void Scheduler::Flush() {
     EndPass();
     end_reason = nullptr;
     FlushPendingClears();
-    if (m4_lane != nullptr && m4_lane->HasWork()) {
-        if (command_buffer == nil && pending_drawables.empty() && debug_group_depth == 0) {
-            // Only Metal 4 work in this tick (a readback in the middle of a frame): the tick ends
-            // on the Metal 4 queue and waiting for it waits for the lane, without a classic
-            // command buffer in between. The next classic command buffer waits for it.
-            classic_must_wait = m4_lane->Submit();
-            lane_ticks.emplace_back(current_tick, m4_lane->LastSerial());
-            classic_since_handoff = false;
-            current_tick++;
-            PruneInFlight();
+    const bool metal4 = m4_lane != nullptr;
+    id<MTLCommandBuffer> buffer = nil;
+    if (metal4) {
+        if (!m4_lane->HasWork() && pending_drawables.empty() && !m4_lane->HasPendingHandlers()) {
             return;
         }
-        // The tick ends with a classic command buffer that waits for the Metal 4 work: its
-        // completion is what marks the tick done (gpu_tick, in_flight).
-        CommandBuffer();
+        // The tick ends on the Metal 4 queue: waiting for it waits for the lane.
+        const u64 handoff = m4_lane->Submit(current_tick == presentation_tick);
+        lane_ticks.emplace_back(current_tick, m4_lane->LastSerial());
+        for (const PendingDrawable& pending : pending_drawables) {
+            m4_lane->SignalDrawable(pending.drawable);
+        }
+        if (handoff != 0) {
+            // What is committed to the classic queue directly (frame generation's presentation,
+            // the display pacer) comes after this tick, as when the scheduler used that queue.
+            // No work: the classic queue only waits for the lane, the lane never for it.
+            id<MTLCommandBuffer> marker = [queue commandBuffer];
+            marker.label = @"after the Metal 4 queue";
+            [marker encodeWaitForEvent:m4_lane->LaneToClassicEvent() value:handoff];
+            [marker commit];
+        }
+    } else {
+        if (command_buffer == nil && pending_drawables.empty()) {
+            return;
+        }
+        buffer = CommandBuffer();
+        while (debug_group_depth > 0) {
+            [buffer popDebugGroup];
+            debug_group_depth--;
+        }
     }
-    if (command_buffer == nil && pending_drawables.empty()) {
-        return;
-    }
-
-    id<MTLCommandBuffer> buffer = CommandBuffer();
-    while (debug_group_depth > 0) {
-        [buffer popDebugGroup];
-        debug_group_depth--;
-    }
+    // Presents a drawable (at a time, when given): with Metal 4 the drawable itself, after the
+    // queue signalled it; else through the command buffer.
+    const auto present = [&](id<CAMetalDrawable> drawable, double at) {
+        if (metal4) {
+            if (at > 0.0) {
+                [drawable presentAtTime:at];
+            } else {
+                [drawable present];
+            }
+        } else if (at > 0.0) {
+            [buffer presentDrawable:drawable atTime:at];
+        } else {
+            [buffer presentDrawable:drawable];
+        }
+    };
     // The time a frame lasts at the current speed limit. No pacing when there is none (fast
     // forward, unlimited speed), where holding frames back would only slow things down.
     const double limit = Settings::GetFrameLimit();
@@ -1718,33 +1734,32 @@ void Scheduler::Flush() {
             }
             pace_last_target = target;
             const double asked = target;
-            [buffer presentDrawable:pending.drawable atTime:target];
             [pending.drawable addPresentedHandler:^(id<MTLDrawable> presented) {
               if (presented.presentedTime > 0.0) {
                   RecordPaceSlack(presented.presentedTime - asked);
               }
             }];
-        } else {
-            [buffer presentDrawable:pending.drawable];
+            if (pending.measure) {
+                [pending.drawable addPresentedHandler:^(id<MTLDrawable> presented) {
+                  RecordPresentedTime(presented.presentedTime);
+                }];
+            }
+            present(pending.drawable, target);
+            continue;
         }
         if (pending.measure) {
             [pending.drawable addPresentedHandler:^(id<MTLDrawable> presented) {
               RecordPresentedTime(presented.presentedTime);
             }];
         }
+        present(pending.drawable, 0.0);
     }
     pending_drawables.clear();
-    if (m4_lane != nullptr) {
-        // The next tick's Metal 4 work comes after this one (the presentation reads the textures
-        // the next frame draws into); one queue orders it by itself in the Metal renderer.
-        [buffer encodeSignalEvent:m4_lane->ClassicToLaneEvent()
-                            value:m4_lane->NextClassicToLaneValue()];
+    if (!metal4) {
+        [buffer commit];
+        in_flight.emplace_back(current_tick, buffer);
+        command_buffer = nil;
     }
-    [buffer commit];
-
-    in_flight.emplace_back(current_tick, buffer);
-    command_buffer = nil;
-    classic_since_handoff = false;
     current_tick++;
     PruneInFlight();
 }

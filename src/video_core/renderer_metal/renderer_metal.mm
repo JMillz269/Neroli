@@ -539,6 +539,10 @@ private:
     };
     struct UpscaleSlot {
         id<MTLFXSpatialScaler> scaler = nil;
+        /// With Metal 4 (the screens' upscaling only): MetalFX's Metal 4 spatial scaler
+        /// (MTL4FXSpatialScaler), encoded into the Metal 4 queue's command buffer. `scaler` still
+        /// gives the texture usage it needs.
+        id scaler4 = nil;
         id<MTLTexture> input = nil;
         id<MTLTexture> output = nil;
         u32 in_width{}, in_height{}, out_width{}, out_height{};
@@ -549,7 +553,7 @@ private:
 
     bool UpscalingActive();
     void PrepareUpscaling(const Layout::FramebufferLayout& layout);
-    bool EnsureUpscaleSlot(UpscaleSlot& slot, const UpscaleJob& job);
+    bool EnsureUpscaleSlot(UpscaleSlot& slot, const UpscaleJob& job, bool metal4 = false);
     void DrawUpscaled(id<MTLRenderCommandEncoder> encoder, const UpscaleJob& job, float x,
                       float y, float w, float h);
     UpscaleJob MakeUpscaleJob(u32 screen_id, float w, float h,
@@ -1387,7 +1391,7 @@ bool RendererMetal::UpscalingActive() {
     return metalfx_support == 1;
 }
 
-bool RendererMetal::EnsureUpscaleSlot(UpscaleSlot& slot, const UpscaleJob& job) {
+bool RendererMetal::EnsureUpscaleSlot(UpscaleSlot& slot, const UpscaleJob& job, bool metal4) {
     if (slot.in_width == job.in_width && slot.in_height == job.in_height &&
         slot.out_width == job.out_width && slot.out_height == job.out_height) {
         return !slot.failed;
@@ -1415,6 +1419,18 @@ bool RendererMetal::EnsureUpscaleSlot(UpscaleSlot& slot, const UpscaleJob& job) 
                         job.in_width, job.in_height, job.out_width, job.out_height);
             return false;
         }
+        id scaler4 = nil;
+        SEL make4 = NSSelectorFromString(@"newSpatialScalerWithDevice:compiler:");
+        id compiler = metal4 ? scheduler.Metal4Compiler() : nil;
+        if (compiler != nil && [desc respondsToSelector:make4]) {
+            scaler4 = ((id(*)(id, SEL, id, id))objc_msgSend)(desc, make4, device, compiler);
+        }
+        if (metal4 && scaler4 == nil) {
+            LOG_WARNING(Render, "MetalFX refused to scale {}x{} to {}x{} on Metal 4, drawing it "
+                                "unscaled",
+                        job.in_width, job.in_height, job.out_width, job.out_height);
+            return false;
+        }
 
         MTLTextureDescriptor* in_desc =
             [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -1439,6 +1455,7 @@ bool RendererMetal::EnsureUpscaleSlot(UpscaleSlot& slot, const UpscaleJob& job) 
         SetLabel(input, "MetalFX input");
         SetLabel(output, "MetalFX output");
         slot.scaler = scaler;
+        slot.scaler4 = scaler4;
         slot.input = input;
         slot.output = output;
         slot.failed = false;
@@ -1467,7 +1484,7 @@ void RendererMetal::PrepareUpscaling(const Layout::FramebufferLayout& layout) {
     bool any = false;
     for (std::size_t i = 0; i < upscale_jobs.size(); i++) {
         UpscaleJob& job = upscale_jobs[i];
-        if (!job.eligible || !EnsureUpscaleSlot(upscale_slots[i], job)) {
+        if (!job.eligible || !EnsureUpscaleSlot(upscale_slots[i], job, scheduler.UsesMetal4())) {
             continue;
         }
         UpscaleSlot& slot = upscale_slots[i];
@@ -1508,7 +1525,20 @@ void RendererMetal::PrepareUpscaling(const Layout::FramebufferLayout& layout) {
         DrawQuad(encoder, vertices, screen_infos[job.screen_id].texture, uniforms);
         scheduler.EndEncoding();
 
-        if (@available(iOS 16.0, macOS 13.0, *)) {
+        if (slot.scaler4 != nil) {
+            // Metal 4: the same settings on the Metal 4 scaler, encoded into the lane's command
+            // buffer (its textures resident, the input pass done before it).
+            [slot.scaler4 setValue:slot.input forKey:@"colorTexture"];
+            [slot.scaler4 setValue:slot.output forKey:@"outputTexture"];
+            [slot.scaler4 setValue:@(job.in_width) forKey:@"inputContentWidth"];
+            [slot.scaler4 setValue:@(job.in_height) forKey:@"inputContentHeight"];
+            id buffer = scheduler.Metal4CommandBufferForEffect(slot.scaler4);
+            ((void (*)(id, SEL, id))objc_msgSend)(
+                slot.scaler4, NSSelectorFromString(@"encodeToCommandBuffer:"), buffer);
+            slot.has_output = true;
+            job.ready = true;
+            any = true;
+        } else if (@available(iOS 16.0, macOS 13.0, *)) {
             slot.scaler.colorTexture = slot.input;
             slot.scaler.outputTexture = slot.output;
             slot.scaler.inputContentWidth = job.in_width;
@@ -1753,6 +1783,8 @@ void RendererMetal::RenderToLayer(CAMetalLayer* target, const Layout::Framebuffe
     if (drawable == nil) {
         return;
     }
+    // With Metal 4 the pass into it waits until the display is done with it.
+    scheduler.UseDrawable(drawable);
 
     // Submit the rendering of the game so the presentation (upscaling and drawing the screens)
     // gets a command buffer of its own, whose GPU time is reported separately.
@@ -3440,6 +3472,14 @@ bool RendererMetal::CreateTemporalAA(id<MTLTexture> color, u32 out_width, u32 ou
             SetFX(descriptor, @"reactiveMaskTextureFormat",
                   PixelFormatNumber(MTLPixelFormatR8Unorm));
         }
+        // With Metal 4 MetalFX's Metal 4 temporal scaler, encoded into the lane's command buffer.
+        if (id compiler = scheduler.Metal4Compiler()) {
+            SEL make4 = NSSelectorFromString(@"newTemporalScalerWithDevice:compiler:");
+            if (![descriptor respondsToSelector:make4]) {
+                return id{nil};
+            }
+            return ((id(*)(id, SEL, id, id))objc_msgSend)(descriptor, make4, device, compiler);
+        }
         return NewFX(descriptor, @"newTemporalScalerWithDevice:", device);
     };
     // With the 2D mask as the reactive mask where the system has one (text and HUDs take no
@@ -3739,7 +3779,10 @@ void RendererMetal::ApplyTemporalAA() {
         taa_failed = true;
         return;
     }
-    ((void (*)(id, SEL, id))objc_msgSend)(taa_scaler, encode, buffer);
+    // Metal 4: into the lane's command buffer, its textures resident, the motion pass done first.
+    id encode_into =
+        scheduler.UsesMetal4() ? scheduler.Metal4CommandBufferForEffect(taa_scaler) : buffer;
+    ((void (*)(id, SEL, id))objc_msgSend)(taa_scaler, encode, encode_into);
     taa_reset = false;
     if (sharpen) {
         MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];

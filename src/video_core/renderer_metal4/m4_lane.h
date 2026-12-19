@@ -52,6 +52,44 @@ public:
     /// Opens a copy encoder in the lane. The previous encoder must have been ended.
     id<MTLBlitCommandEncoder> OpenBlitEncoder();
 
+    /// Opens a compute encoder in the lane (dispatches wait for everything before them).
+    id<MTLComputeCommandEncoder> OpenComputeEncoder();
+
+    // Presentation on Metal 4: everything the renderer records into Scheduler::CommandBuffer()
+    // goes into the lane too, through CommandBufferAdapter().
+
+    /// An object taking the classic command buffer calls the renderer makes on
+    /// Scheduler::CommandBuffer() (encoders, events, completion handlers) and recording them in
+    /// the lane. The scheduler ends its own encoders before handing it out.
+    id<MTLCommandBuffer> CommandBufferAdapter();
+
+    /// After the work recorded so far: `event` takes `value` (submits what was recorded).
+    void SignalEvent(id<MTLEvent> event, u64 value);
+
+    /// Before the work recorded from now on: waits for `event` to reach `value`.
+    void WaitForEvent(id<MTLEvent> event, u64 value);
+
+    /// Runs `handler` once all the work recorded so far is done on the GPU.
+    void AddCompletedHandler(MTLCommandBufferHandler handler);
+
+    /// The drawable a pass will draw into: the command buffer with the first pass into its
+    /// texture waits until the display is done with it, and SignalDrawable follows the submit.
+    void UseDrawable(id<MTLDrawable> drawable);
+
+    /// After the submit that drew into `drawable`: the drawable can be presented.
+    void SignalDrawable(id<MTLDrawable> drawable);
+
+    /// The Metal 4 command buffer being recorded (an id<MTL4CommandBuffer>), for MetalFX's
+    /// Metal 4 effects: `effect`'s textures are made resident first (MetalFX's Metal 4 effects
+    /// write nothing when they are not), and the effect waits for all work before it.
+    id CommandBufferForEffect(id effect);
+
+    /// The MTL4Compiler MetalFX's Metal 4 effects are made with.
+    id Compiler();
+
+    /// Whether completion handlers wait for a submit (Flush submits even without work then).
+    bool HasPendingHandlers() const;
+
     /// Whether commands were recorded since the last submit.
     bool HasWork() const;
 
@@ -70,7 +108,7 @@ public:
      * once that work is done on the GPU (the classic queue waits for it). Returns 0 when nothing
      * was recorded.
      */
-    u64 Submit();
+    u64 Submit(bool presentation = false);
 
     /// The serial of the last submit (see IsDone, WaitFor).
     u64 LastSerial() const;
