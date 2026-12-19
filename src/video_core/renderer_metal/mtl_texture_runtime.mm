@@ -1368,7 +1368,7 @@ void Surface::Download(const VideoCore::BufferTextureCopy& download,
         }
         auto& entry = readbacks[async_key];
         // Only an area the game reads every frame (or close to it) gets the previous frame's
-        // result. One read now and then (a snapshot for a transition: Pokemon Sun copied an
+        // result. One read now and then (a snapshot for a transition: Pokemon Y copied an
         // area again 68 s later and showed the old image) waits for the current contents: the
         // last result could be any age.
         const auto now = std::chrono::steady_clock::now();
