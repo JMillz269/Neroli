@@ -104,7 +104,7 @@ struct Lane::Impl {
     id<MTLFence> effect_fence = nil;
     /// Completion handlers waiting for the next submit (see Lane::AddCompletedHandler).
     NSMutableArray* pending_handlers = nil;
-    id<MTLSharedEventListener> listener = nil;
+    MTLSharedEventListener* listener = nil;
     /// Drawables given to UseDrawable that no pass drew into yet.
     std::vector<id<MTLDrawable>> drawables_to_wait;
     /// Layers whose residency set (their drawables' textures) the queue has.
