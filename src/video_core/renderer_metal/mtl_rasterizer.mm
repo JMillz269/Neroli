@@ -1137,6 +1137,9 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
                                : -1.0f;
                 };
                 const f32 same = matched ? distance_to(before->second) : -1.0f;
+                if (same >= 0.0f && motion_unique_distances.size() < 8192) {
+                    motion_unique_distances.push_back(same);
+                }
                 // Only when the draw in its own place is much further off than the camera moved
                 // (16 times the squared distance: 4 times as far). Running or turning, every
                 // draw is that much further from the frame before, and another of its kind
@@ -1188,7 +1191,7 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
             (matched ? hw_motion_matched : hw_motion_unmatched)++;
             // The camera's motion: draws that cannot have taken another's positions.
             if (matched && only_one && before->second.uniforms < hw_uniforms_before.size() &&
-                motion_unique_distances.size() < 4096) {
+                motion_unique_distances.size() < 8192) {
                 motion_unique_distances.push_back(
                     UniformDistance(uniforms_now, hw_uniforms_before[before->second.uniforms]));
             }
@@ -2496,8 +2499,11 @@ void RasterizerMetal::EndMotionFrame() {
         }
     }
     if (!motion_unique_distances.empty()) {
+        // Three quarters of the way up, not the middle: the camera follows the character, whose
+        // many draws (and what they carry) hardly move between frames. The middle read the
+        // camera as still while the town around turned, and 20000 shifts of 10 s still passed.
         auto middle = motion_unique_distances.begin() +
-                      static_cast<std::ptrdiff_t>(motion_unique_distances.size() / 2);
+                      static_cast<std::ptrdiff_t>(motion_unique_distances.size() * 3 / 4);
         std::nth_element(motion_unique_distances.begin(), middle, motion_unique_distances.end());
         motion_camera_distance = *middle;
     } else {

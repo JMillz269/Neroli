@@ -390,8 +390,10 @@ private:
     /// How many places before or after its own a draw of a mesh drawn several times may take
     /// the positions of (when some of its kind were left out).
     static constexpr s64 MOTION_SHIFT_RANGE = 4;
-    /// How far (UniformDistance) the draws without others of their kind moved from the frame
-    /// before: the camera's own motion this frame (their median), and of the frame before, which
+    /// How far (UniformDistance) the draws moved from the frame before, each measured against the
+    /// draw in its own place (those without others of their kind, and those of meshes drawn
+    /// several times before any shift): the camera's own motion this frame (three quarters of the
+    /// way up), and of the frame before, which
     /// the draws of meshes drawn several times are measured against (shifting only for a draw
     /// much further from the one in its own place than that). -1 when there were none.
     std::vector<f32> motion_unique_distances;
