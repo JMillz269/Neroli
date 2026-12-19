@@ -1990,10 +1990,12 @@ void RasterizerMetal::NoteDrawFingerprint(id<MTLTexture> color, u64 data_hash, b
 
 id<MTLTexture> RasterizerMetal::MotionTextureFor(id<MTLTexture> color, bool& clear) {
     MotionTexture& entry = motion_textures[(__bridge void*)color];
-    // Four channels only when frame generation's depth reads the depth of layers from them.
-    const MTLPixelFormat format = GetQualityOptions().frame_generation_depth
-                                      ? MTLPixelFormatRGBA16Float
-                                      : MTLPixelFormatRG16Float;
+    // Four channels only when frame generation's depth reads the depth of layers from them, or
+    // temporal anti-aliasing the mark of see-through layers (rain, sparks) from the fourth.
+    const MTLPixelFormat format =
+        GetQualityOptions().frame_generation_depth || GetQualityOptions().temporal_aa
+            ? MTLPixelFormatRGBA16Float
+            : MTLPixelFormatRG16Float;
     if (entry.texture == nil || entry.texture.width != color.width ||
         entry.texture.height != color.height || entry.texture.pixelFormat != format) {
         MTLTextureDescriptor* desc =

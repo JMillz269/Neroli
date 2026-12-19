@@ -804,6 +804,8 @@ private:
     /// Draws a screen's game motion vectors into the motion input of MetalFX, and the per-pixel
     /// 2D mask into fx_overlay_mask.
     id<MTLRenderPipelineState> game_motion_pipeline = nil;
+    /// game_motion_pipeline for temporal anti-aliasing (taa_motion_layout_fs).
+    id<MTLRenderPipelineState> taa_motion_pipeline = nil;
     /// The real frame over a made one where the per-pixel 2D mask has text, menus or HUDs.
     id<MTLRenderPipelineState> made_overlay_pipeline = nil;
     /// How much of the real frame each pixel of a made one shows (R8, the masks' size), from the
@@ -1018,6 +1020,15 @@ void RendererMetal::CompilePresentPipelines() {
         if (motion_desc.fragmentFunction != nil) {
             game_motion_pipeline = [device newRenderPipelineStateWithDescriptor:motion_desc
                                                                           error:nil];
+        }
+        // Temporal anti-aliasing's: also the mark of see-through layers in its reactive mask.
+        motion_desc.fragmentFunction = [library newFunctionWithName:@"taa_motion_layout_fs"];
+        if (motion_desc.fragmentFunction != nil) {
+            taa_motion_pipeline = [device newRenderPipelineStateWithDescriptor:motion_desc
+                                                                         error:nil];
+        }
+        if (taa_motion_pipeline == nil) {
+            taa_motion_pipeline = game_motion_pipeline;
         }
     }
     {
@@ -3714,7 +3725,7 @@ void RendererMetal::ApplyTemporalAA() {
         const PresentUniforms uniforms = {
             .o_resolution = {width, height, 1.0f / width, 1.0f / height},
         };
-        [encoder setRenderPipelineState:game_motion_pipeline];
+        [encoder setRenderPipelineState:taa_motion_pipeline];
         [encoder setViewport:MTLViewport{0.0, 0.0, width, height, 0.0, 1.0}];
         [encoder setVertexBytes:vertices.data()
                          length:sizeof(ScreenRectVertex) * vertices.size()

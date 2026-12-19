@@ -740,11 +740,14 @@ void PipelineCache::BuildPipeline(Pipeline& pipeline) {
                     // A layer over the picture: the shader's w (0 or 1) says whether the pixel
                     // writes its motion or leaves the one behind it (MetalFSConfig::motion_output).
                     motion.blendingEnabled = YES;
+                    // Its alpha keeps the larger one: 1 + how much a see-through layer shows
+                    // is its mark for temporal anti-aliasing (the reactive mask), see the
+                    // generator's motion_output 3. Max ignores the factors.
                     motion.rgbBlendOperation = MTLBlendOperationAdd;
-                    motion.alphaBlendOperation = MTLBlendOperationAdd;
+                    motion.alphaBlendOperation = MTLBlendOperationMax;
                     motion.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
                     motion.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-                    motion.sourceAlphaBlendFactor = MTLBlendFactorZero;
+                    motion.sourceAlphaBlendFactor = MTLBlendFactorOne;
                     motion.destinationAlphaBlendFactor = MTLBlendFactorOne;
                 }
             }

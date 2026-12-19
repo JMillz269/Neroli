@@ -508,11 +508,9 @@ struct GameMotionOut {
     float mask [[color(1)]];
 };
 
-fragment GameMotionOut game_motion_layout_fs(PresentVOut in [[stage_in]],
-                                             texture2d<float> motion [[texture(0)]]) {
+static GameMotionOut game_motion_layout(PresentVOut in, texture2d<float> motion, float2 jx,
+                                        float2 jy) {
     constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);
-    const float2 jx = dfdx(in.tex_coord);
-    const float2 jy = dfdy(in.tex_coord);
     const float2 m = motion.sample(nearest_sampler, in.tex_coord).rg;
     GameMotionOut out;
     out.motion = float2(0.0f);
@@ -537,6 +535,25 @@ fragment GameMotionOut game_motion_layout_fs(PresentVOut in [[stage_in]],
     }
     out.motion =
         float2((duv.x * jy.y - jy.x * duv.y) / det, (jx.x * duv.y - duv.x * jx.y) / det);
+    return out;
+}
+
+fragment GameMotionOut game_motion_layout_fs(PresentVOut in [[stage_in]],
+                                             texture2d<float> motion [[texture(0)]]) {
+    return game_motion_layout(in, motion, dfdx(in.tex_coord), dfdy(in.tex_coord));
+}
+
+// The same for temporal anti-aliasing, whose reactive mask also takes the see-through layers
+// (rain, sparks, glows): their mark is the fourth channel, 1 + how much they show (the motion
+// of a layer, see the generator's motion_output 3). There the picture is taken from this frame
+// instead of moved along from the frames before.
+fragment GameMotionOut taa_motion_layout_fs(PresentVOut in [[stage_in]],
+                                            texture2d<float> motion [[texture(0)]]) {
+    constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);
+    GameMotionOut out = game_motion_layout(in, motion, dfdx(in.tex_coord), dfdy(in.tex_coord));
+    // Two channels (without temporal anti-aliasing's mark) read as an alpha of 1: no mark.
+    const float w = motion.sample(nearest_sampler, in.tex_coord).a;
+    out.mask = max(out.mask, clamp(w - 1.0f, 0.0f, 1.0f));
     return out;
 }
 

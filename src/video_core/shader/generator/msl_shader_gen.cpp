@@ -484,6 +484,11 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
                                    +FS_TEXTURE_LIGHTING_LUT);
             }
         }
+        if (metal.motion_output == 3) {
+            // The motion already under the layer: kept as it is where the layer marks itself for
+            // temporal anti-aliasing (see the see-through case below).
+            out += ",\n    float4 motion_dest [[color(1)]]";
+        }
         if (config.framebuffer.shadow_rendering) {
             // Raster order groups give us the same guarantees as fragment shader interlock.
             out += fmt::format(",\n    texture2d<uint, access::read_write> shadow_buffer "
@@ -570,6 +575,15 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
         // its depth (1 + depth: it writes none of its own into the depth buffer, and frame
         // generation took it for the wall behind it).
         result.motion = float4(motion_own, 1.0f + {}, 1.0f);
+    }} else if (motion_shown > 0.02f && abs(motion_dest.x) < 10000.0f) {{
+        // See-through (rain, sparks, glows, often written anew each frame): the motion of what is
+        // behind it stays, and w = 1 + how much it shows marks it for temporal anti-aliasing (its
+        // reactive mask: the picture there is taken from this frame, not moved from the ones
+        // before, which dragged old rain streaks along the walls behind them in Majora's Mask
+        // 3D). The attachment blends its rgb by w (motion_dest * w + motion_dest * (1 - w) is
+        // motion_dest) and keeps the larger w (MTLBlendOperationMax); frame generation reads
+        // only the motion. Not over the 2D mark (already marked; twice it is past a half's range).
+        result.motion = float4(motion_dest.rgb, 1.0f + min(motion_shown, 1.0f));
     }} else {{
         // See-through: the motion of what is behind it stays.
         result.motion = float4(0.0f);
