@@ -1179,6 +1179,9 @@ void RendererMetal::LoadFBToScreenInfo(const Pica::FramebufferConfig& framebuffe
         return;
     }
 
+    if (&screen_info == &screen_infos[0]) {
+        rasterizer.SetTopScreenAddresses(framebuffer.address_left1, framebuffer.address_left2);
+    }
     if (!rasterizer.AccelerateDisplay(framebuffer, framebuffer_addr, static_cast<u32>(pixel_stride),
                                       screen_info)) {
         // Keep presenting the previous texture of this screen.

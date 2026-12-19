@@ -266,14 +266,27 @@ public:
         return picture_frame;
     }
     /// The color buffer the top screen's 3D picture is drawn in (ScreenInfo::scene_color): with
-    /// temporal anti-aliasing only draws into it get the jitter. Keeps the last two (a game may
-    /// draw in two in turn).
+    /// temporal anti-aliasing only draws into it get the jitter. Keeps the last four: a game may
+    /// draw in two or three in turn (Majora's Mask 3D took three after some loads of Clock
+    /// Town, and with two kept the one drawn in was mostly the one forgotten).
     void SetJitterTarget(id<MTLTexture> color) {
-        if (color == nil || color == jitter_targets[0]) {
+        if (color == nil) {
             return;
         }
-        jitter_targets[1] = jitter_targets[0];
+        for (const auto& target : jitter_targets) {
+            if (target == color) {
+                return;
+            }
+        }
+        for (std::size_t i = jitter_targets.size() - 1; i > 0; --i) {
+            jitter_targets[i] = jitter_targets[i - 1];
+        }
         jitter_targets[0] = color;
+    }
+    /// The top screen's framebuffers (both of its double buffer): a picture copied into one is
+    /// the top screen's, its color buffer learned (SetJitterTarget) if not known yet.
+    void SetTopScreenAddresses(PAddr first, PAddr second) {
+        top_screen_addresses = {first, second};
     }
     void ClearJitterTargets() {
         jitter_targets = {};
@@ -427,7 +440,9 @@ private:
     u64 jitter_paste_picture = 0;
     bool jitter_others_logged = true;
     std::array<f32, 2> jitter_viewport{}; ///< JitterViewport
-    std::array<id<MTLTexture>, 2> jitter_targets{}; ///< SetJitterTarget
+    std::array<id<MTLTexture>, 4> jitter_targets{}; ///< SetJitterTarget
+    std::array<PAddr, 2> top_screen_addresses{}; ///< SetTopScreenAddresses
+    bool top_learned_logged = false;
     id<MTLTexture> jitter_exclude = nil;            ///< SetJitterExclude
     bool drew_jitter_target = false;                 ///< This frame drew into one of them
     u64 picture_frame = 0;                           ///< PictureFrame

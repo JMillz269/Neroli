@@ -2667,6 +2667,27 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
         for (const auto& target : jitter_targets) {
             top_picture |= target != nil && target == best->color;
         }
+        // Copied into the top screen's framebuffer from a color buffer not known yet: the top
+        // screen's picture all the same. Missed, its frames of motion ended only every fourth
+        // refresh (the motion of several frames, which temporal anti-aliasing smeared into
+        // speckles) and the jitter stood still, for as long as the game stayed in that area.
+        const PAddr output_address = config.GetPhysicalOutputAddress();
+        bool known = false;
+        for (const auto& target : jitter_targets) {
+            known |= target != nil;
+        }
+        if (!top_picture && known && output_address != 0 &&
+            (output_address == top_screen_addresses[0] ||
+             output_address == top_screen_addresses[1])) {
+            SetJitterTarget(best->color);
+            top_picture = true;
+            if (!top_learned_logged) {
+                top_learned_logged = true;
+                LOG_INFO(Render, "Temporal jitter: the top screen's picture came from a color "
+                                 "buffer not known yet ({}x{}, copied to {:#010x}); now known",
+                         best->color.width, best->color.height, output_address);
+            }
+        }
     }
     if (top_picture) {
         EndPicture();
