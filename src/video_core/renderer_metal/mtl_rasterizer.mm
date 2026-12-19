@@ -1137,7 +1137,19 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
                                : -1.0f;
                 };
                 const f32 same = matched ? distance_to(before->second) : -1.0f;
-                if (same > 0.0f) {
+                // Only when the draw in its own place is much further off than the camera moved
+                // (16 times the squared distance: 4 times as far). Running or turning, every
+                // draw is that much further from the frame before, and another of its kind
+                // often sits where this one was then: taking its positions gave the part of the
+                // picture almost no motion while the rest moved, and the made frames tore it
+                // into speckles (Majora's Mask 3D in Clock Town, 60000 such shifts in 10 s). A
+                // draw left out still shifts the ones after it by a whole object, much further.
+                const bool beyond_camera =
+                    motion_camera_distance < 0.0f || same > 16.0f * motion_camera_distance;
+                if (same > 0.0f && !beyond_camera) {
+                    hw_motion_shift_refused++;
+                }
+                if (same > 0.0f && beyond_camera) {
                     auto best = hw_motion_before.end();
                     f32 best_distance = 0.25f * same;
                     s64 best_step = 0;
@@ -1174,6 +1186,12 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
                 hw_motion_moved += matched ? 1 : 0;
             }
             (matched ? hw_motion_matched : hw_motion_unmatched)++;
+            // The camera's motion: draws that cannot have taken another's positions.
+            if (matched && only_one && before->second.uniforms < hw_uniforms_before.size() &&
+                motion_unique_distances.size() < 4096) {
+                motion_unique_distances.push_back(
+                    UniformDistance(uniforms_now, hw_uniforms_before[before->second.uniforms]));
+            }
             // Still: the same vertex data and uniforms as the draw of the frame before, so the
             // same positions (FrameStill).
             const bool same =
@@ -2477,6 +2495,15 @@ void RasterizerMetal::EndMotionFrame() {
                                layer_probe_results->covering.end());
         }
     }
+    if (!motion_unique_distances.empty()) {
+        auto middle = motion_unique_distances.begin() +
+                      static_cast<std::ptrdiff_t>(motion_unique_distances.size() / 2);
+        std::nth_element(motion_unique_distances.begin(), middle, motion_unique_distances.end());
+        motion_camera_distance = *middle;
+    } else {
+        motion_camera_distance = -1.0f;
+    }
+    motion_unique_distances.clear();
     std::swap(motion_before, motion_now);
     motion_now.clear();
     std::swap(hw_motion_before, hw_motion_now);
@@ -2521,10 +2548,12 @@ void RasterizerMetal::EndMotionFrame() {
                  "the frame before; {} layers over the picture with vertices written anew "
                  "kept the motion behind them, {} more were the only ones with their texture "
                  "and kept their own; {} draws took the positions of another one of their "
-                 "kind (some of their kind left out), {} of them from more than one place away",
+                 "kind (some of their kind left out), {} of them from more than one place "
+                 "away; {} kept their own place (within the camera's motion)",
                  hw_motion_matched, hw_motion_matched + hw_motion_unmatched, hw_motion_moved,
                  motion_count_changes, hw_motion_rewritten, hw_motion_textured,
-                 hw_motion_shifted, hw_motion_shifted_far);
+                 hw_motion_shifted, hw_motion_shifted_far, hw_motion_shift_refused);
+        hw_motion_shift_refused = 0;
         hw_motion_matched = hw_motion_unmatched = 0;
         hw_motion_shifted_far = 0;
         hw_motion_moved = 0;
