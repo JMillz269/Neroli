@@ -609,6 +609,8 @@ private:
     /// frames ahead the GPU always has the next frame queued and the CPU and GPU work overlap
     /// (30 FPS held, at one more frame of input latency). Kept until the game is closed.
     bool two_frames_ahead{};
+    /// Logged once: running two frames ahead because frame generation runs.
+    bool fg_ahead_logged{};
     std::chrono::steady_clock::time_point ahead_window{};
     u64 ahead_wait_ns{};
     u32 ahead_frames{};
@@ -5197,7 +5199,20 @@ void RendererMetal::RenderScreenshot() {
 
 void RendererMetal::WaitForPreviousFrame() {
     if (GetQualityOptions().wait_for_gpu) {
-        const u64 tick = two_frames_ahead ? older_frame_tick : previous_frame_tick;
+        // With frame generation running it is two frames ahead from the start: the first time
+        // iOS lowered the GPU's clock in Majora's Mask 3D, waiting for the previous frame held the
+        // game at 53-87% speed for the 3 s AdaptFramesAhead takes to notice. Frame generation
+        // already shows the frames a game frame later, so the one more frame ahead is barely felt.
+        // Only while it actually makes frames (not a 60 FPS game it leaves alone).
+        const bool fg_ahead =
+            fg_ready && GetQualityOptions().frame_generation != 0 &&
+            std::chrono::steady_clock::now() - fg_last_generated < std::chrono::milliseconds{500};
+        if (fg_ahead && !fg_ahead_logged) {
+            fg_ahead_logged = true;
+            LOG_INFO(Render, "Wait for GPU Each Frame: two frames ahead of the GPU while frame "
+                             "generation runs");
+        }
+        const u64 tick = (two_frames_ahead || fg_ahead) ? older_frame_tick : previous_frame_tick;
         if (tick != 0) {
             const auto start = std::chrono::steady_clock::now();
             scheduler.Wait(tick);
