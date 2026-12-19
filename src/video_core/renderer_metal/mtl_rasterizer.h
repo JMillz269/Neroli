@@ -422,6 +422,10 @@ private:
     std::array<f32, 2> temporal_jitter{};
     std::array<f32, 2> frame_jitter{}; ///< That of the last frame that drew the top screen's 3D
     bool jitter_paused = false;        ///< PauseJitter
+    /// 1 + the picture in which a draw into the top screen's buffer last pasted a rendered
+    /// picture (0: never): other color buffers get the jitter only shortly after.
+    u64 jitter_paste_picture = 0;
+    bool jitter_others_logged = true;
     std::array<f32, 2> jitter_viewport{}; ///< JitterViewport
     std::array<id<MTLTexture>, 2> jitter_targets{}; ///< SetJitterTarget
     id<MTLTexture> jitter_exclude = nil;            ///< SetJitterExclude

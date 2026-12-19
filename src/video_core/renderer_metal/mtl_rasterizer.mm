@@ -730,7 +730,25 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
             // anti-aliasing does not take out.
             const bool bottom_viewport = BottomScreenViewport();
             // 2D over the scene gets none: it is put back over the scaler's output as drawn.
-            jitter = (into_target || ((scene_now || scene_before) && !bottom)) &&
+            // Other color buffers only while the top screen's picture pastes rendered pictures
+            // (seen in the last 120 pictures): a buffer that never goes into it (Majora's Mask
+            // 3D's South Clock Town drew 600 draws a frame into others, none pasted) showed its
+            // jitter some other way, which temporal anti-aliasing cannot take out: the picture
+            // speckled there and nowhere else in the town.
+            if (into_target && samples_rendered) {
+                jitter_paste_picture = picture_frame + 1;
+            }
+            const bool others_pasted =
+                jitter_paste_picture != 0 && jitter_paste_picture + 120 > picture_frame;
+            if (others_pasted != jitter_others_logged) {
+                jitter_others_logged = others_pasted;
+                LOG_INFO(Render,
+                         "Temporal jitter: other color buffers {} (the top screen's picture {})",
+                         others_pasted ? "jittered again" : "left without it",
+                         others_pasted ? "pastes a rendered picture"
+                                       : "has pasted no rendered picture in 120 pictures");
+            }
+            jitter = (into_target || ((scene_now || scene_before) && !bottom && others_pasted)) &&
                      !bottom_viewport && !samples_jittered && !(overlay_draw && scene_now);
             // What goes into the top screen's picture, for the log (EndOverlayFrame).
             JitterStats& stats = into_target ? jitter_stats[0] : jitter_stats[1];
