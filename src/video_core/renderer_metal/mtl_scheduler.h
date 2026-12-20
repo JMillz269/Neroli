@@ -394,6 +394,10 @@ public:
     /// With Metal 4: the MTL4Compiler for MetalFX's Metal 4 effects. Nil without Metal 4.
     id Metal4Compiler();
 
+    /// With Metal 4: what is recorded until the next Flush is a made frame of frame generation,
+    /// whose GPU time is not the game's (Metal4::Lane::MarkFrameGeneration).
+    void MarkMetal4FrameGeneration();
+
 private:
     void PruneInFlight();
     /// The classic command buffer being recorded, made when there is none.

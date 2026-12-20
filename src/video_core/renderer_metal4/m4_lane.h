@@ -87,6 +87,11 @@ public:
     /// The MTL4Compiler MetalFX's Metal 4 effects are made with.
     id Compiler();
 
+    /// The command buffer being recorded is frame generation's (a made frame), not the game's:
+    /// its GPU time is not counted as the game's (frame generation measures it itself, from its
+    /// completion handler's GPU times).
+    void MarkFrameGeneration();
+
     /// Whether completion handlers wait for a submit (Flush submits even without work then).
     bool HasPendingHandlers() const;
 

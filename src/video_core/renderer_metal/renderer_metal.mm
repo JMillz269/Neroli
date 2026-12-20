@@ -739,6 +739,12 @@ private:
     // depend on the SDK's declarations.
     id fx_interpolator = nil;
     id fx_scaler = nil; ///< A temporal scaler at 1:1, only when the interpolator wants one
+    /// The interpolator (and fx_scaler) are MetalFX's Metal 4 effects, made with the Metal 4
+    /// renderer's MTL4Compiler: frame generation's passes go into the Metal 4 queue right after
+    /// the game's frame (a submit of their own, no events between two queues), not fx_queue.
+    bool fx_metal4 = false;
+    /// The system made no Metal 4 interpolator: the classic one on fx_queue from then on.
+    bool fx_metal4_refused = false;
     std::array<id<MTLTexture>, 2> fx_scaled{};
     id<MTLTexture> fx_depth = nil;
     /// Temporal anti-aliasing of the top screen (QualityOptions::temporal_aa): a MetalFX temporal
@@ -2805,6 +2811,16 @@ id NewFX(id descriptor, NSString* selector, id<MTLDevice> device) {
     return ((id(*)(id, SEL, id))objc_msgSend)(descriptor, sel, device);
 }
 
+/// A MetalFX Metal 4 effect: `selector` is the classic one ("new...WithDevice:"), with
+/// "compiler:" after it.
+id NewFX4(id descriptor, NSString* selector, id<MTLDevice> device, id compiler) {
+    SEL sel = NSSelectorFromString([selector stringByAppendingString:@"compiler:"]);
+    if (compiler == nil || ![descriptor respondsToSelector:sel]) {
+        return nil;
+    }
+    return ((id(*)(id, SEL, id, id))objc_msgSend)(descriptor, sel, device, compiler);
+}
+
 NSNumber* PixelFormatNumber(MTLPixelFormat format) {
     return @(static_cast<unsigned long>(format));
 }
@@ -2861,6 +2877,28 @@ bool RendererMetal::PrepareMetalFX(u32 layout_width, u32 layout_height, f32 area
 
     id<MTLDevice> device = instance.GetDevice();
     Class descriptor_class = NSClassFromString(@"MTLFXFrameInterpolatorDescriptor");
+    // With the Metal 4 renderer: MetalFX's Metal 4 effects, made with its MTL4Compiler, where the
+    // system says the device has them (+supportsMetal4FX:: made on a device without them, MetalFX
+    // crashes). Their textures go into the lane's residency set before each encode: Metal 4 has
+    // no useResource:, and an effect whose textures are not resident writes nothing.
+    id compiler = scheduler.UsesMetal4() && !fx_metal4_refused ? scheduler.Metal4Compiler() : nil;
+    const auto supports4 = [device](Class cls) {
+        SEL sel = NSSelectorFromString(@"supportsMetal4FX:");
+        return cls != Nil && [cls respondsToSelector:sel] &&
+               ((BOOL(*)(id, SEL, id))objc_msgSend)(cls, sel, device);
+    };
+    if (compiler != nil && (!supports4(descriptor_class) ||
+                            !supports4(NSClassFromString(@"MTLFXTemporalScalerDescriptor")))) {
+        LOG_INFO(Render, "MetalFX frame interpolation: no Metal 4 interpolator on this device, the "
+                         "classic one on its own queue");
+        compiler = nil;
+        fx_metal4_refused = true;
+    }
+    fx_metal4 = compiler != nil;
+    const auto make = [&](id descriptor_object, NSString* selector) -> id {
+        return fx_metal4 ? NewFX4(descriptor_object, selector, device, compiler)
+                         : NewFX(descriptor_object, selector, device);
+    };
     if (descriptor_class == Nil) {
         LOG_WARNING(Render, "MetalFX frame interpolation is not available on this system");
         return false;
@@ -2900,6 +2938,9 @@ bool RendererMetal::PrepareMetalFX(u32 layout_width, u32 layout_height, f32 area
             [[buffer renderCommandEncoderWithDescriptor:pass] endEncoding];
         }
         [buffer commit];
+        if (fx_metal4) {
+            [buffer waitUntilCompleted]; // Before the Metal 4 queue uses them (once)
+        }
     }
 
     MTLPixelFormat depth_format = MTLPixelFormatR32Float;
@@ -2924,7 +2965,7 @@ bool RendererMetal::PrepareMetalFX(u32 layout_width, u32 layout_height, f32 area
         depth_format = MTLPixelFormatR16Float;
         descriptor = [[descriptor_class alloc] init];
         fill(descriptor);
-        interpolator = NewFX(descriptor, @"newFrameInterpolatorWithDevice:", device);
+        interpolator = make(descriptor, @"newFrameInterpolatorWithDevice:");
         if (interpolator == nil) {
             LOG_INFO(Render, "MetalFX frame interpolation: no interpolator with half precision "
                              "depth, trying single precision");
@@ -2934,7 +2975,7 @@ bool RendererMetal::PrepareMetalFX(u32 layout_width, u32 layout_height, f32 area
         depth_format = MTLPixelFormatR32Float;
         descriptor = [[descriptor_class alloc] init];
         fill(descriptor);
-        interpolator = NewFX(descriptor, @"newFrameInterpolatorWithDevice:", device);
+        interpolator = make(descriptor, @"newFrameInterpolatorWithDevice:");
     }
     if (interpolator != nil && depth_format != fx_depth.pixelFormat) {
         // The depth input in the format the interpolator takes, at the value of no depth.
@@ -2951,6 +2992,9 @@ bool RendererMetal::PrepareMetalFX(u32 layout_width, u32 layout_height, f32 area
         pass.colorAttachments[0].clearColor = MTLClearColorMake(0.5, 0.0, 0.0, 0.0);
         [[buffer renderCommandEncoderWithDescriptor:pass] endEncoding];
         [buffer commit];
+        if (fx_metal4) {
+            [buffer waitUntilCompleted];
+        }
     }
     if (interpolator == nil) {
         LOG_INFO(Render, "MetalFX frame interpolation: no interpolator without a scaler, trying "
@@ -2959,10 +3003,10 @@ bool RendererMetal::PrepareMetalFX(u32 layout_width, u32 layout_height, f32 area
         if (scaler_class != Nil) {
             id scaler_descriptor = [[scaler_class alloc] init];
             fill(scaler_descriptor);
-            id scaler = NewFX(scaler_descriptor, @"newTemporalScalerWithDevice:", device);
+            id scaler = make(scaler_descriptor, @"newTemporalScalerWithDevice:");
             if (scaler != nil) {
                 SetFX(descriptor, @"scaler", scaler);
-                interpolator = NewFX(descriptor, @"newFrameInterpolatorWithDevice:", device);
+                interpolator = make(descriptor, @"newFrameInterpolatorWithDevice:");
                 if (interpolator != nil) {
                     fx_scaler = scaler;
                     MTLTextureDescriptor* scaled_desc = [MTLTextureDescriptor
@@ -2979,6 +3023,15 @@ bool RendererMetal::PrepareMetalFX(u32 layout_width, u32 layout_height, f32 area
                 }
             }
         }
+    }
+    if (interpolator == nil && fx_metal4) {
+        // The classic interpolator on its own queue, as without the Metal 4 renderer.
+        LOG_WARNING(Render, "MetalFX frame interpolation: no Metal 4 interpolator for {}x{}, using "
+                            "the classic one",
+                    width, height);
+        fx_metal4_refused = true;
+        fx_layout_width = 0; // Not the same layout, so it is made again
+        return PrepareMetalFX(layout_width, layout_height, area_width, area_height, scale);
     }
     if (interpolator == nil) {
         LOG_WARNING(Render, "MetalFX frame interpolation: the system did not make an interpolator "
@@ -3010,7 +3063,7 @@ bool RendererMetal::PrepareMetalFX(u32 layout_width, u32 layout_height, f32 area
             job.in_height = height;
             job.out_width = UpscaledSize(width, static_cast<u32>(std::lround(area_width)));
             job.out_height = UpscaledSize(height, static_cast<u32>(std::lround(area_height)));
-            if (!EnsureUpscaleSlot(fx_upscale, job)) {
+            if (!EnsureUpscaleSlot(fx_upscale, job, fx_metal4)) {
                 fx_upscale = UpscaleSlot{};
             }
         }
@@ -3032,10 +3085,11 @@ bool RendererMetal::PrepareMetalFX(u32 layout_width, u32 layout_height, f32 area
     }
     fx_interpolator = interpolator;
     fx_failed = false;
-    LOG_INFO(Render, "MetalFX frame interpolation ready for {}x{} (screen {}x{}){}, {} precision "
+    LOG_INFO(Render, "MetalFX frame interpolation ready for {}x{} (screen {}x{}){}{}, {} precision "
                      "depth; usages: color {}, output {}, depth {}, motion {}",
              width, height, layout_width, layout_height,
              fx_scaler != nil ? " (with a temporal scaler)" : "",
+             fx_metal4 ? " on the Metal 4 queue" : "",
              fx_depth.pixelFormat == MTLPixelFormatR16Float ? "half" : "single",
              [[interpolator valueForKey:@"colorTextureUsage"] unsignedLongValue],
              [[interpolator valueForKey:@"outputTextureUsage"] unsignedLongValue],
@@ -3930,7 +3984,8 @@ std::atomic<u32> g_fx_stage_frames{0};
 } // Anonymous namespace
 
 void RendererMetal::EndFxStage(__strong id<MTLCommandBuffer>& buffer, int stage) {
-    if (!fx_time_stages || buffer == nil) {
+    // On the Metal 4 queue the made frame is one submit (its time in its completion handler).
+    if (!fx_time_stages || buffer == nil || fx_metal4) {
         return;
     }
     const bool first = stage == 0;
@@ -4023,7 +4078,9 @@ bool RendererMetal::EncodeMetalFX(__strong id<MTLCommandBuffer>& buffer, id<MTLT
         if (![fx_scaler respondsToSelector:encode]) {
             return false;
         }
-        ((void (*)(id, SEL, id))objc_msgSend)(fx_scaler, encode, buffer);
+        // A Metal 4 effect: into the lane's Metal 4 command buffer, its textures resident.
+        id target = fx_metal4 ? scheduler.Metal4CommandBufferForEffect(fx_scaler) : buffer;
+        ((void (*)(id, SEL, id))objc_msgSend)(fx_scaler, encode, target);
         frame_color = scaled;
         frame_previous = scaled_previous;
         EndFxStage(buffer, 1);
@@ -4058,7 +4115,13 @@ bool RendererMetal::EncodeMetalFX(__strong id<MTLCommandBuffer>& buffer, id<MTLT
     if (![fx_interpolator respondsToSelector:encode]) {
         return false;
     }
-    ((void (*)(id, SEL, id))objc_msgSend)(fx_interpolator, encode, buffer);
+    // A Metal 4 effect: into the lane's Metal 4 command buffer once its textures (all of them set
+    // above) are resident, after the passes before it.
+    id target = fx_metal4 ? scheduler.Metal4CommandBufferForEffect(fx_interpolator) : buffer;
+    if (target == nil) {
+        return false;
+    }
+    ((void (*)(id, SEL, id))objc_msgSend)(fx_interpolator, encode, target);
     fx_reset = false;
     return true;
 }
@@ -4185,7 +4248,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
         constexpr std::array<f32, 5> fx_scales{1.0f, 0.5f, 0.375f, 0.25f, 0.75f};
         const f32 scale = fx_scales[FrameGenerationSize()];
         if (PrepareMetalFX(layout.width, layout.height, fg_area_width, fg_area_height, scale)) {
-            if (fx_queue == nil) {
+            if (fx_queue == nil && !fx_metal4) {
                 fx_queue = [instance.GetDevice() newCommandQueue];
                 fx_event = [instance.GetDevice() newEvent];
                 fx_done_event = [instance.GetDevice() newEvent];
@@ -4195,15 +4258,24 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             // For the game's motion vectors, drawn in the interpolation's buffer.
             fx_top_screen = FrameGenerationTopScreen(layout);
             fx_layout = layout;
-            // The real picture is done before the interpolation starts (a signal at the end of
-            // its buffer, a wait at the start of the interpolation's).
-            fx_event_value++;
-            [scheduler.CommandBuffer() encodeSignalEvent:fx_event value:fx_event_value];
             fg_game_tick = scheduler.CurrentTick();
-            scheduler.Flush();
-            fx_buffer = [fx_queue commandBuffer];
+            if (fx_metal4) {
+                // On the Metal 4 queue: the game's frame is one submit, the made frame the next
+                // (the lane's barriers order it after the game's work, and the game's next frame
+                // after it), with its own GPU time.
+                scheduler.Flush();
+                scheduler.MarkMetal4FrameGeneration();
+                fx_buffer = scheduler.CommandBuffer();
+            } else {
+                // The real picture is done before the interpolation starts (a signal at the end
+                // of its buffer, a wait at the start of the interpolation's).
+                fx_event_value++;
+                [scheduler.CommandBuffer() encodeSignalEvent:fx_event value:fx_event_value];
+                scheduler.Flush();
+                fx_buffer = [fx_queue commandBuffer];
+                [fx_buffer encodeWaitForEvent:fx_event value:fx_event_value];
+            }
             fx_buffer.label = @"MetalFX frame interpolation";
-            [fx_buffer encodeWaitForEvent:fx_event value:fx_event_value];
             fx_time_stages = StatisticsEnabled() && GetQualityOptions().gpu_pass_timing;
             fx_frame_start =
                 fx_time_stages ? std::make_shared<std::atomic<double>>(0.0) : nullptr;
@@ -4243,16 +4315,31 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             }
             id<MTLTexture> made_source = shrink ? fx_small_out : fx_full_out;
 #if AZAHAR_HAS_METALFX
-            if (use_fx && shrink && fx_upscale.scaler != nil) {
+            if (use_fx && shrink && fx_upscale.scaler != nil &&
+                (!fx_metal4 || fx_upscale.scaler4 != nil)) {
                 // The small made frame scaled up to its area with MetalFX.
                 id<MTLBlitCommandEncoder> copy = [fx_buffer blitCommandEncoder];
                 [copy copyFromTexture:fx_small_out toTexture:fx_upscale.input];
                 [copy endEncoding];
-                fx_upscale.scaler.colorTexture = fx_upscale.input;
-                fx_upscale.scaler.outputTexture = fx_upscale.output;
-                fx_upscale.scaler.inputContentWidth = fx_upscale.in_width;
-                fx_upscale.scaler.inputContentHeight = fx_upscale.in_height;
-                [fx_upscale.scaler encodeToCommandBuffer:fx_buffer];
+                if (fx_metal4) {
+                    // Its Metal 4 scaler, into the lane's Metal 4 command buffer.
+                    [fx_upscale.scaler4 setValue:fx_upscale.input forKey:@"colorTexture"];
+                    [fx_upscale.scaler4 setValue:fx_upscale.output forKey:@"outputTexture"];
+                    [fx_upscale.scaler4 setValue:@(fx_upscale.in_width)
+                                          forKey:@"inputContentWidth"];
+                    [fx_upscale.scaler4 setValue:@(fx_upscale.in_height)
+                                          forKey:@"inputContentHeight"];
+                    id target = scheduler.Metal4CommandBufferForEffect(fx_upscale.scaler4);
+                    ((void (*)(id, SEL, id))objc_msgSend)(
+                        fx_upscale.scaler4, NSSelectorFromString(@"encodeToCommandBuffer:"),
+                        target);
+                } else {
+                    fx_upscale.scaler.colorTexture = fx_upscale.input;
+                    fx_upscale.scaler.outputTexture = fx_upscale.output;
+                    fx_upscale.scaler.inputContentWidth = fx_upscale.in_width;
+                    fx_upscale.scaler.inputContentHeight = fx_upscale.in_height;
+                    [fx_upscale.scaler encodeToCommandBuffer:fx_buffer];
+                }
                 made_source = fx_upscale.output;
                 EndFxStage(fx_buffer, 3);
             }
@@ -4448,7 +4535,9 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                 [compose endEncoding];
             }
             if (!use_fx) {
-                [fx_buffer commit];
+                if (!fx_metal4) {
+                    [fx_buffer commit]; // (On the Metal 4 queue it goes with the next Flush.)
+                }
                 fx_buffer = nil;
             }
         }
@@ -4787,13 +4876,17 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
         // needs about 9 ms of the GPU was done only after 19 ms, past the half frame it has, and
         // was dropped. One after the other the made frame is in time, and the game's frame, which
         // has a whole frame's time, still is.
-        if (fx_done_event != nil) {
-            fx_done_value++;
-            [fx_buffer encodeSignalEvent:fx_done_event value:fx_done_value];
-            [scheduler.CommandBuffer() encodeWaitForEvent:fx_done_event value:fx_done_value];
-            scheduler.NoteWaitForInterpolation();
+        // (On the Metal 4 queue they are in one queue already, and the made frame is submitted
+        // with the Flush below.)
+        if (!fx_metal4) {
+            if (fx_done_event != nil) {
+                fx_done_value++;
+                [fx_buffer encodeSignalEvent:fx_done_event value:fx_done_value];
+                [scheduler.CommandBuffer() encodeWaitForEvent:fx_done_event value:fx_done_value];
+                scheduler.NoteWaitForInterpolation();
+            }
+            [fx_buffer commit];
         }
-        [fx_buffer commit];
     }
     [scheduler.CommandBuffer() addCompletedHandler:^(id<MTLCommandBuffer>) {
       if (use_fx) {

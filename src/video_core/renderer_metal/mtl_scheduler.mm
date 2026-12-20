@@ -662,6 +662,12 @@ id Scheduler::Metal4Compiler() {
     return m4_lane != nullptr ? m4_lane->Compiler() : nil;
 }
 
+void Scheduler::MarkMetal4FrameGeneration() {
+    if (m4_lane != nullptr) {
+        m4_lane->MarkFrameGeneration();
+    }
+}
+
 id<MTLRenderCommandEncoder> Scheduler::OpenRenderEncoder(MTLRenderPassDescriptor* descriptor) {
     if (m4_lane != nullptr) {
         return m4_lane->OpenRenderEncoder(descriptor);

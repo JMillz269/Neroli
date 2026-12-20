@@ -7,6 +7,7 @@
 #include <objc/message.h>
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <cstring>
 #include <memory>
@@ -79,6 +80,7 @@ struct Lane::Impl {
         NSUInteger upload_offset = 0;
         /// Free once done_event reaches it (0: never submitted).
         u64 serial = 0;
+        bool frame_generation = false; ///< Lane::MarkFrameGeneration
     };
 
     id<MTLDevice> device = nil;
@@ -260,6 +262,7 @@ Lane::Impl::Slot& Lane::Impl::Begin() {
     slot->drawable_waits.clear();
     slot->upload_index = 0;
     slot->upload_offset = 0;
+    slot->frame_generation = false;
     [slot->command_buffer beginCommandBufferWithAllocator:slot->allocator];
     current = slot;
     generation++;
@@ -1058,22 +1061,36 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
 @end
 
 /// What a completion handler added through the command buffer adapter gets as its command
-/// buffer: the work is done (Metal 4 reports GPU times per submit, not per handler).
+/// buffer: the work is done, with the GPU times and error of the submit it was in (Metal 4
+/// reports them per submit, not per handler; 0 for a submit without work).
 @interface AZM4Finished : NSObject
+- (instancetype)initWithStart:(CFTimeInterval)start end:(CFTimeInterval)end error:(NSError*)error;
 @end
 
-@implementation AZM4Finished
+@implementation AZM4Finished {
+    CFTimeInterval _start;
+    CFTimeInterval _end;
+    NSError* _error;
+}
+- (instancetype)initWithStart:(CFTimeInterval)start end:(CFTimeInterval)end error:(NSError*)error {
+    if ((self = [super init])) {
+        _start = start;
+        _end = end;
+        _error = error;
+    }
+    return self;
+}
 - (MTLCommandBufferStatus)status {
-    return MTLCommandBufferStatusCompleted;
+    return _error != nil ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted;
 }
 - (NSError*)error {
-    return nil;
+    return _error;
 }
 - (CFTimeInterval)GPUStartTime {
-    return 0.0;
+    return _start;
 }
 - (CFTimeInterval)GPUEndTime {
-    return 0.0;
+    return _end;
 }
 - (NSString*)label {
     return @"Metal 4 lane";
@@ -1314,7 +1331,9 @@ void Lane::Impl::RunHandlersAt(u64 serial) {
     [done_event notifyListener:listener
                        atValue:serial
                          block:^(id<MTLSharedEvent>, uint64_t) {
-                           AZM4Finished* finished = [[AZM4Finished alloc] init];
+                           AZM4Finished* finished = [[AZM4Finished alloc] initWithStart:0.0
+                                                                                    end:0.0
+                                                                                  error:nil];
                            for (MTLCommandBufferHandler handler in handlers) {
                                handler((id<MTLCommandBuffer>)(id)finished);
                            }
@@ -1405,6 +1424,10 @@ id Lane::Compiler() {
         }
     }
     return impl->compiler;
+}
+
+void Lane::MarkFrameGeneration() {
+    impl->Begin().frame_generation = true;
 }
 
 id Lane::CommandBufferForEffect(id effect) {
@@ -1524,16 +1547,45 @@ u64 Lane::Submit(bool presentation) {
     for (id<MTLDrawable> drawable : slot.drawable_waits) {
         [impl->queue waitForDrawable:drawable];
     }
+    // The completion handlers of this submit run once it is done on the GPU (done_event) and its
+    // feedback has come (its GPU times, which frame generation measures a made frame by),
+    // whichever is last.
+    struct HandlerRun {
+        NSArray* handlers = nil;
+        std::atomic<int> remaining{2};
+        CFTimeInterval start = 0.0;
+        CFTimeInterval end = 0.0;
+        NSError* error = nil;
+        void Arrive() {
+            if (remaining.fetch_sub(1, std::memory_order_acq_rel) != 1) {
+                return;
+            }
+            AZM4Finished* finished = [[AZM4Finished alloc] initWithStart:start
+                                                                     end:end
+                                                                   error:error];
+            for (MTLCommandBufferHandler handler in handlers) {
+                handler((id<MTLCommandBuffer>)(id)finished);
+            }
+        }
+    };
+    const bool game = !slot.frame_generation;
+    std::shared_ptr<HandlerRun> run;
+    if (impl->pending_handlers.count != 0) {
+        run = std::make_shared<HandlerRun>();
+        run->handlers = [impl->pending_handlers copy];
+        [impl->pending_handlers removeAllObjects];
+    }
     MTL4CommitOptions* options = [MTL4CommitOptions new];
     [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
       if (feedback.error != nil) {
           LOG_CRITICAL(Render, "Metal 4 command buffer {} failed: {}", serial,
                        feedback.error.localizedDescription.UTF8String);
       }
-      // The game's GPU time, like the classic command buffers' (see Scheduler::CommandBuffer).
+      // The game's GPU time, like the classic command buffers' (see Scheduler::CommandBuffer);
+      // a made frame's is frame generation's (MarkFrameGeneration).
       const double start = feedback.GPUStartTime;
       const double end = feedback.GPUEndTime;
-      if (end > start) {
+      if (game && end > start) {
           const u64 ns = static_cast<u64>((end - start) * 1e9);
           Metal::GpuStats& stats = Metal::Stats();
           stats.gpu_ns.fetch_add(ns, std::memory_order_relaxed);
@@ -1547,12 +1599,24 @@ u64 Lane::Submit(bool presentation) {
                  !stats.game_end.compare_exchange_weak(known_end, end, std::memory_order_relaxed)) {
           }
       }
+      if (run) {
+          run->start = start;
+          run->end = end;
+          run->error = feedback.error;
+          run->Arrive();
+      }
     }];
     id<MTL4CommandBuffer> buffer = slot.command_buffer;
     [impl->queue commit:&buffer count:1 options:options];
     [impl->queue signalEvent:impl->done_event value:serial];
     slot.serial = serial;
-    impl->RunHandlersAt(serial);
+    if (run) {
+        [impl->done_event notifyListener:impl->listener
+                                 atValue:serial
+                                   block:^(id<MTLSharedEvent>, uint64_t) {
+                                     run->Arrive();
+                                   }];
+    }
 
     const u64 handoff = ++impl->to_classic_value;
     [impl->queue signalEvent:impl->to_classic value:handoff];
