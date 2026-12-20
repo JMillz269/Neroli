@@ -210,6 +210,7 @@ private:
     /// game has often cleared its depth buffer for the next frame.
     struct DepthSnapshot {
         PAddr output = 0; ///< Where the display transfer wrote the picture
+        u32 out_bytes = 0; ///< How much it wrote from there (0: unknown, see TransferOutputBytes)
         PAddr input = 0;  ///< Where it read it from
         id<MTLTexture> texture = nil;
         u32 out_width = 0; ///< The size of the picture the transfer wrote (before upscaling)

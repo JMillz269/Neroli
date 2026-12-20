@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <utility>
 #include <boost/container/small_vector.hpp>
@@ -2272,6 +2273,59 @@ bool SameAspect(u64 width_a, u64 height_a, u64 width_b, u64 height_b) {
     const u64 b = width_b * height_a;
     return (a > b ? a - b : b - a) * 100 <= std::max(a, b);
 }
+
+/// The bytes a display transfer writes from its output address: output_width x output_height,
+/// halved in width (ScaleX) or in both (ScaleXY) as the cache does. 0 for an output format the
+/// PICA does not have.
+u32 TransferOutputBytes(const Pica::DisplayTransferConfig& config) {
+    u32 bytes_per_pixel = 0;
+    switch (config.output_format.Value()) {
+    case Pica::PixelFormat::RGBA8:
+        bytes_per_pixel = 4;
+        break;
+    case Pica::PixelFormat::RGB8:
+        bytes_per_pixel = 3;
+        break;
+    case Pica::PixelFormat::RGB565:
+    case Pica::PixelFormat::RGB5A1:
+    case Pica::PixelFormat::RGBA4:
+        bytes_per_pixel = 2;
+        break;
+    default:
+        break;
+    }
+    const u32 out_width = config.output_width.Value();
+    const u32 out_height = config.output_height.Value();
+    const u32 width = config.scaling != config.NoScale ? out_width / 2 : out_width;
+    const u32 height = config.scaling == config.ScaleXY ? out_height / 2 : out_height;
+    return width * height * bytes_per_pixel;
+}
+
+/// How far into what a transfer wrote (from `output`, `bytes` long) `address` is: a screen's
+/// framebuffer can start inside it (Mario Kart 7 copies a 256x416 picture to 0x18090000 and shows
+/// 240x400 of it from 0x18092000). None when it is outside, or when the size is unknown and it is
+/// not the output address itself.
+std::optional<u32> OffsetInto(PAddr output, u32 bytes, PAddr address) {
+    if (address == 0 || output == 0 || address < output) {
+        return std::nullopt;
+    }
+    const u32 offset = address - output;
+    if (offset == 0 || offset < bytes) {
+        return offset;
+    }
+    return std::nullopt;
+}
+
+/// Whether two written ranges share memory (the same start when a size is unknown).
+bool Overlaps(PAddr a, u32 a_bytes, PAddr b, u32 b_bytes) {
+    if (a == 0 || b == 0) {
+        return false;
+    }
+    if (a_bytes == 0 || b_bytes == 0) {
+        return a == b;
+    }
+    return a < b + b_bytes && b < a + a_bytes;
+}
 } // Anonymous namespace
 
 bool RasterizerMetal::BottomScreenViewport() const {
@@ -2697,24 +2751,36 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
     }
     // The top screen's picture: copied into one of the top screen's left eye framebuffers (either
     // of its double buffer: the game's addresses, SetScreenAddresses) with draws since the last
-    // copy (best); a copy into the right eye's is neither (see SetScreenAddresses). The picture is done (its jitter is the one its draws had,
-    // DepthCandidate::jitter), and the next one gets the next; the color buffer its draws went
-    // to is the top screen's (top_sources). A copy into the bottom screen's is the bottom
+    // copy (best); a copy into the right eye's is neither (see SetScreenAddresses). The picture
+    // is done (its jitter is the one its draws had, DepthCandidate::jitter), and the next one gets
+    // the next; the color buffer its draws went to is the top screen's (top_sources). A copy into the bottom screen's is the bottom
     // screen's picture, whatever texture it was drawn in: Majora's Mask 3D copies it first each
     // frame, out of an address inside the top screen's buffer, and taken for the top screen's
     // it ended the picture in the middle of the frame. Followed with the game's motion vectors.
+    // The screen copied to: the one whose framebuffer is at the output address, or else the one
+    // whose framebuffer starts nearest after it inside what the copy writes. While only the exact
+    // address counted, Mario Kart 7's top screen (shown from 0x2000 bytes into each copy) never
+    // ended a picture, and temporal anti-aliasing never ran in it.
     const PAddr output_address = config.GetPhysicalOutputAddress();
-    const auto copied_to = [output_address](const auto& addresses) {
+    const u32 output_bytes = TransferOutputBytes(config);
+    enum class CopiedTo { None, Top, TopRight, Bottom };
+    CopiedTo copied_to = CopiedTo::None;
+    u32 nearest = std::numeric_limits<u32>::max();
+    const auto consider = [&](const auto& addresses, CopiedTo screen) {
         for (const PAddr address : addresses) {
-            if (address != 0 && address == output_address) {
-                return true;
+            const auto offset = OffsetInto(output_address, output_bytes, address);
+            if (offset && *offset < nearest) {
+                nearest = *offset;
+                copied_to = screen;
             }
         }
-        return false;
     };
+    consider(top_screen_addresses, CopiedTo::Top);
+    consider(top_right_addresses, CopiedTo::TopRight);
+    consider(bottom_screen_addresses, CopiedTo::Bottom);
     bool top_picture = false;
     if (best != nullptr && GetQualityOptions().game_motion) {
-        if (copied_to(top_screen_addresses)) {
+        if (copied_to == CopiedTo::Top) {
             top_picture = true;
             if (NoteSource(top_sources, best->address)) {
                 LOG_INFO(Render,
@@ -2722,7 +2788,7 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
                          "copied to {:#010x})",
                          best->address, best->color.width, best->color.height, output_address);
             }
-        } else if (copied_to(bottom_screen_addresses)) {
+        } else if (copied_to == CopiedTo::Bottom) {
             if (NoteSource(bottom_sources, best->address)) {
                 LOG_INFO(Render,
                          "Temporal jitter: the bottom screen's picture is drawn at {:#010x} "
@@ -2947,16 +3013,26 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
                     slot->has_motion = true;
                 }
             }
+            // What this copy wrote over is gone: a snapshot there no longer is a picture on a
+            // screen (they are found by what they wrote, see FindScreenDepth).
+            for (auto& snapshot : depth_snapshots) {
+                if (&snapshot != slot &&
+                    Overlaps(snapshot.output, snapshot.out_bytes, output, output_bytes)) {
+                    snapshot.output = 0;
+                }
+            }
             slot->output = output;
+            slot->out_bytes = output_bytes;
             slot->input = input;
             slot->written = swap_frames;
         } else {
             slot->output = 0;
         }
     } else {
-        // Nothing drawn with depth went into this picture (a 2D screen, a menu).
+        // Nothing drawn with depth went into this picture (a 2D screen, a menu), over whatever
+        // was there.
         for (auto& snapshot : depth_snapshots) {
-            if (snapshot.output == output) {
+            if (Overlaps(snapshot.output, snapshot.out_bytes, output, output_bytes)) {
                 snapshot.output = 0;
             }
         }
@@ -2989,23 +3065,31 @@ void RasterizerMetal::FindScreenDepth(ScreenInfo& screen_info, PAddr framebuffer
     const char* source = "";
     // A picture the game copied here with a display transfer: the depth saved then, when the
     // copy is the whole picture at the same proportions (its texture coordinates are then those
-    // of the shown one).
+    // of the shown one). The framebuffer is where the copy wrote, or starts inside it (Mario Kart
+    // 7 shows its top screen from 0x2000 bytes into each copy): the nearest such copy.
+    const DepthSnapshot* found = nullptr;
+    u32 nearest = std::numeric_limits<u32>::max();
     for (const auto& snapshot : depth_snapshots) {
-        if (snapshot.output == framebuffer_addr && snapshot.texture != nil && covers_surface &&
+        const auto offset = OffsetInto(snapshot.output, snapshot.out_bytes, framebuffer_addr);
+        if (offset && *offset < nearest && snapshot.texture != nil && covers_surface &&
             SameAspect(snapshot.out_width, snapshot.out_height, shown.width, shown.height)) {
-            depth = snapshot.texture;
-            screen_info.motion = snapshot.has_motion ? snapshot.motion : nil;
-            screen_info.scene_color = snapshot.scene_color;
-            screen_info.jitter = snapshot.jitter;
-            screen_info.picture = snapshot.picture;
-            flip = snapshot.flip;
-            part_x = snapshot.part_x;
-            part_y = snapshot.part_y;
-            reversed = snapshot.reversed;
-            draws = snapshot.draws;
-            source = "saved at the display transfer";
-            break;
+            nearest = *offset;
+            found = &snapshot;
         }
+    }
+    if (found != nullptr) {
+        const DepthSnapshot& snapshot = *found;
+        depth = snapshot.texture;
+        screen_info.motion = snapshot.has_motion ? snapshot.motion : nil;
+        screen_info.scene_color = snapshot.scene_color;
+        screen_info.jitter = snapshot.jitter;
+        screen_info.picture = snapshot.picture;
+        flip = snapshot.flip;
+        part_x = snapshot.part_x;
+        part_y = snapshot.part_y;
+        reversed = snapshot.reversed;
+        draws = snapshot.draws;
+        source = "saved at the display transfer";
     }
     if (depth == nil) {
         // The game drew right into the picture that is shown.
