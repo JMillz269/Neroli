@@ -1144,6 +1144,12 @@ void RendererMetal::PrepareRendertarget() {
     fg_frame_still = rasterizer.FrameStill();
     const auto& framebuffer_config = pica.regs.framebuffer_config;
     const auto& regs_lcd = pica.regs_lcd;
+    // Which copies are which screen's pictures (by the framebuffers they go to): both eyes and
+    // both of the double buffer of the top screen, both of the bottom screen's.
+    rasterizer.SetScreenAddresses(
+        {framebuffer_config[0].address_left1, framebuffer_config[0].address_left2,
+         framebuffer_config[0].address_right1, framebuffer_config[0].address_right2},
+        {framebuffer_config[1].address_left1, framebuffer_config[1].address_left2});
     for (u32 i = 0; i < 3; i++) {
         const u32 fb_id = i == 2 ? 1 : 0;
         const auto& framebuffer = framebuffer_config[fb_id];
@@ -1179,9 +1185,6 @@ void RendererMetal::LoadFBToScreenInfo(const Pica::FramebufferConfig& framebuffe
         return;
     }
 
-    if (&screen_info == &screen_infos[0]) {
-        rasterizer.SetTopScreenAddresses(framebuffer.address_left1, framebuffer.address_left2);
-    }
     if (!rasterizer.AccelerateDisplay(framebuffer, framebuffer_addr, static_cast<u32>(pixel_stride),
                                       screen_info)) {
         // Keep presenting the previous texture of this screen.
@@ -3584,15 +3587,10 @@ bool RendererMetal::CreateTemporalAA(id<MTLTexture> color, u32 out_width, u32 ou
 void RendererMetal::ApplyTemporalAA() {
     const QualityOptions& options = GetQualityOptions();
     ScreenInfo& screen = screen_infos[0];
-    // The color buffer the top screen's picture was drawn in: frames of the game's motion end
-    // when it is copied out, and the jitter goes to it (not to the bottom screen's).
-    if (options.game_motion) {
-        rasterizer.SetJitterTarget(screen.scene_color);
-        if (screen_infos[2].scene_color != nil &&
-            screen_infos[2].scene_color != screen.scene_color) {
-            rasterizer.SetJitterExclude(screen_infos[2].scene_color);
-        }
-    } else {
+    // The color buffer the top screen's picture is drawn in is learned at its copies (the
+    // rasterizer, by the framebuffers they go to, SetScreenAddresses): frames of the game's
+    // motion end when it is copied out, and the jitter goes to it (not to the bottom screen's).
+    if (!options.game_motion) {
         rasterizer.ClearJitterTargets();
     }
     if (!options.temporal_aa || !options.game_motion || !options.temporal_jitter) {

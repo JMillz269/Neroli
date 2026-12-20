@@ -196,6 +196,7 @@ private:
         u32 draws = 0;
         u32 greater = 0; ///< Draws whose depth test keeps larger values
         u32 less = 0;    ///< Draws whose depth test keeps smaller values
+        PAddr address = 0; ///< The game's address of the color buffer (its draws' register)
         /// The jitter most of its jittered draws were drawn with (a majority vote: votes for
         /// it less those for others), none while jitter_votes is 0: the picture's own, which
         /// the jitter of the moment of the copy is not when its draws took the jitter of a depth
@@ -234,7 +235,8 @@ private:
     u64 top_copies_frame = 0; ///< swap_frames of top_copies
     u32 top_copies = 0;       ///< Copies of the top screen's picture in that frame (for the log)
 
-    void NoteDepthDraw(id<MTLTexture> color, id<MTLTexture> depth, bool greater, bool less);
+    void NoteDepthDraw(id<MTLTexture> color, id<MTLTexture> depth, PAddr address, bool greater,
+                       bool less);
     /// The jitter the draw just noted (NoteDepthDraw) was drawn with, if any.
     void NoteDepthJitter(id<MTLTexture> color, id<MTLTexture> depth, std::array<f32, 2> jitter);
 
@@ -273,43 +275,63 @@ public:
     u64 PictureFrame() const {
         return picture_frame;
     }
-    /// The color buffer the top screen's 3D picture is drawn in (ScreenInfo::scene_color): with
-    /// temporal anti-aliasing only draws into it get the jitter. Keeps the last four: a game may
-    /// draw in two or three in turn (Majora's Mask 3D took three after some loads of Clock
-    /// Town, and with two kept the one drawn in was mostly the one forgotten).
-    void SetJitterTarget(id<MTLTexture> color) {
-        if (color == nil) {
-            return;
-        }
-        for (const auto& target : jitter_targets) {
-            if (target == color) {
+    /// The framebuffers the screens show (the display configuration: both of each double
+    /// buffer, and the top screen's right eye). The top screen's picture is the one copied into
+    /// one of the top screen's (with new draws since the last copy), and the color buffer its
+    /// draws went to is the top screen's (TopSource). Both by the game's addresses, not by the
+    /// textures drawn into: the rasterizer cache moves textures between surfaces, and Majora's
+    /// Mask 3D, whose bottom screen is copied out of an address inside the top screen's buffer,
+    /// after some loads of Clock Town drew its bottom screen into a texture that had been the top
+    /// screen's. Its copy was then taken for the end of the top screen's picture: the jitter
+    /// moved on in the middle of the frame (every edge doubled) and the frames of motion were cut
+    /// in two (speckles moving), from one visit to the next.
+    /// The last few of each screen are kept (a game may move its framebuffers around and copy
+    /// into one before the display shows it); one the other screen shows now is dropped.
+    void SetScreenAddresses(const std::array<PAddr, 4>& top, const std::array<PAddr, 2>& bottom) {
+        const auto remember = [](auto& history, PAddr address) {
+            if (address == 0) {
                 return;
             }
+            for (const PAddr known : history) {
+                if (known == address) {
+                    return;
+                }
+            }
+            for (std::size_t i = history.size() - 1; i > 0; --i) {
+                history[i] = history[i - 1];
+            }
+            history[0] = address;
+        };
+        const auto forget = [](auto& history, PAddr address) {
+            for (PAddr& known : history) {
+                if (address != 0 && known == address) {
+                    known = 0;
+                }
+            }
+        };
+        for (const PAddr address : bottom) {
+            forget(top_screen_addresses, address);
         }
-        for (std::size_t i = jitter_targets.size() - 1; i > 0; --i) {
-            jitter_targets[i] = jitter_targets[i - 1];
+        for (const PAddr address : top) {
+            forget(bottom_screen_addresses, address);
         }
-        jitter_targets[0] = color;
+        for (const PAddr address : top) {
+            remember(top_screen_addresses, address);
+        }
+        for (const PAddr address : bottom) {
+            remember(bottom_screen_addresses, address);
+        }
     }
-    /// The top screen's framebuffers (both of its double buffer): a picture copied into one is
-    /// the top screen's, its color buffer learned (SetJitterTarget) if not known yet.
-    void SetTopScreenAddresses(PAddr first, PAddr second) {
-        top_screen_addresses = {first, second};
-    }
+    /// Without the game's motion vectors the top screen's pictures are not followed.
     void ClearJitterTargets() {
-        jitter_targets = {};
-        jitter_exclude = nil;
+        top_sources = {};
+        bottom_sources = {};
     }
     /// No jitter from the next picture on (a zero offset) while temporal anti-aliasing cannot
     /// take it out again: pictures without the game's depth or motion (a title screen) showed
     /// it as it was, the picture trembling.
     void PauseJitter(bool paused) {
         jitter_paused = paused;
-    }
-    /// The color buffer the bottom screen's 3D is drawn in (ScreenInfo::scene_color), which gets
-    /// no jitter: temporal anti-aliasing covers only the top screen.
-    void SetJitterExclude(id<MTLTexture> color) {
-        jitter_exclude = color;
     }
     /// A picture of the top screen is done: its jitter is FrameJitter, the next one gets the next
     /// of the sequence.
@@ -448,10 +470,62 @@ private:
     u64 jitter_paste_picture = 0;
     bool jitter_others_logged = true;
     std::array<f32, 2> jitter_viewport{}; ///< JitterViewport
-    std::array<id<MTLTexture>, 4> jitter_targets{}; ///< SetJitterTarget
-    std::array<PAddr, 2> top_screen_addresses{}; ///< SetTopScreenAddresses
-    bool top_learned_logged = false;
-    id<MTLTexture> jitter_exclude = nil;            ///< SetJitterExclude
+    std::array<PAddr, 8> top_screen_addresses{};    ///< SetScreenAddresses (0: none)
+    std::array<PAddr, 4> bottom_screen_addresses{}; ///< SetScreenAddresses (0: none)
+    /// A color buffer (its address) the pictures of a screen were drawn in, and the swap_frames
+    /// it was last seen: the top screen's (with temporal anti-aliasing the draws into one get the
+    /// jitter) and the bottom screen's (no jitter; temporal anti-aliasing covers the top only).
+    struct ScreenSource {
+        PAddr address = 0;
+        u64 seen = 0;
+    };
+    std::array<ScreenSource, 4> top_sources{};
+    std::array<ScreenSource, 2> bottom_sources{};
+    /// Seen within this many frames (SourceKnown): one left behind for longer (the game showing
+    /// only 2D) is no longer the screen's.
+    static constexpr u64 SOURCE_FRAMES = 60;
+    bool SourceKnown(const ScreenSource& source) const {
+        return source.address != 0 && swap_frames - source.seen <= SOURCE_FRAMES;
+    }
+    template <std::size_t N>
+    bool IsSource(const std::array<ScreenSource, N>& sources, PAddr address) const {
+        for (const auto& source : sources) {
+            if (SourceKnown(source) && source.address == address) {
+                return true;
+            }
+        }
+        return false;
+    }
+    /// The top screen's color buffer is known: its pictures end at their copies, and only draws
+    /// into it get the jitter.
+    bool TopSourceKnown() const {
+        for (const auto& source : top_sources) {
+            if (SourceKnown(source)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    /// Seen now; whether it is a new one (for the log).
+    template <std::size_t N>
+    bool NoteSource(std::array<ScreenSource, N>& sources, PAddr address) {
+        if (address == 0) {
+            return false;
+        }
+        ScreenSource* slot = &sources[0];
+        for (auto& source : sources) {
+            if (source.address == address) {
+                slot = &source;
+                break;
+            }
+            if (source.seen < slot->seen) {
+                slot = &source; // The one seen longest ago makes room
+            }
+        }
+        const bool fresh = slot->address != address;
+        *slot = {.address = address, .seen = swap_frames};
+        return fresh;
+    }
     bool drew_jitter_target = false;                 ///< This frame drew into one of them
     u64 picture_frame = 0;                           ///< PictureFrame
     u32 jitter_index = 0;

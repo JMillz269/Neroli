@@ -530,6 +530,7 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
         const bool test = output_merger.depth_test_enable != 0;
         NoteDepthDraw(framebuffer->Attachment(SurfaceType::Color),
                       framebuffer->Attachment(SurfaceType::Depth),
+                      fb_regs.GetColorBufferPhysicalAddress(),
                       test && (func == CompareFunc::GreaterThan ||
                                func == CompareFunc::GreaterThanOrEqual),
                       test && (func == CompareFunc::LessThan ||
@@ -709,20 +710,18 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
             scene_now |= scene_targets[i] != nil && scene_targets[i] == color;
             scene_before |= scene_targets_before[i] != nil && scene_targets_before[i] == color;
         }
-        bool known = false;
-        bool into_target = false;
-        for (const auto& target : jitter_targets) {
-            known |= target != nil;
-            into_target |= target != nil && target == color;
-        }
+        // By the game's address of the color buffer, not the texture (see SetScreenAddresses).
+        const PAddr color_address = fb_regs.GetColorBufferPhysicalAddress();
+        const bool known = TopSourceKnown();
+        const bool into_target = known && IsSource(top_sources, color_address);
         if (known) {
             // With temporal anti-aliasing (the top screen's color buffer is known,
-            // SetJitterTarget): the top screen's picture and the 3D of other color buffers (a
+            // TopSourceKnown): the top screen's picture and the 3D of other color buffers (a
             // game drawing its 3D in a buffer of its own and pasting it into the picture), but
-            // not the bottom screen's 3D (SetJitterExclude).
+            // not the bottom screen's 3D (its own color buffer, bottom_sources).
             // A draw pasting a picture drawn with the jitter gets none (it would have it twice);
             // one pasting 2D drawn without it (a HUD drawn in a texture of its own) does.
-            const bool bottom = jitter_exclude != nil && jitter_exclude == color;
+            const bool bottom = !into_target && IsSource(bottom_sources, color_address);
             // Nor the bottom screen's 3D drawn into the top screen's buffer (Pokemon X and Y
             // draw both screens in one 512x1024 buffer, the bottom screen's after the top's is
             // copied out): known by its viewport, of the bottom screen's proportions (240x320,
@@ -857,10 +856,7 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
     }
     if (has_color && !shadow_rendering) {
         // A new picture of the top screen's 3D this frame (EndOverlayFrame).
-        id<MTLTexture> color = framebuffer->Attachment(SurfaceType::Color);
-        for (const auto& target : jitter_targets) {
-            drew_jitter_target |= target != nil && target == color;
-        }
+        drew_jitter_target |= IsSource(top_sources, fb_regs.GetColorBufferPhysicalAddress());
     }
     const auto fragment = pipeline_cache.UseFragmentShader(regs, user_config, has_color, has_depth,
                                                            motion_output);
@@ -2055,10 +2051,7 @@ bool RasterizerMetal::EndOverlayFrame() {
     // Only after a frame that drew the top screen's 3D (or, while its color buffer is not known,
     // any 3D): a frame that only drew the bottom screen keeps the jitter, so the picture and the
     // jitter it was drawn with stay together.
-    bool known_target = false;
-    for (const auto& target : jitter_targets) {
-        known_target |= target != nil;
-    }
+    const bool known_target = TopSourceKnown();
     bool any_scene = false;
     for (const auto& target : scene_targets) {
         any_scene |= target != nil;
@@ -2113,10 +2106,7 @@ bool RasterizerMetal::EndOverlayFrame() {
     // second half was matched to its first (wrong motion where nothing moved, and temporal
     // anti-aliasing threw its history away there: Dragon Quest VIII's edges flickered). At the
     // refresh while it is not known, or when no picture was copied out for a few refreshes.
-    bool motion_target_known = false;
-    for (const auto& target : jitter_targets) {
-        motion_target_known |= target != nil;
-    }
+    const bool motion_target_known = TopSourceKnown();
     if (!motion_target_known || ++refreshes_without_motion_end > 3) {
         EndMotionFrame();
     }
@@ -2219,8 +2209,8 @@ bool RasterizerMetal::CostProbeSkips(u64 fragment_hash, bool alpha_test, bool bl
     }
 }
 
-void RasterizerMetal::NoteDepthDraw(id<MTLTexture> color, id<MTLTexture> depth, bool greater,
-                                    bool less) {
+void RasterizerMetal::NoteDepthDraw(id<MTLTexture> color, id<MTLTexture> depth, PAddr address,
+                                    bool greater, bool less) {
     if (!SnapshotsWanted()) {
         return;
     }
@@ -2241,6 +2231,7 @@ void RasterizerMetal::NoteDepthDraw(id<MTLTexture> color, id<MTLTexture> depth, 
         slot->color = color;
         slot->depth = depth;
     }
+    slot->address = address;
     slot->draws++;
     slot->greater += greater ? 1 : 0;
     slot->less += less ? 1 : 0;
@@ -2683,42 +2674,46 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
             best = &candidate;
         }
     }
-    // The top screen's picture copied out from its color buffer, drawn since the last copy:
-    // the picture is done (its jitter is the one its draws had, DepthCandidate::jitter), and
-    // the next one gets the next.
+    // The top screen's picture: copied into one of the top screen's framebuffers (either eye,
+    // either of its double buffer: the game's addresses, SetScreenAddresses) with draws since the
+    // last copy (best). The picture is done (its jitter is the one its draws had,
+    // DepthCandidate::jitter), and the next one gets the next; the color buffer its draws went
+    // to is the top screen's (top_sources). A copy into the bottom screen's is the bottom
+    // screen's picture, whatever texture it was drawn in: Majora's Mask 3D copies it first each
+    // frame, out of an address inside the top screen's buffer, and taken for the top screen's
+    // it ended the picture in the middle of the frame. Followed with the game's motion vectors.
+    const PAddr output_address = config.GetPhysicalOutputAddress();
+    const auto copied_to = [output_address](const auto& addresses) {
+        for (const PAddr address : addresses) {
+            if (address != 0 && address == output_address) {
+                return true;
+            }
+        }
+        return false;
+    };
     bool top_picture = false;
-    if (best != nullptr) {
-        for (const auto& target : jitter_targets) {
-            top_picture |= target != nil && target == best->color;
-        }
-        // Copied into the top screen's framebuffer from a color buffer not known yet: the top
-        // screen's picture all the same. Missed, its frames of motion ended only every fourth
-        // refresh (the motion of several frames, which temporal anti-aliasing smeared into
-        // speckles) and the jitter stood still, for as long as the game stayed in that area.
-        const PAddr output_address = config.GetPhysicalOutputAddress();
-        bool known = false;
-        for (const auto& target : jitter_targets) {
-            known |= target != nil;
-        }
-        // Only when the frame end is being missed (no frame of motion ended for two refreshes):
-        // as a rule of its own it also took copies of other pictures for the top screen's.
-        if (!top_picture && known && output_address != 0 && refreshes_without_motion_end >= 2 &&
-            (output_address == top_screen_addresses[0] ||
-             output_address == top_screen_addresses[1])) {
-            SetJitterTarget(best->color);
+    if (best != nullptr && GetQualityOptions().game_motion) {
+        if (copied_to(top_screen_addresses)) {
             top_picture = true;
-            if (!top_learned_logged) {
-                top_learned_logged = true;
-                LOG_INFO(Render, "Temporal jitter: the top screen's picture came from a color "
-                                 "buffer not known yet ({}x{}, copied to {:#010x}); now known",
-                         best->color.width, best->color.height, output_address);
+            if (NoteSource(top_sources, best->address)) {
+                LOG_INFO(Render,
+                         "Temporal jitter: the top screen's picture is drawn at {:#010x} ({}x{}, "
+                         "copied to {:#010x})",
+                         best->address, best->color.width, best->color.height, output_address);
+            }
+        } else if (copied_to(bottom_screen_addresses)) {
+            if (NoteSource(bottom_sources, best->address)) {
+                LOG_INFO(Render,
+                         "Temporal jitter: the bottom screen's picture is drawn at {:#010x} "
+                         "({}x{}, copied to {:#010x})",
+                         best->address, best->color.width, best->color.height, output_address);
             }
         }
     }
-    // Every copy with new draws ends a picture, also a second one in the same frame: Majora's
-    // Mask 3D draws two a frame (its two eyes, it seems) into one color buffer and copies each
-    // to its framebuffer. Taken for one picture (9e8498c), the frames of motion held both, and
-    // a quarter of the draws found no match in the frame before.
+    // Every copy of the top screen's picture with new draws ends one, also a second in the same
+    // frame (Majora's Mask 3D draws its two eyes into one color buffer and copies each to its
+    // framebuffer). Taken for one picture (9e8498c), the frames of motion held both, and a
+    // quarter of the draws found no match in the frame before.
     const bool picture_ends = top_picture;
     if (picture_ends) {
         EndPicture();
