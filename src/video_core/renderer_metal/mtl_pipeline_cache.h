@@ -172,6 +172,15 @@ public:
     void LoadDiskCache(u64 title_id, const std::atomic_bool& stop_loading,
                        const VideoCore::DiskResourceLoadCallback& callback);
 
+    /**
+     * With the Metal 4 renderer: pipelines missing from the binary archive are built with Metal
+     * 4's compiler as flexible pipelines (the blend state and color write mask left open) and
+     * specialized from them, so a pipeline that only differs from an earlier one in its blending,
+     * write mask or depth and stencil formats does not compile its shaders again. Call before
+     * LoadDiskCache.
+     */
+    void UseMetal4Compiler();
+
     /// Writes the pipeline binaries built since the last call to the binary archive.
     void SaveBinaryArchive();
 
@@ -196,6 +205,10 @@ public:
 
 private:
     struct Pipeline;
+    struct Flexible;
+
+    /// The pipeline built with Metal 4's compiler (UseMetal4Compiler), nil when it cannot be.
+    id<MTLRenderPipelineState> BuildMetal4Pipeline(const Pipeline& pipeline);
 
     ShaderHandle MakeShader(u64 hash, bool is_vertex, std::string source);
     void CompileShader(Shader& shader);
@@ -265,6 +278,19 @@ private:
     std::unordered_map<u64, ShaderUse> fragment_use;
     u32 frames_since_dump{};
     void DumpShaders();
+
+    // Metal 4's compiler (an id<MTL4Compiler>, see UseMetal4Compiler) and the flexible pipelines
+    // by what they keep fixed (shared with the workers, guarded by the mutex).
+    id metal4_compiler = nil;
+    std::mutex flexible_mutex;
+    std::unordered_map<u64, std::shared_ptr<Flexible>> flexible_pipelines;
+    std::atomic<u32> m4_flexible_built{};   ///< Flexible pipelines compiled
+    std::atomic<u32> m4_specialized{};      ///< Pipelines specialized from them
+    std::atomic<u32> m4_failed{};           ///< Pipelines built the classic way instead
+    std::atomic<u64> m4_flexible_ns{};      ///< Time spent compiling flexible pipelines
+    std::atomic<u64> m4_specialize_ns{};    ///< Time spent specializing
+    std::atomic<u32> m4_logged{};           ///< Specializations at the last summary
+    u32 frames_since_m4_log{};
 
     // Declared last so the workers stop before the rest is destroyed.
     std::unique_ptr<Common::ThreadWorker> workers;

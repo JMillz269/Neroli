@@ -90,7 +90,12 @@ RasterizerMetal::RasterizerMetal(Memory::MemorySystem& memory, Pica::PicaCore& p
       pipeline_cache{instance_, MakeVertexDescriptor()},
       vertex_buffer{instance_, scheduler_, VERTEX_BUFFER_SIZE, "Vertex buffer"},
       texture_buffer{instance_, scheduler_, TEXTURE_BUFFER_SIZE, "Proctex LUT buffer"},
-      texture_lf_buffer{instance_, scheduler_, TEXTURE_BUFFER_SIZE, "Lighting/fog LUT buffer"} {}
+      texture_lf_buffer{instance_, scheduler_, TEXTURE_BUFFER_SIZE, "Lighting/fog LUT buffer"} {
+    if (scheduler.UsesMetal4()) {
+        // Metal 4's pipelines only draw on the Metal 4 queue, which every draw goes to then.
+        pipeline_cache.UseMetal4Compiler();
+    }
+}
 
 RasterizerMetal::~RasterizerMetal() = default;
 

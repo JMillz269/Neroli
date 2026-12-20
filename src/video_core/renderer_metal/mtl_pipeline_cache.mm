@@ -131,6 +131,7 @@ struct PipelineCache::Shader {
     std::string source;
     std::once_flag once;
     id<MTLFunction> function = nil;
+    id<MTLLibrary> library = nil; ///< The function's (Metal 4's compiler takes it by name)
     std::atomic<bool> compiled{};
     std::atomic<bool> failed{};
 };
@@ -435,6 +436,7 @@ void PipelineCache::CompileShader(Shader& shader) {
                     function = [library
                         newFunctionWithName:ToNSString(shader.is_vertex ? MSL::VS_ENTRY_POINT
                                                                         : MSL::FS_ENTRY_POINT)];
+                    shader.library = library;
                 }
             }
         }
@@ -782,6 +784,12 @@ void PipelineCache::BuildPipeline(Pipeline& pipeline) {
             }
 
             const bool from_archive = state != nil;
+            if (state == nil && archivable && metal4_compiler != nil) {
+                // Not in the archive: Metal 4's flexible pipeline of its shaders, specialized.
+                // The archive still gets the classic descriptor, so the next run finds the fully
+                // specialized pipeline there.
+                state = BuildMetal4Pipeline(pipeline);
+            }
             if (state == nil) {
                 state = [device newRenderPipelineStateWithDescriptor:desc error:&error];
                 if (state == nil) {
@@ -966,6 +974,25 @@ void PipelineCache::DumpShaders() {
 
 void PipelineCache::TickFrame() {
     frame_wait_us = 0;
+    // What Metal 4's compiler built, when that changed (every 10 seconds or so at most).
+    if (metal4_compiler != nil && ++frames_since_m4_log >= 600) {
+        frames_since_m4_log = 0;
+        const u32 specialized = m4_specialized.load(std::memory_order_relaxed);
+        if (specialized != m4_logged.exchange(specialized, std::memory_order_relaxed)) {
+            const u32 built = m4_flexible_built.load(std::memory_order_relaxed);
+            const double flexible_ms =
+                built ? m4_flexible_ns.load(std::memory_order_relaxed) / 1e6 / built : 0.0;
+            const double specialize_ms =
+                specialized ? m4_specialize_ns.load(std::memory_order_relaxed) / 1e6 / specialized
+                            : 0.0;
+            LOG_INFO(Render,
+                     "Metal 4 pipelines this session: {} specialized from {} flexible ones "
+                     "(compiling a flexible one {:.1f} ms on average, specializing {:.2f} ms), "
+                     "{} built the classic way instead",
+                     specialized, built, flexible_ms, specialize_ms,
+                     m4_failed.load(std::memory_order_relaxed));
+        }
+    }
     if (GetQualityOptions().dump_shaders && ++frames_since_dump >= 600) {
         frames_since_dump = 0;
         DumpShaders();
@@ -981,6 +1008,185 @@ void PipelineCache::TickFrame() {
         workers->QueueWork([this] { SaveBinaryArchive(); });
     }
 }
+
+// Metal 4's compiler
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability"
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+
+struct PipelineCache::Flexible {
+    std::once_flag once;
+    id<MTLRenderPipelineState> state = nil;
+};
+
+void PipelineCache::UseMetal4Compiler() {
+    if (metal4_compiler != nil) {
+        return;
+    }
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        NSError* error = nil;
+        metal4_compiler = [instance.GetDevice() newCompilerWithDescriptor:[MTL4CompilerDescriptor new]
+                                                                    error:&error];
+        if (metal4_compiler == nil) {
+            LOG_WARNING(Render, "Metal 4: no compiler for the pipelines ({}), building them the "
+                                "classic way",
+                        error ? error.localizedDescription.UTF8String : "unknown error");
+            return;
+        }
+        LOG_INFO(Render, "Pipelines missing from the binary archive are built with Metal 4's "
+                         "compiler: flexible pipelines, specialized");
+    }
+}
+
+id<MTLRenderPipelineState> PipelineCache::BuildMetal4Pipeline(const Pipeline& pipeline) {
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        const PipelineKey& key = pipeline.key;
+        if (!pipeline.fragment || pipeline.vertex->library == nil ||
+            pipeline.fragment->library == nil) {
+            return nil;
+        }
+        id<MTL4Compiler> compiler = metal4_compiler;
+        const auto function = [](const Shader& shader, const char* name) {
+            MTL4LibraryFunctionDescriptor* descriptor = [MTL4LibraryFunctionDescriptor new];
+            descriptor.library = shader.library;
+            descriptor.name = ToNSString(name);
+            return descriptor;
+        };
+        // The whole pipeline, or the flexible one: color attachment 0's blending (with its
+        // factors and operations) and write mask left open. Its pixel format stays fixed: the
+        // shaders that blend themselves read the attachment. Metal 4's pipelines have no depth
+        // and stencil formats.
+        const auto describe = [&](bool flexible) {
+            MTL4RenderPipelineDescriptor* desc = [MTL4RenderPipelineDescriptor new];
+            desc.vertexFunctionDescriptor = function(*pipeline.vertex, MSL::VS_ENTRY_POINT);
+            desc.fragmentFunctionDescriptor = function(*pipeline.fragment, MSL::FS_ENTRY_POINT);
+            if (key.vs_hash == 0) {
+                desc.vertexDescriptor = vertex_descriptor;
+            } else if (key.vs_hash == 1) {
+                desc.vertexDescriptor = motion_vertex_descriptor;
+            }
+            desc.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
+            desc.rasterSampleCount = std::max<NSUInteger>(key.samples, 1);
+            MTL4RenderPipelineColorAttachmentDescriptor* color = desc.colorAttachments[0];
+            color.pixelFormat = static_cast<MTLPixelFormat>(key.color_format);
+            if (flexible) {
+                color.writeMask = MTLColorWriteMaskUnspecialized;
+                color.blendingState = MTL4BlendStateUnspecialized;
+            } else {
+                color.writeMask = static_cast<MTLColorWriteMask>(key.write_mask);
+                color.blendingState =
+                    key.blend_enable ? MTL4BlendStateEnabled : MTL4BlendStateDisabled;
+                color.rgbBlendOperation = static_cast<MTLBlendOperation>(key.rgb_op);
+                color.alphaBlendOperation = static_cast<MTLBlendOperation>(key.alpha_op);
+                color.sourceRGBBlendFactor = static_cast<MTLBlendFactor>(key.src_rgb);
+                color.destinationRGBBlendFactor = static_cast<MTLBlendFactor>(key.dst_rgb);
+                color.sourceAlphaBlendFactor = static_cast<MTLBlendFactor>(key.src_alpha);
+                color.destinationAlphaBlendFactor = static_cast<MTLBlendFactor>(key.dst_alpha);
+            }
+            if (key.motion != 0) {
+                // As in BuildPipeline.
+                MTL4RenderPipelineColorAttachmentDescriptor* motion = desc.colorAttachments[1];
+                motion.pixelFormat =
+                    key.motion_wide != 0 ? MTLPixelFormatRGBA16Float : MTLPixelFormatRG16Float;
+                motion.writeMask = key.motion != 2 ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
+                motion.blendingState = MTL4BlendStateDisabled;
+                if (key.motion == 3) {
+                    motion.blendingState = MTL4BlendStateEnabled;
+                    motion.rgbBlendOperation = MTLBlendOperationAdd;
+                    motion.alphaBlendOperation = MTLBlendOperationMax;
+                    motion.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+                    motion.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+                    motion.sourceAlphaBlendFactor = MTLBlendFactorOne;
+                    motion.destinationAlphaBlendFactor = MTLBlendFactorOne;
+                }
+            }
+            return desc;
+        };
+
+        // One flexible pipeline for what it keeps fixed: the shaders (they live as long as the
+        // cache), the vertex layout, the samples, the color format and the motion attachment.
+        struct FlexibleKey {
+            u64 vertex;
+            u64 fragment;
+            u64 vs_hash;
+            u32 color_format;
+            u8 samples;
+            u8 motion;
+            u8 motion_wide;
+            u8 pad;
+        };
+        static_assert(std::has_unique_object_representations_v<FlexibleKey>);
+        const FlexibleKey flexible_key{
+            .vertex = reinterpret_cast<u64>(pipeline.vertex.get()),
+            .fragment = reinterpret_cast<u64>(pipeline.fragment.get()),
+            .vs_hash = key.vs_hash,
+            .color_format = key.color_format,
+            .samples = key.samples,
+            .motion = key.motion,
+            .motion_wide = key.motion_wide,
+            .pad = 0,
+        };
+        std::shared_ptr<Flexible> flexible;
+        {
+            std::scoped_lock lock{flexible_mutex};
+            auto& entry =
+                flexible_pipelines[Common::ComputeHash64(&flexible_key, sizeof(flexible_key))];
+            if (!entry) {
+                entry = std::make_shared<Flexible>();
+            }
+            flexible = entry;
+        }
+        static std::atomic<u32> errors_logged{0};
+        const auto log_error = [](const char* what, NSError* error) {
+            if (errors_logged.fetch_add(1, std::memory_order_relaxed) < 5) {
+                LOG_WARNING(Render, "Metal 4: {} failed ({}), building it the classic way", what,
+                            error ? error.localizedDescription.UTF8String : "unknown error");
+            }
+        };
+        // Built once, by whichever worker needs it first (the others wait for it).
+        std::call_once(flexible->once, [&] {
+            const auto start = std::chrono::steady_clock::now();
+            NSError* error = nil;
+            flexible->state = [compiler newRenderPipelineStateWithDescriptor:describe(true)
+                                                         compilerTaskOptions:nil
+                                                                       error:&error];
+            if (flexible->state == nil) {
+                log_error("a flexible pipeline", error);
+                return;
+            }
+            m4_flexible_built.fetch_add(1, std::memory_order_relaxed);
+            m4_flexible_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                         std::chrono::steady_clock::now() - start)
+                                         .count(),
+                                     std::memory_order_relaxed);
+        });
+        if (flexible->state == nil) {
+            m4_failed.fetch_add(1, std::memory_order_relaxed);
+            return nil;
+        }
+        const auto start = std::chrono::steady_clock::now();
+        NSError* error = nil;
+        id<MTLRenderPipelineState> state =
+            [compiler newRenderPipelineStateBySpecializationWithDescriptor:describe(false)
+                                                                  pipeline:flexible->state
+                                                                     error:&error];
+        if (state == nil) {
+            log_error("specializing a pipeline", error);
+            m4_failed.fetch_add(1, std::memory_order_relaxed);
+            return nil;
+        }
+        m4_specialized.fetch_add(1, std::memory_order_relaxed);
+        m4_specialize_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                       std::chrono::steady_clock::now() - start)
+                                       .count(),
+                                   std::memory_order_relaxed);
+        return state;
+    }
+    return nil;
+}
+
+#pragma clang diagnostic pop
 
 // Disk cache
 
