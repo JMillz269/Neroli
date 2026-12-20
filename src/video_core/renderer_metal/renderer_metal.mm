@@ -867,6 +867,19 @@ private:
     u64 fx_real_frame = 0;
     u32 fx_overlay_used = 0;     ///< Made frames with the 2D mask over them (log)
     u32 fx_overlay_unused = 0;
+    /// The same for VideoToolbox frame generation (EncodeVideoToolboxMask): the game's motion
+    /// laid out at the size of the frames it interpolates (only for the mask's spread along the
+    /// motion), the 2D masks of the last two real frames, and how much of the real frame each
+    /// pixel of a made frame shows (one per made frame that may still be on its way).
+    id<MTLTexture> vt_motion = nil;
+    std::array<id<MTLTexture>, 2> vt_overlay_mask{};
+    std::array<u64, 2> vt_overlay_mask_frame{~0ULL, ~0ULL};
+    u32 vt_overlay_index = 0;
+    bool vt_overlay_now = false; ///< This frame's mask was drawn
+    std::array<id<MTLTexture>, 3> vt_overlay_alpha{};
+    u32 vt_overlay_alpha_index = 0;
+    u32 vt_overlay_used = 0; ///< VideoToolbox frames with the 2D mask over them (log)
+    u32 vt_overlay_unused = 0;
     /// The top screen of this frame for frame generation (FrameGenerationTopScreen), and the
     /// layout it is in.
     const ScreenInfo* fx_top_screen = nullptr;
@@ -928,6 +941,15 @@ private:
     void EncodeGameMotion(id<MTLCommandBuffer> buffer, const Layout::FramebufferLayout& layout,
                           bool flow_ran);
     bool GameMotionCoversArea() const;
+    /// Whether the game's motion of the top screen fills a texture laid out over the area of
+    /// frame generation (fx_motion for MetalFX, vt_motion for VideoToolbox).
+    bool GameMotionCoversArea(id<MTLTexture> target) const;
+    /// VideoToolbox frame generation's per-pixel 2D mask of this real frame (as MetalFX's,
+    /// EncodeGameMotion): drawn at the size of the frames it interpolates. Whether it was.
+    bool EncodeVideoToolboxMask(const Layout::FramebufferLayout& layout);
+    /// How much of the real frame each pixel of the VideoToolbox frame made before it shows,
+    /// from this frame's mask and the one before (nil: no mask).
+    id<MTLTexture> EncodeVideoToolboxOverlayAlpha();
     void DrawMotionView(id<MTLRenderCommandEncoder> encoder, const ScreenInfo& screen_info,
                         float x, float y, float w, float h,
                         Layout::DisplayOrientation orientation);
@@ -3380,15 +3402,19 @@ bool RendererMetal::TopScreenRect(const Layout::FramebufferLayout& layout, f32 t
 }
 
 bool RendererMetal::GameMotionCoversArea() const {
+    return GameMotionCoversArea(fx_motion);
+}
+
+bool RendererMetal::GameMotionCoversArea(id<MTLTexture> target) const {
     // The game's motion of the top screen fills the whole motion input (frame generation on the
     // top screen only, or a layout with nothing else in its area): the optical flow would be
     // drawn over everywhere, so it is not needed.
-    if (!GetQualityOptions().game_motion || fx_motion == nil || game_motion_pipeline == nil ||
+    if (!GetQualityOptions().game_motion || target == nil || game_motion_pipeline == nil ||
         fx_top_screen == nullptr || fx_top_screen->motion == nil) {
         return false;
     }
-    const f32 target_w = static_cast<f32>(fx_motion.width);
-    const f32 target_h = static_cast<f32>(fx_motion.height);
+    const f32 target_w = static_cast<f32>(target.width);
+    const f32 target_h = static_cast<f32>(target.height);
     f32 x, y, w, h;
     Layout::DisplayOrientation orientation;
     if (!TopScreenRect(fx_layout, target_w, target_h, x, y, w, h, orientation)) {
@@ -3488,6 +3514,142 @@ void RendererMetal::EncodeGameMotion(id<MTLCommandBuffer> buffer,
     fx_game_motion_area = {x / target_w, y / target_h, w / target_w, h / target_h};
     fx_overlay_mask_frame[fx_overlay_index] = fx_real_frame;
     fx_overlay_now = true;
+}
+
+bool RendererMetal::EncodeVideoToolboxMask(const Layout::FramebufferLayout& layout) {
+    vt_overlay_now = false;
+    if (made_overlay_pipeline == nil || made_overlay_alpha_pipeline == nil ||
+        game_motion_pipeline == nil || fg_slot_width == 0 || fg_slot_height == 0) {
+        return false;
+    }
+    id<MTLDevice> device = instance.GetDevice();
+    const auto make = [&](__strong id<MTLTexture>& texture, MTLPixelFormat format) {
+        if (texture != nil && texture.width == fg_slot_width && texture.height == fg_slot_height &&
+            texture.pixelFormat == format) {
+            return true;
+        }
+        MTLTextureDescriptor* desc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                                               width:fg_slot_width
+                                                              height:fg_slot_height
+                                                           mipmapped:NO];
+        desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        desc.storageMode = MTLStorageModePrivate;
+        texture = [device newTextureWithDescriptor:desc];
+        vt_overlay_mask_frame = {~0ULL, ~0ULL};
+        return texture != nil;
+    };
+    // The mask covers the top screen only where the game's motion covers the whole area, as with
+    // MetalFX: elsewhere (a bottom screen in the area) it would know nothing of the 2D.
+    if (!make(vt_motion, MTLPixelFormatRG16Float) || !GameMotionCoversArea(vt_motion)) {
+        return false;
+    }
+    const ScreenInfo* screen = fx_top_screen;
+    const f32 target_w = static_cast<f32>(vt_motion.width);
+    const f32 target_h = static_cast<f32>(vt_motion.height);
+    f32 x, y, w, h;
+    Layout::DisplayOrientation orientation;
+    std::array<ScreenRectVertex, 4> vertices;
+    if (!TopScreenRect(layout, target_w, target_h, x, y, w, h, orientation) ||
+        !MakeScreenVertices(vertices, screen->depth_texcoords, x, y, w, h, orientation)) {
+        return false;
+    }
+    // This frame's mask goes into the other of the two.
+    const u32 index = vt_overlay_index ^ 1;
+    if (!make(vt_overlay_mask[index], MTLPixelFormatR8Unorm)) {
+        return false;
+    }
+    vt_overlay_index = index;
+    scheduler.EndEncoding();
+    MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = vt_motion;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+    pass.colorAttachments[1].texture = vt_overlay_mask[index];
+    pass.colorAttachments[1].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[1].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[1].clearColor = MTLClearColorMake(0, 0, 0, 0);
+    id<MTLRenderCommandEncoder> encoder =
+        [scheduler.CommandBuffer() renderCommandEncoderWithDescriptor:pass];
+    encoder.label = @"frame generation 2D mask (VideoToolbox)";
+    const PresentUniforms uniforms = {
+        .o_resolution = {target_w, target_h, 1.0f / target_w, 1.0f / target_h},
+    };
+    [encoder setRenderPipelineState:game_motion_pipeline];
+    [encoder setViewport:MTLViewport{0.0, 0.0, target_w, target_h, 0.0, 1.0}];
+    [encoder setVertexBytes:vertices.data()
+                     length:sizeof(ScreenRectVertex) * vertices.size()
+                    atIndex:0];
+    [encoder setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+    [encoder setFragmentTexture:screen->motion atIndex:0];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    [encoder endEncoding];
+    vt_overlay_mask_frame[index] = fx_real_frame;
+    vt_overlay_now = true;
+    return true;
+}
+
+id<MTLTexture> RendererMetal::EncodeVideoToolboxOverlayAlpha() {
+    if (!vt_overlay_now) {
+        return nil;
+    }
+    id<MTLTexture> mask_now = vt_overlay_mask[vt_overlay_index];
+    id<MTLTexture> mask_before = vt_overlay_mask[vt_overlay_index ^ 1];
+    const bool before_valid =
+        mask_before != nil && vt_overlay_mask_frame[vt_overlay_index ^ 1] + 1 == fx_real_frame;
+    // A texture of its own for each made frame that may still be on its way to the screen.
+    vt_overlay_alpha_index = (vt_overlay_alpha_index + 1) % vt_overlay_alpha.size();
+    __strong id<MTLTexture>& alpha_texture = vt_overlay_alpha[vt_overlay_alpha_index];
+    if (alpha_texture == nil || alpha_texture.width != mask_now.width ||
+        alpha_texture.height != mask_now.height) {
+        MTLTextureDescriptor* desc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+                                                               width:mask_now.width
+                                                              height:mask_now.height
+                                                           mipmapped:NO];
+        desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        desc.storageMode = MTLStorageModePrivate;
+        alpha_texture = [mask_now.device newTextureWithDescriptor:desc];
+    }
+    if (alpha_texture == nil) {
+        return nil;
+    }
+    // As for MetalFX (RenderGenerated): the masks of the real frames on either side, spread
+    // along the motion, where VideoToolbox too moves 2D beside itself.
+    const f32 mask_w = static_cast<f32>(mask_now.width);
+    const f32 mask_h = static_cast<f32>(mask_now.height);
+    scheduler.EndEncoding();
+    MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = alpha_texture;
+    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> alpha =
+        [scheduler.CommandBuffer() renderCommandEncoderWithDescriptor:pass];
+    alpha.label = @"frame generation 2D mask alpha (VideoToolbox)";
+    const std::array<ScreenRectVertex, 4> vertices{{
+        ScreenRectVertex(0.0f, 0.0f, 0.0f, 0.0f),
+        ScreenRectVertex(mask_w, 0.0f, 1.0f, 0.0f),
+        ScreenRectVertex(0.0f, mask_h, 0.0f, 1.0f),
+        ScreenRectVertex(mask_w, mask_h, 1.0f, 1.0f),
+    }};
+    const PresentUniforms uniforms = {
+        .o_resolution = {mask_w, mask_h, 1.0f / mask_w, 1.0f / mask_h},
+        .use_fill = before_valid ? 1 : 0,
+    };
+    [alpha setRenderPipelineState:made_overlay_alpha_pipeline];
+    [alpha setViewport:MTLViewport{0.0, 0.0, mask_w, mask_h, 0.0, 1.0}];
+    [alpha setVertexBytes:vertices.data()
+                   length:sizeof(ScreenRectVertex) * vertices.size()
+                  atIndex:0];
+    [alpha setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+    [alpha setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+    [alpha setFragmentTexture:mask_now atIndex:0];
+    [alpha setFragmentTexture:before_valid ? mask_before : mask_now atIndex:1];
+    [alpha setFragmentTexture:vt_motion atIndex:2];
+    [alpha drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    [alpha endEncoding];
+    return alpha_texture;
 }
 
 void RendererMetal::EncodeFrameGenerationDepth(const Layout::FramebufferLayout& layout) {
@@ -4260,8 +4422,13 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
     // A text box, menu or HUD changed since the frame before: no frame is made between the two
     // (MetalFX and VideoToolbox morph old text into new as scrambled pieces). The real frame
     // shows twice as long instead, once. Not with the per-pixel 2D mask, which shows the real
-    // frame just where the 2D is (MetalFX with the game's motion over the whole area).
-    const bool overlay_mask = fg_metalfx && made_overlay_pipeline != nil && GameMotionCoversArea();
+    // frame just where the 2D is (MetalFX or VideoToolbox, with the game's motion over the whole
+    // area).
+    // VideoToolbox gets the mask too: without it, a game whose HUD changes often (Majora's Mask
+    // 3D) had half its frames made by nothing, uneven 30 FPS stretches.
+    const bool vt_mask = !fg_metalfx && EncodeVideoToolboxMask(layout);
+    const bool overlay_mask =
+        (fg_metalfx && made_overlay_pipeline != nil && GameMotionCoversArea()) || vt_mask;
     if (fg_overlay_changed && fg_prev >= 0 && !overlay_mask) {
         fg_prev = -1;
         fg_overlay_skips++;
@@ -4602,6 +4769,22 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
         }
     }
 
+    // The VideoToolbox frame's 2D mask: the real frame over it where there is text, a menu or a
+    // HUD (drawn in show).
+    id<MTLTexture> vt_alpha = nil;
+    if (!use_fx && make_between && vt_mask) {
+        vt_alpha = EncodeVideoToolboxOverlayAlpha();
+        (vt_alpha != nil ? vt_overlay_used : vt_overlay_unused)++;
+        if (vt_overlay_used + vt_overlay_unused >= 600) {
+            LOG_INFO(Render,
+                     "Frame generation: the per-pixel 2D mask (text, menus, HUDs shown from the "
+                     "real frame) was over {} of the last {} VideoToolbox frames",
+                     vt_overlay_used, vt_overlay_used + vt_overlay_unused);
+            vt_overlay_used = vt_overlay_unused = 0;
+        }
+    }
+    id<MTLRenderPipelineState> overlay_pipeline = made_overlay_pipeline;
+
     // The smaller copy of the screens' area, in the planes the interpolation reads.
     if (!use_fx) {
         id<MTLComputeCommandEncoder> convert = [scheduler.CommandBuffer() computeCommandEncoder];
@@ -4864,6 +5047,32 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
 #endif
             if (!scaled) {
                 draw_planes(draw, MTLViewport{area_x, area_y, area_width, area_height, 0.0, 1.0});
+            }
+            if (vt_alpha != nil && overlay_pipeline != nil) {
+                // The per-pixel 2D mask: the real frame where it or the one before has text, a
+                // menu or a HUD (VideoToolbox morphs them as scrambled pieces).
+                const std::array<ScreenRectVertex, 4> vertices{{
+                    ScreenRectVertex(area_x, area_y, 0.0f, 0.0f),
+                    ScreenRectVertex(area_x + area_width, area_y, 1.0f, 0.0f),
+                    ScreenRectVertex(area_x, area_y + area_height, 0.0f, 1.0f),
+                    ScreenRectVertex(area_x + area_width, area_y + area_height, 1.0f, 1.0f),
+                }};
+                // fill_color: the area in the real picture (its texture coordinates).
+                const PresentUniforms uniforms = {
+                    .o_resolution = {width, height, 1.0f / width, 1.0f / height},
+                    .fill_color = {area_x / width, area_y / height, area_width / width,
+                                   area_height / height},
+                };
+                [draw setRenderPipelineState:overlay_pipeline];
+                [draw setViewport:MTLViewport{0.0, 0.0, width, height, 0.0, 1.0}];
+                [draw setVertexBytes:vertices.data()
+                              length:sizeof(ScreenRectVertex) * vertices.size()
+                             atIndex:0];
+                [draw setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+                [draw setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+                [draw setFragmentTexture:current atIndex:0];
+                [draw setFragmentTexture:vt_alpha atIndex:1];
+                [draw drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
             }
             [draw endEncoding];
         }
