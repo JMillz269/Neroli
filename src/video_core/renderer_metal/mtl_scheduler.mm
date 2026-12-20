@@ -1658,20 +1658,14 @@ void Scheduler::Flush() {
         if (!m4_lane->HasWork() && pending_drawables.empty() && !m4_lane->HasPendingHandlers()) {
             return;
         }
-        // The tick ends on the Metal 4 queue: waiting for it waits for the lane.
-        const u64 handoff = m4_lane->Submit(current_tick == presentation_tick);
+        // The tick ends on the Metal 4 queue: waiting for it waits for the lane. (Nothing is
+        // committed to the classic queue after it any more: frame generation's presentation and
+        // the display pacer have Metal 4 lanes of their own, a classic interpolator waits for an
+        // event of its own, so no marker on the classic queue waits for the lane.)
+        m4_lane->Submit(current_tick == presentation_tick);
         lane_ticks.emplace_back(current_tick, m4_lane->LastSerial());
         for (const PendingDrawable& pending : pending_drawables) {
             m4_lane->SignalDrawable(pending.drawable);
-        }
-        if (handoff != 0) {
-            // What is committed to the classic queue directly (frame generation's presentation,
-            // the display pacer) comes after this tick, as when the scheduler used that queue.
-            // No work: the classic queue only waits for the lane, the lane never for it.
-            id<MTLCommandBuffer> marker = [queue commandBuffer];
-            marker.label = @"after the Metal 4 queue";
-            [marker encodeWaitForEvent:m4_lane->LaneToClassicEvent() value:handoff];
-            [marker commit];
         }
     } else {
         if (command_buffer == nil && pending_drawables.empty()) {

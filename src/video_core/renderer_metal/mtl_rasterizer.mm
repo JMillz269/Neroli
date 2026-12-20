@@ -2336,9 +2336,15 @@ kernel void layer_probe(device const float4* positions [[buffer(0)]],
             layer_probe_pipeline = [device newComputePipelineStateWithFunction:function
                                                                          error:&error];
         }
-        layer_probe_queue = [device newCommandQueue];
-        layer_probe_event = [device newEvent];
-        if (layer_probe_pipeline == nil || layer_probe_queue == nil || layer_probe_event == nil) {
+        // A queue and event of its own only on the classic queue (on the Metal 4 queue it is
+        // recorded with the frame).
+        const bool own_queue = !scheduler.UsesMetal4();
+        if (own_queue) {
+            layer_probe_queue = [device newCommandQueue];
+            layer_probe_event = [device newEvent];
+        }
+        if (layer_probe_pipeline == nil ||
+            (own_queue && (layer_probe_queue == nil || layer_probe_event == nil))) {
             layer_probe_failed = true;
             LOG_WARNING(Render,
                         "Game motion vectors: no layer measure ({}), layers over the whole "
@@ -2364,12 +2370,20 @@ kernel void layer_probe(device const float4* positions [[buffer(0)]],
     }
     // The positions are written without hazard tracking: the measure waits for all of this
     // frame's work so far on the GPU, on a queue of its own (the emulator's queue never waits
-    // for it).
+    // for it). With the Metal 4 renderer it goes into the Metal 4 queue instead, after this
+    // frame's work (a compute pass waits for everything before it there): a small dispatch, and
+    // no submit in the middle of the frame for a signal to another queue.
     scheduler.EndEncoding();
-    [scheduler.CommandBuffer() encodeSignalEvent:layer_probe_event value:++layer_probe_value];
-    id<MTLCommandBuffer> command_buffer = [layer_probe_queue commandBuffer];
-    command_buffer.label = @"game motion layer measure";
-    [command_buffer encodeWaitForEvent:layer_probe_event value:layer_probe_value];
+    const bool metal4 = scheduler.UsesMetal4();
+    id<MTLCommandBuffer> command_buffer = nil;
+    if (metal4) {
+        command_buffer = scheduler.CommandBuffer();
+    } else {
+        [scheduler.CommandBuffer() encodeSignalEvent:layer_probe_event value:++layer_probe_value];
+        command_buffer = [layer_probe_queue commandBuffer];
+        command_buffer.label = @"game motion layer measure";
+        [command_buffer encodeWaitForEvent:layer_probe_event value:layer_probe_value];
+    }
     id<MTLComputeCommandEncoder> encoder = [command_buffer computeCommandEncoder];
     [encoder setComputePipelineState:layer_probe_pipeline];
     [encoder setBuffer:hw_motion_buffer offset:0 atIndex:0];
@@ -2399,7 +2413,9 @@ kernel void layer_probe(device const float4* positions [[buffer(0)]],
       results->covering = std::move(covering);
       results->ready = true;
     }];
-    [command_buffer commit];
+    if (!metal4) {
+        [command_buffer commit]; // (On the Metal 4 queue it goes with the frame's submit.)
+    }
 }
 
 bool RasterizerMetal::EncodeDepthCopy(id<MTLTexture> depth, id<MTLTexture> target) {

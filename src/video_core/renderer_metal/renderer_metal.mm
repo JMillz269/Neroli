@@ -944,6 +944,11 @@ private:
                        id<MTLTexture> output, double delta_time);
     /// Display-driven pacing: a CAMetalDisplayLink on a thread of its own shows the frames.
     std::shared_ptr<DisplayPacer> fg_pacer;
+    /// With the Metal 4 renderer: what frame generation's show draws and presents itself (a
+    /// VideoToolbox frame, the frames without display-driven pacing), on a Metal 4 lane of its
+    /// own (show runs on callback threads, one frame at a time). Shared with show's callbacks,
+    /// which may outlive a frame of the renderer.
+    std::shared_ptr<Metal4::Lane> fg_show_lane;
     id fg_pacer_link = nil;     ///< CAMetalDisplayLink (iOS 17)
     id fg_pacer_delegate = nil; ///< AzaharPacerDelegate
     NSThread* fg_pacer_thread = nil;
@@ -1510,7 +1515,13 @@ bool RendererMetal::EnsureUpscaleSlot(UpscaleSlot& slot, const UpscaleJob& job, 
         }
         id scaler4 = nil;
         SEL make4 = NSSelectorFromString(@"newSpatialScalerWithDevice:compiler:");
-        id compiler = metal4 ? scheduler.Metal4Compiler() : nil;
+        // Only where the system says the device has MetalFX's Metal 4 effects (made on a device
+        // without them, MetalFX crashes).
+        SEL supports = NSSelectorFromString(@"supportsMetal4FX:");
+        const bool supports4 = [MTLFXSpatialScalerDescriptor respondsToSelector:supports] &&
+                               ((BOOL(*)(id, SEL, id))objc_msgSend)(
+                                   [MTLFXSpatialScalerDescriptor class], supports, device);
+        id compiler = metal4 && supports4 ? scheduler.Metal4Compiler() : nil;
         if (compiler != nil && [desc respondsToSelector:make4]) {
             scaler4 = ((id(*)(id, SEL, id, id))objc_msgSend)(desc, make4, device, compiler);
         }
@@ -2826,7 +2837,7 @@ void RendererMetal::PrepareFrameGenerationUpscaler() {
     job.in_height = fg_slot_height;
     job.out_width = UpscaledSize(job.in_width, static_cast<u32>(std::lround(fg_area_width)));
     job.out_height = UpscaledSize(job.in_height, static_cast<u32>(std::lround(fg_area_height)));
-    if (!EnsureUpscaleSlot(fg_upscale, job)) {
+    if (!EnsureUpscaleSlot(fg_upscale, job, scheduler.UsesMetal4())) {
         fg_upscale = UpscaleSlot{};
     }
 }
@@ -2967,7 +2978,10 @@ bool RendererMetal::PrepareMetalFX(u32 layout_width, u32 layout_height, f32 area
         return false;
     }
     {
-        id<MTLCommandBuffer> buffer = [instance.GetCommandQueue() commandBuffer];
+        // On the queue the frames are made on: the Metal 4 queue (in order with what comes after
+        // there), or the classic one.
+        id<MTLCommandBuffer> buffer =
+            fx_metal4 ? scheduler.CommandBuffer() : [instance.GetCommandQueue() commandBuffer];
         for (int i = 0; i < 2; i++) {
             MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
             pass.colorAttachments[0].texture = i == 0 ? fx_depth : fx_motion;
@@ -2977,9 +2991,11 @@ bool RendererMetal::PrepareMetalFX(u32 layout_width, u32 layout_height, f32 area
                 i == 0 ? MTLClearColorMake(0.5, 0.0, 0.0, 0.0) : MTLClearColorMake(0, 0, 0, 0);
             [[buffer renderCommandEncoderWithDescriptor:pass] endEncoding];
         }
-        [buffer commit];
-        if (fx_metal4) {
-            [buffer waitUntilCompleted]; // Before the Metal 4 queue uses them (once)
+        if (!fx_metal4) {
+            [buffer commit];
+            if (scheduler.UsesMetal4()) {
+                [buffer waitUntilCompleted]; // Before the Metal 4 queue uses them (once)
+            }
         }
     }
 
@@ -3024,16 +3040,19 @@ bool RendererMetal::PrepareMetalFX(u32 layout_width, u32 layout_height, f32 area
         if (fx_depth == nil) {
             return false;
         }
-        id<MTLCommandBuffer> buffer = [instance.GetCommandQueue() commandBuffer];
+        id<MTLCommandBuffer> buffer =
+            fx_metal4 ? scheduler.CommandBuffer() : [instance.GetCommandQueue() commandBuffer];
         MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = fx_depth;
         pass.colorAttachments[0].loadAction = MTLLoadActionClear;
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
         pass.colorAttachments[0].clearColor = MTLClearColorMake(0.5, 0.0, 0.0, 0.0);
         [[buffer renderCommandEncoderWithDescriptor:pass] endEncoding];
-        [buffer commit];
-        if (fx_metal4) {
-            [buffer waitUntilCompleted];
+        if (!fx_metal4) {
+            [buffer commit];
+            if (scheduler.UsesMetal4()) {
+                [buffer waitUntilCompleted];
+            }
         }
     }
     if (interpolator == nil) {
@@ -4663,8 +4682,13 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
     std::atomic<double>* last_real_time = &fg_last_real_time;
     id<MTLCommandQueue> queue = instance.GetCommandQueue();
     // With the Metal 4 renderer the frames are written on the Metal 4 queue, and show runs once
-    // that work is done (from its completion handlers).
+    // that work is done (from its completion handlers). What show itself draws (a VideoToolbox
+    // frame, or the frames without display-driven pacing) goes into a Metal 4 lane of its own.
     const bool frames_done = scheduler.UsesMetal4();
+    if (frames_done && !fg_show_lane) {
+        fg_show_lane = std::make_shared<Metal4::Lane>(instance.GetDevice());
+    }
+    const std::shared_ptr<Metal4::Lane> show_lane = frames_done ? fg_show_lane : nullptr;
     if (fg_event == nil) {
         fg_event = [instance.GetDevice() newEvent];
     }
@@ -4688,6 +4712,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
         PrepareFrameGenerationUpscaler();
     }
     id<MTLFXSpatialScaler> scaler = fg_upscale.scaler;
+    id scaler4 = fg_upscale.scaler4;
     id<MTLTexture> scaler_input = fg_upscale.input;
     id<MTLTexture> scaler_output = fg_upscale.output;
     const u32 scaler_width = fg_upscale.in_width;
@@ -4714,7 +4739,47 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             pacer->waiting.push_back({current, width, height, nil, 0});
             return;
         }
-        id<MTLCommandBuffer> buffer = [queue commandBuffer];
+        // With the Metal 4 renderer on frame generation's own Metal 4 lane (this runs one frame
+        // at a time, see FrameGenerationOrder), else the classic queue.
+        if (show_lane != nullptr) {
+            show_lane->MarkFrameGeneration(); // Not the game's GPU time
+        }
+        id<MTLCommandBuffer> buffer =
+            show_lane != nullptr ? show_lane->CommandBufferAdapter() : [queue commandBuffer];
+        std::vector<std::pair<id<CAMetalDrawable>, double>> presents;
+        // A drawable drawn into: on Metal 4 the pass into it waits until the display is done
+        // with it.
+        const auto use_drawable = [&](id<CAMetalDrawable> drawable) {
+            if (show_lane != nullptr && drawable != nil) {
+                show_lane->UseDrawable(drawable);
+            }
+        };
+        // Presented once the GPU has drawn it (at a time, when given): on Metal 4 the drawable
+        // itself, after the submit and the queue's signal for it.
+        const auto queue_present = [&](id<CAMetalDrawable> drawable, double at) {
+            if (show_lane != nullptr) {
+                presents.emplace_back(drawable, at);
+            } else if (at > 0.0) {
+                [buffer presentDrawable:drawable atTime:at];
+            } else {
+                [buffer presentDrawable:drawable];
+            }
+        };
+        const auto commit = [&] {
+            if (show_lane == nullptr) {
+                [buffer commit];
+                return;
+            }
+            show_lane->Submit(!presents.empty());
+            for (const auto& [drawable, at] : presents) {
+                show_lane->SignalDrawable(drawable);
+                if (at > 0.0) {
+                    [drawable presentAtTime:at];
+                } else {
+                    [drawable present];
+                }
+            }
+        };
         const auto begin = [&](id<MTLTexture> to) {
             MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
             pass.colorAttachments[0].texture = to;
@@ -4737,6 +4802,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             @autoreleasepool {
                 drawable_between = [target nextDrawable];
             }
+            use_drawable(drawable_between);
             made = drawable_between != nil;
         }
         if (made && paced) {
@@ -4753,7 +4819,8 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
         } else if (made) {
             bool scaled = false;
 #if AZAHAR_HAS_METALFX
-            if (scaler != nil) {
+            // (On Metal 4 only with its Metal 4 scaler.)
+            if (scaler != nil && (show_lane == nullptr || scaler4 != nil)) {
                 if (@available(iOS 16.0, macOS 13.0, *)) {
                     // The made frame in color at its own size, then scaled up by MetalFX.
                     id<MTLRenderCommandEncoder> convert = begin(scaler_input);
@@ -4761,11 +4828,22 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                                 MTLViewport{0.0, 0.0, static_cast<double>(scaler_width),
                                             static_cast<double>(scaler_height), 0.0, 1.0});
                     [convert endEncoding];
-                    scaler.colorTexture = scaler_input;
-                    scaler.outputTexture = scaler_output;
-                    scaler.inputContentWidth = scaler_width;
-                    scaler.inputContentHeight = scaler_height;
-                    [scaler encodeToCommandBuffer:buffer];
+                    if (show_lane != nullptr) {
+                        // MetalFX's Metal 4 scaler, its textures resident in the lane.
+                        [scaler4 setValue:scaler_input forKey:@"colorTexture"];
+                        [scaler4 setValue:scaler_output forKey:@"outputTexture"];
+                        [scaler4 setValue:@(scaler_width) forKey:@"inputContentWidth"];
+                        [scaler4 setValue:@(scaler_height) forKey:@"inputContentHeight"];
+                        ((void (*)(id, SEL, id))objc_msgSend)(
+                            scaler4, NSSelectorFromString(@"encodeToCommandBuffer:"),
+                            show_lane->CommandBufferForEffect(scaler4));
+                    } else {
+                        scaler.colorTexture = scaler_input;
+                        scaler.outputTexture = scaler_output;
+                        scaler.inputContentWidth = scaler_width;
+                        scaler.inputContentHeight = scaler_height;
+                        [scaler encodeToCommandBuffer:buffer];
+                    }
                     scaled = true;
                 }
             }
@@ -4797,7 +4875,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             // finished, instead of behind the next frames of the game on this queue.
             const u64 value = present_value->fetch_add(1, std::memory_order_relaxed) + 1;
             [buffer encodeSignalEvent:present_event value:value];
-            [buffer commit];
+            commit();
             {
                 std::scoped_lock lock{pacer->mutex};
                 pacer->slot = std::clamp(interval * 0.5, 0.008, 0.05);
@@ -4813,6 +4891,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
         @autoreleasepool {
             drawable_current = [target nextDrawable];
         }
+        use_drawable(drawable_current);
         if (drawable_current != nil) {
             id<MTLRenderCommandEncoder> draw = begin(drawable_current.texture);
             EncodeFullscreen(draw, color_pipeline, color_sampler, current, width, height);
@@ -4844,7 +4923,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             [drawable_between addPresentedHandler:^(id<MTLDrawable> presented) {
               RecordPresentedTime(presented.presentedTime);
             }];
-            [buffer presentDrawable:drawable_between atTime:made_time];
+            queue_present(drawable_between, made_time);
         } else {
             // Not before a frame that is already on its way.
             real_time = std::max(now, previous_real > 0.0 ? previous_real + 0.008 : now);
@@ -4853,14 +4932,10 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             [drawable_current addPresentedHandler:^(id<MTLDrawable> presented) {
               RecordPresentedTime(presented.presentedTime);
             }];
-            if (real_time > now) {
-                [buffer presentDrawable:drawable_current atTime:real_time];
-            } else {
-                [buffer presentDrawable:drawable_current];
-            }
+            queue_present(drawable_current, real_time > now ? real_time : 0.0);
             last_real_time->store(real_time, std::memory_order_relaxed);
         }
-        [buffer commit];
+        commit();
     });
 
     // The stages of making frames (GPU Pass Timing).
