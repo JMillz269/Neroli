@@ -12,8 +12,9 @@ import VideoToolbox
 /// (VideoToolbox, iOS 26). The renderer draws each frame into one of the slots; a slot is a Metal
 /// texture on top of a pixel buffer, because the interpolation works on pixel buffers.
 ///
-/// Everything here runs on the renderer's thread.
-final class FrameGenerator: NSObject, AZFrameGenerating {
+/// prepare and texture run on the renderer's thread; interpolate runs on the GPU's completion
+/// threads, for up to two frames at once (so it takes a lock).
+final class FrameGenerator: NSObject, AZFrameGenerating, @unchecked Sendable {
     static let shared = FrameGenerator()
 
     /// Whether this iOS version and device can interpolate frames.
@@ -33,17 +34,22 @@ final class FrameGenerator: NSObject, AZFrameGenerating {
 
     private static let pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
 
-    private static let slotCount = 4
+    /// As many as the renderer uses (FG_SLOTS): two frames being made at once read and write
+    /// the copies of three real frames and three made frames.
+    private static let slotCount = 8
 
     private var slots: [Slot] = []
     /// The VTFrameProcessor, kept as AnyObject so this file also builds for older iOS versions.
     private var processor: AnyObject?
-    private var frameCounter: Int64 = 0
+    /// Held while a frame is handed to the processor (two callbacks can come at once).
+    private let lock = NSLock()
     nonisolated(unsafe) private static var failures = 0
 
     func prepare(device: MTLDevice, width: Int, height: Int) -> Bool {
+        lock.lock()
         slots = []
         processor = nil
+        lock.unlock()
         guard #available(iOS 26.0, *) else { return false }
         return prepareSession(device: device, width: width, height: height)
     }
@@ -95,9 +101,10 @@ final class FrameGenerator: NSObject, AZFrameGenerating {
             return false
         }
         Self.log("frame interpolation started for \(width)x\(height) frames")
+        lock.lock()
         self.slots = created
         self.processor = processor
-        self.frameCounter = 0
+        lock.unlock()
         return true
     }
 
@@ -147,27 +154,32 @@ final class FrameGenerator: NSObject, AZFrameGenerating {
     }
 
     func texture(slot: Int, plane: Int) -> MTLTexture? {
+        lock.lock()
+        defer { lock.unlock() }
         guard slots.indices.contains(slot) else { return nil }
         return plane == 0 ? slots[slot].luma : slots[slot].chroma
     }
 
-    func interpolate(from previous: Int, to current: Int, into destination: Int,
+    func interpolate(from previous: Int, to current: Int, into destination: Int, frame: Int64,
                      completion: @escaping (Bool) -> Void) -> Bool {
         guard #available(iOS 26.0, *) else { return false }
-        return start(from: previous, to: current, into: destination, completion: completion)
+        lock.lock()
+        defer { lock.unlock() }
+        return start(from: previous, to: current, into: destination, frame: frame,
+                     completion: completion)
     }
 
     @available(iOS 26.0, *)
-    private func start(from previous: Int, to current: Int, into destination: Int,
+    private func start(from previous: Int, to current: Int, into destination: Int, frame: Int64,
                        completion: @escaping (Bool) -> Void) -> Bool {
         guard let processor = processor as? VTFrameProcessor,
               slots.indices.contains(previous), slots.indices.contains(current),
               slots.indices.contains(destination)
         else { return false }
 
-        // The frames get increasing times, the made frame sits halfway between its neighbours.
-        frameCounter += 1
-        let n = frameCounter
+        // The frames get increasing times by their number from the renderer (two can start in
+        // either order), the made frame sits halfway between its neighbours.
+        let n = frame + 1
         guard let previousFrame = VTFrameProcessorFrame(
                 buffer: slots[previous].buffer,
                 presentationTimeStamp: CMTime(value: 2 * (n - 1), timescale: 60)),

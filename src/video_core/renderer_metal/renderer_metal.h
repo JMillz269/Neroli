@@ -107,9 +107,11 @@ struct FrameGeneratorHooks {
     /// 4:2:0 YCbCr, the only format the interpolation takes. nullptr when there is none.
     std::function<void*(u32 slot, u32 plane)> texture;
     /// Starts making the frame between `previous` and `current` into `destination` (the planes
-    /// must be written already). `done` is called on another thread when it is finished, with
-    /// whether it worked. Returns false when it could not start (`done` is not called then).
-    std::function<bool(u32 previous, u32 current, u32 destination,
+    /// must be written already). `frame` numbers the real frame in `current`: the one in
+    /// `previous` is `frame` - 1 (two can be on their way at once, and may start in either
+    /// order). `done` is called on another thread when it is finished, with whether it worked.
+    /// Returns false when it could not start (`done` is not called then).
+    std::function<bool(u32 previous, u32 current, u32 destination, u64 frame,
                        std::function<void(bool made)> done)>
         interpolate;
 };

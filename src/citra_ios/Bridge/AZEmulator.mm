@@ -508,11 +508,12 @@ const char* ThermalStateName() {
     hooks.texture = [generator](u32 slot, u32 plane) -> void* {
         return (__bridge void*)[generator textureForSlot:slot plane:plane];
     };
-    hooks.interpolate = [generator](u32 previous, u32 current, u32 destination,
+    hooks.interpolate = [generator](u32 previous, u32 current, u32 destination, u64 frame,
                                     std::function<void(bool)> done) {
         return [generator interpolateFromSlot:previous
                                        toSlot:current
                                      intoSlot:destination
+                                        frame:static_cast<int64_t>(frame)
                                    completion:^(BOOL made) {
                                      done(made);
                                    }] == YES;

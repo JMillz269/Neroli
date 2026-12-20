@@ -660,9 +660,13 @@ private:
 
     // Frame generation (see FrameGeneratorHooks). A frame of the game is drawn at full size into
     // a color picture, which is what is shown as the real frame. A smaller copy of the screens'
-    // area goes into one of four slots; the interpolation makes the frame between the copies of
+    // area goes into one of the slots; the interpolation makes the frame between the copies of
     // the previous frame and this one, which is scaled back up and shown before the real frame.
-    static constexpr u32 FG_SLOTS = 4;
+    // VideoToolbox (FrameGeneratorHooks) writes the made frame into a slot as well, FG_SLOTS / 2
+    // ahead of the frame's own copy: with two frames being made at once, the copies of three real
+    // frames are read or written (the one before both, and theirs) and the made frames of three
+    // (the two being made, and the one the display may still be drawing), all in different slots.
+    static constexpr u32 FG_SLOTS = 8;
     // Enough for the frames that wait for the display with display-driven pacing, with two being
     // made at once (FG_IN_FLIGHT): the pair on screen and the one waiting, plus the two in
     // progress. Real frames: on screen, waiting, two being made (one ring entry to spare).
@@ -689,9 +693,6 @@ private:
     /// every frame that came during that time was dropped (half of them in Majora's Mask 3D).
     std::atomic<int> fg_busy{0};
     static constexpr int FG_IN_FLIGHT = 2;
-    /// Whether the last frame started was made by VideoToolbox: its planes (FG_SLOTS) are not
-    /// safe for a second frame while it is being made, so then only one at a time.
-    bool fg_last_vt{false};
     /// Shows the frames in the order they were started, whichever callback comes first (the
     /// interpolation's queue, the game's queue, VideoToolbox), one at a time.
     struct FrameGenerationOrder {
@@ -876,7 +877,7 @@ private:
     std::array<u64, 2> vt_overlay_mask_frame{~0ULL, ~0ULL};
     u32 vt_overlay_index = 0;
     bool vt_overlay_now = false; ///< This frame's mask was drawn
-    std::array<id<MTLTexture>, 3> vt_overlay_alpha{};
+    std::array<id<MTLTexture>, FG_MADE> vt_overlay_alpha{}; ///< As many as made frames
     u32 vt_overlay_alpha_index = 0;
     u32 vt_overlay_used = 0; ///< VideoToolbox frames with the 2D mask over them (log)
     u32 vt_overlay_unused = 0;
@@ -4350,10 +4351,12 @@ bool RendererMetal::EncodeMetalFX(__strong id<MTLCommandBuffer>& buffer, id<MTLT
 void RendererMetal::RenderGenerated(CAMetalLayer* target,
                                     const Layout::FramebufferLayout& layout) {
     // The frames go to the screen from the callbacks of the interpolation, in the order they were
-    // started (FrameGenerationOrder). Up to FG_IN_FLIGHT are made at once with MetalFX (one with
-    // VideoToolbox); with that many still on their way, this frame is dropped: the emulation never
-    // waits for frame generation.
-    const int in_flight_limit = (fg_metalfx && !fg_last_vt) ? FG_IN_FLIGHT : 1;
+    // started (FrameGenerationOrder). Up to FG_IN_FLIGHT are made at once, with MetalFX or
+    // VideoToolbox (with one at a time, VideoToolbox dropped a third of the game's frames in
+    // Majora's Mask 3D whenever iOS lowered the GPU's clock: 18 ms of GPU a frame); with that
+    // many still on their way, this frame is dropped: the emulation never waits for frame
+    // generation.
+    const int in_flight_limit = FG_IN_FLIGHT;
     if (fg_busy.load(std::memory_order_acquire) >= in_flight_limit) {
         // A frame whose interpolation never reports back (seen as both screens staying black
         // while the game runs on) must not hold every later frame back forever: after a while
@@ -4458,7 +4461,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
     const u32 previous = fg_prev >= 0 ? static_cast<u32>(fg_prev) : 0;
     const bool make_between = fg_prev >= 0;
     const u32 source = fg_cur;
-    const u32 destination = (fg_cur + 2) % FG_SLOTS;
+    const u32 destination = (fg_cur + FG_SLOTS / 2) % FG_SLOTS;
     id<MTLTexture> between_luma = (__bridge id<MTLTexture>)g_fg_hooks.texture(destination, 0);
     id<MTLTexture> between_chroma = (__bridge id<MTLTexture>)g_fg_hooks.texture(destination, 1);
 
@@ -5237,8 +5240,10 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
           return;
       }
       const auto start = std::chrono::steady_clock::now();
-      const bool started = interpolate(previous, source, destination, [show, start, failures,
-                                                                      deliver](bool ok) {
+      // The frames' numbers (their place in the order shown), so the interpolation's times stay
+      // right when two frames' callbacks come in the other order.
+      const bool started = interpolate(previous, source, destination, sequence,
+                                       [show, start, failures, deliver](bool ok) {
           if (ok) {
               const auto took = std::chrono::steady_clock::now() - start;
               const u64 took_ns = static_cast<u64>(
@@ -5260,7 +5265,6 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
     }];
     scheduler.Flush();
 
-    fg_last_vt = !use_fx && make_between;
     fg_prev = static_cast<int>(fg_cur);
     fg_prev_color = static_cast<int>(fg_color_index);
     fg_cur = (fg_cur + 1) % FG_SLOTS;
