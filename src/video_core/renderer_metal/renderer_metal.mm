@@ -1144,11 +1144,11 @@ void RendererMetal::PrepareRendertarget() {
     fg_frame_still = rasterizer.FrameStill();
     const auto& framebuffer_config = pica.regs.framebuffer_config;
     const auto& regs_lcd = pica.regs_lcd;
-    // Which copies are which screen's pictures (by the framebuffers they go to): both eyes and
-    // both of the double buffer of the top screen, both of the bottom screen's.
+    // Which copies are which screen's pictures (by the framebuffers they go to): the top screen's
+    // left eye (shown) and right eye, both of each double buffer, and the bottom screen's.
     rasterizer.SetScreenAddresses(
-        {framebuffer_config[0].address_left1, framebuffer_config[0].address_left2,
-         framebuffer_config[0].address_right1, framebuffer_config[0].address_right2},
+        {framebuffer_config[0].address_left1, framebuffer_config[0].address_left2},
+        {framebuffer_config[0].address_right1, framebuffer_config[0].address_right2},
         {framebuffer_config[1].address_left1, framebuffer_config[1].address_left2});
     for (u32 i = 0; i < 3; i++) {
         const u32 fb_id = i == 2 ? 1 : 0;

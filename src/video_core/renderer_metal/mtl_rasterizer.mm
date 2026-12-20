@@ -2674,9 +2674,9 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
             best = &candidate;
         }
     }
-    // The top screen's picture: copied into one of the top screen's framebuffers (either eye,
-    // either of its double buffer: the game's addresses, SetScreenAddresses) with draws since the
-    // last copy (best). The picture is done (its jitter is the one its draws had,
+    // The top screen's picture: copied into one of the top screen's left eye framebuffers (either
+    // of its double buffer: the game's addresses, SetScreenAddresses) with draws since the last
+    // copy (best); a copy into the right eye's is neither (see SetScreenAddresses). The picture is done (its jitter is the one its draws had,
     // DepthCandidate::jitter), and the next one gets the next; the color buffer its draws went
     // to is the top screen's (top_sources). A copy into the bottom screen's is the bottom
     // screen's picture, whatever texture it was drawn in: Majora's Mask 3D copies it first each
@@ -2710,10 +2710,9 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
             }
         }
     }
-    // Every copy of the top screen's picture with new draws ends one, also a second in the same
-    // frame (Majora's Mask 3D draws its two eyes into one color buffer and copies each to its
-    // framebuffer). Taken for one picture (9e8498c), the frames of motion held both, and a
-    // quarter of the draws found no match in the frame before.
+    // Every copy of the top screen's (left eye's) picture with new draws ends one: once a frame
+    // in Majora's Mask 3D, whose right eye is drawn after it into the same color buffer and goes
+    // into the next frame of motion, in the same place in each.
     const bool picture_ends = top_picture;
     if (picture_ends) {
         EndPicture();

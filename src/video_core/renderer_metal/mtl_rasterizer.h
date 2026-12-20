@@ -276,18 +276,23 @@ public:
         return picture_frame;
     }
     /// The framebuffers the screens show (the display configuration: both of each double
-    /// buffer, and the top screen's right eye). The top screen's picture is the one copied into
-    /// one of the top screen's (with new draws since the last copy), and the color buffer its
-    /// draws went to is the top screen's (TopSource). Both by the game's addresses, not by the
-    /// textures drawn into: the rasterizer cache moves textures between surfaces, and Majora's
-    /// Mask 3D, whose bottom screen is copied out of an address inside the top screen's buffer,
-    /// after some loads of Clock Town drew its bottom screen into a texture that had been the top
-    /// screen's. Its copy was then taken for the end of the top screen's picture: the jitter
-    /// moved on in the middle of the frame (every edge doubled) and the frames of motion were cut
-    /// in two (speckles moving), from one visit to the next.
-    /// The last few of each screen are kept (a game may move its framebuffers around and copy
-    /// into one before the display shows it); one the other screen shows now is dropped.
-    void SetScreenAddresses(const std::array<PAddr, 4>& top, const std::array<PAddr, 2>& bottom) {
+    /// buffer). The top screen's picture is the one copied into one of the top screen's left
+    /// eye framebuffers (with new draws since the last copy), the one shown, and the color buffer
+    /// its draws went to is the top screen's (top_sources). The right eye's copy is no picture of
+    /// its own: Majora's Mask 3D draws both eyes into one color buffer and copies each out, and
+    /// with the right eye's copy ending a picture its frames of motion matched the left eye to the
+    /// right eye of the frame before, and the jitter stepped twice a frame (speckles standing
+    /// still). By the game's addresses, not by the textures drawn into: the rasterizer cache moves
+    /// textures between surfaces, and Majora's Mask 3D, whose bottom screen is copied out of an
+    /// address inside the top screen's buffer, after some loads of Clock Town drew its bottom
+    /// screen into a texture that had been the top screen's, and its copy was taken for the end
+    /// of the top screen's picture (every edge doubled, from one visit to the next).
+    /// The last few of each are kept (a game may move its framebuffers around and copy into one
+    /// before the display shows it); one another screen (or eye) shows now is dropped, and a right
+    /// eye framebuffer that is also a left one (3D off) counts as the left one.
+    void SetScreenAddresses(const std::array<PAddr, 2>& top_left,
+                            const std::array<PAddr, 2>& top_right,
+                            const std::array<PAddr, 2>& bottom) {
         const auto remember = [](auto& history, PAddr address) {
             if (address == 0) {
                 return;
@@ -309,14 +314,30 @@ public:
                 }
             }
         };
-        for (const PAddr address : bottom) {
-            forget(top_screen_addresses, address);
-        }
-        for (const PAddr address : top) {
+        const auto is_left = [&top_left](PAddr address) {
+            return address != 0 && (address == top_left[0] || address == top_left[1]);
+        };
+        for (const PAddr address : top_left) {
+            forget(top_right_addresses, address);
             forget(bottom_screen_addresses, address);
         }
-        for (const PAddr address : top) {
+        for (const PAddr address : top_right) {
+            if (!is_left(address)) {
+                forget(top_screen_addresses, address);
+                forget(bottom_screen_addresses, address);
+            }
+        }
+        for (const PAddr address : bottom) {
+            forget(top_screen_addresses, address);
+            forget(top_right_addresses, address);
+        }
+        for (const PAddr address : top_left) {
             remember(top_screen_addresses, address);
+        }
+        for (const PAddr address : top_right) {
+            if (!is_left(address)) {
+                remember(top_right_addresses, address);
+            }
         }
         for (const PAddr address : bottom) {
             remember(bottom_screen_addresses, address);
@@ -470,7 +491,8 @@ private:
     u64 jitter_paste_picture = 0;
     bool jitter_others_logged = true;
     std::array<f32, 2> jitter_viewport{}; ///< JitterViewport
-    std::array<PAddr, 8> top_screen_addresses{};    ///< SetScreenAddresses (0: none)
+    std::array<PAddr, 6> top_screen_addresses{};    ///< Left eye, SetScreenAddresses (0: none)
+    std::array<PAddr, 6> top_right_addresses{};     ///< SetScreenAddresses (0: none)
     std::array<PAddr, 4> bottom_screen_addresses{}; ///< SetScreenAddresses (0: none)
     /// A color buffer (its address) the pictures of a screen were drawn in, and the swap_frames
     /// it was last seen: the top screen's (with temporal anti-aliasing the draws into one get the
