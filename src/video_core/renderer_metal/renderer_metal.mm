@@ -35,6 +35,7 @@
 #include "video_core/renderer_metal/mtl_scheduler.h"
 #include "video_core/renderer_metal/mtl_utility_shaders.h"
 #include "video_core/renderer_metal/renderer_metal.h"
+#include "video_core/renderer_metal4/m4_lane.h"
 
 #import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
@@ -76,6 +77,9 @@ struct DisplayPacer {
     /// A queue for display sync frames only: on the game's queue the drawing of a frame waited
     /// behind the work of the next frames and often missed its refresh at 120 Hz.
     id<MTLCommandQueue> present_queue = nil;
+    /// With the Metal 4 renderer: a Metal 4 lane of its own instead of the queues above, used only
+    /// on the display link's thread (its own Metal 4 queue, residency, drawable waits).
+    std::unique_ptr<Metal4::Lane> m4;
     // Counted per second and logged by the display link, to tell why a frame was shown a refresh
     // late: it was not handed over in time (the emulation), or it was handed over but reached the
     // screen at a later refresh than asked for (drawing or presenting too slowly).
@@ -204,6 +208,42 @@ API_AVAILABLE(ios(17.0), macos(14.0), tvos(17.0))
     }
     id<CAMetalDrawable> drawable = update.drawable;
     if (drawable == nil || next.texture == nil) {
+        return;
+    }
+    if (p->m4) {
+        // On the pacer's Metal 4 lane: after the frame's GPU work (its event, if it has one),
+        // once the display is done with the drawable; then the drawable is presented.
+        Metal4::Lane& lane = *p->m4;
+        if (next.event != nil && !repeat) {
+            lane.WaitForEvent(next.event, next.value);
+        }
+        lane.UseDrawable(drawable);
+        lane.MarkFrameGeneration(); // Not the game's GPU time
+        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = drawable.texture;
+        pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> draw =
+            [lane.CommandBufferAdapter() renderCommandEncoderWithDescriptor:pass];
+        p->draw(draw, next);
+        [draw endEncoding];
+        lane.Submit(true);
+        lane.SignalDrawable(drawable);
+        if (!repeat) {
+            std::atomic<u32>* late = &p->presented_late;
+            const std::shared_ptr<Metal::DisplayPacer> keep = p;
+            [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
+              Metal::RecordPresentedTime(presented.presentedTime);
+              if (presented.presentedTime <= 0.0) {
+                  keep->presented_dropped.fetch_add(1, std::memory_order_relaxed);
+                  keep->last_late.store(target, std::memory_order_relaxed);
+              } else if (presented.presentedTime > target + 0.002) {
+                  late->fetch_add(1, std::memory_order_relaxed);
+                  keep->last_late.store(presented.presentedTime, std::memory_order_relaxed);
+              }
+            }];
+        }
+        [drawable present];
         return;
     }
     const bool own_queue = (next.event != nil || repeat) && p->present_queue != nil;
@@ -4622,6 +4662,9 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
     std::atomic<u32>* failures = &fg_failures;
     std::atomic<double>* last_real_time = &fg_last_real_time;
     id<MTLCommandQueue> queue = instance.GetCommandQueue();
+    // With the Metal 4 renderer the frames are written on the Metal 4 queue, and show runs once
+    // that work is done (from its completion handlers).
+    const bool frames_done = scheduler.UsesMetal4();
     if (fg_event == nil) {
         fg_event = [instance.GetDevice() newEvent];
     }
@@ -4658,6 +4701,19 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             return; // Given up on: a newer frame owns the screen now
         }
         made = made && (use_fx || (between_luma != nil && between_chroma != nil));
+        if (paced && frames_done && (!made || use_fx)) {
+            // On the Metal 4 queue the frames are finished by now (this runs from the completion
+            // of the made frame's submit, or of the game's): nothing to draw here (MetalFX wrote
+            // the made frame whole) and nothing for the display link to wait for.
+            made = made && made_texture != nil;
+            std::scoped_lock lock{pacer->mutex};
+            pacer->slot = std::clamp(interval * 0.5, 0.008, 0.05);
+            if (made) {
+                pacer->waiting.push_back({made_texture, width, height, nil, 0});
+            }
+            pacer->waiting.push_back({current, width, height, nil, 0});
+            return;
+        }
         id<MTLCommandBuffer> buffer = [queue commandBuffer];
         const auto begin = [&](id<MTLTexture> to) {
             MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -5152,7 +5208,11 @@ bool RendererMetal::StartPacer(CAMetalLayer* layer) {
         }
         auto pacer = std::make_shared<DisplayPacer>();
         pacer->command_queue = instance.GetCommandQueue();
-        pacer->present_queue = [instance.GetDevice() newCommandQueue];
+        if (scheduler.UsesMetal4()) {
+            pacer->m4 = std::make_unique<Metal4::Lane>(instance.GetDevice());
+        } else {
+            pacer->present_queue = [instance.GetDevice() newCommandQueue];
+        }
         pacer->min_waiting =
             GetQualityOptions().frame_generation > 0 && GetQualityOptions().frame_generation_buffer
                 ? 2u
@@ -5209,7 +5269,8 @@ bool RendererMetal::StartPacer(CAMetalLayer* layer) {
         fg_pacer_done = done;
         fg_pacer_layer = layer;
         fg_pacer_hz = hz;
-        LOG_INFO(Render, "Frame generation: display-driven pacing at {} Hz", hz);
+        LOG_INFO(Render, "Frame generation: display-driven pacing at {} Hz{}", hz,
+                 pacer->m4 ? " (drawn on a Metal 4 queue)" : "");
         return true;
     }
     return false;
