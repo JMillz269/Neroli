@@ -960,7 +960,9 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
     traits.alpha_test =
         output_merger.alpha_test.enable.Value() != 0 &&
         output_merger.alpha_test.func.Value() != Pica::FramebufferRegs::CompareFunc::Always;
-    if (GetQualityOptions().cost_probe && !shadow_rendering &&
+    // Only while the log is written: its result is nowhere else, and its switch is greyed out
+    // without the log, while parts of the picture went on disappearing.
+    if (GetQualityOptions().cost_probe && StatisticsEnabled() && !shadow_rendering &&
         CostProbeSkips(PipelineCache::HashOf(fragment), traits.alpha_test, key.blend_enable != 0,
                        regs.lighting.disable == 0)) {
         return true;
