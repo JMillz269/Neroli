@@ -19,6 +19,8 @@ final class EmulationSession: ObservableObject {
     @Published private(set) var shaderBuildProgress: Double?
     /// Progress of reading the game into memory while it boots (Preload Game into Memory).
     @Published private(set) var gamePreloadProgress: Double?
+    /// Progress of loading the texture pack into memory (Preload Custom Textures).
+    @Published private(set) var texturePreloadProgress: Double?
     /// Average GPU time and time the emulation thread waited for the GPU, per frame, in ms.
     @Published private(set) var gpuMs: Double = 0
     @Published private(set) var stallMs: Double = 0
@@ -294,6 +296,8 @@ final class EmulationSession: ObservableObject {
                 self.setIfChanged(\.shaderBuildProgress, progress >= 0 ? progress : nil)
                 let preload = AZEmulator.shared.gamePreloadProgress
                 self.setIfChanged(\.gamePreloadProgress, preload >= 0 ? preload : nil)
+                let textures = AZEmulator.shared.texturePreloadProgress
+                self.setIfChanged(\.texturePreloadProgress, textures >= 0 ? textures : nil)
             }
         }
     }

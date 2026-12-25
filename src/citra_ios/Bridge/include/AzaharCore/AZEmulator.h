@@ -215,6 +215,9 @@ typedef NS_ENUM(NSInteger, AZCompressStatus) {
 /// Progress (0 to 1) of reading the game into memory while it boots (Preload Game into Memory),
 /// negative otherwise.
 @property(nonatomic, readonly) double gamePreloadProgress;
+/// Progress (0 to 1) of loading the game's texture pack into memory while it boots (Preload Custom
+/// Textures), negative otherwise.
+@property(nonatomic, readonly) double texturePreloadProgress;
 /// Average GPU time, time the emulation thread waited for the GPU, and draw calls per frame.
 @property(nonatomic, readonly) double gpuMilliseconds;
 @property(nonatomic, readonly) double stallMilliseconds;

@@ -7,6 +7,13 @@ import SwiftUI
 
 /// Full screen emulation: the rendered 3DS screens, the on-screen controller and a menu.
 struct EmulationView: View {
+    /// What the progress shown while a game boots is of.
+    private var loadingTitle: String {
+        if session.gamePreloadProgress != nil { return "Loading Game into Memory" }
+        if session.texturePreloadProgress != nil { return "Loading Texture Pack" }
+        return "Building Shaders"
+    }
+
     @EnvironmentObject private var session: EmulationSession
     @EnvironmentObject private var settings: AppSettings
     @EnvironmentObject private var controllerLayout: ControllerLayoutStore
@@ -205,9 +212,10 @@ struct EmulationView: View {
             .allowsHitTesting(false)
         }
 
-        if let progress = session.gamePreloadProgress ?? session.shaderBuildProgress {
+        if let progress = session.gamePreloadProgress ?? session.texturePreloadProgress
+            ?? session.shaderBuildProgress {
             VStack(spacing: 8) {
-                Text(session.gamePreloadProgress != nil ? "Loading Game into Memory" : "Building Shaders")
+                Text(loadingTitle)
                     .font(.headline)
                 ProgressView(value: progress)
                     .frame(width: 180)

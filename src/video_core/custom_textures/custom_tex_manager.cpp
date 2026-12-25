@@ -214,17 +214,21 @@ void CustomTexManager::PrepareDumping(u64 title_id) {
     WritePackConfigTemplate(pack_config);
 }
 
-void CustomTexManager::PreloadTextures(const std::atomic_bool& stop_run,
-                                       const VideoCore::DiskResourceLoadCallback& callback) {
+bool CustomTexManager::PreloadTextures(const std::atomic_bool& stop_run,
+                                       const VideoCore::DiskResourceLoadCallback& callback,
+                                       u64 max_memory) {
     u64 size_sum = 0;
     std::size_t preloaded = 0;
+    bool complete = false;
     const u64 sys_mem = Common::GetMemInfo().total_physical_memory;
     const u64 recommended_min_mem = 2_GiB;
 
     // keep 2GiB memory for system stability if system RAM is 4GiB+ - use half of memory in other
     // cases
-    const u64 max_mem =
-        (sys_mem / 2 < recommended_min_mem) ? (sys_mem / 2) : (sys_mem - recommended_min_mem);
+    const u64 max_mem = max_memory != 0 ? max_memory
+                        : (sys_mem / 2 < recommended_min_mem)
+                            ? (sys_mem / 2)
+                            : (sys_mem - recommended_min_mem);
 
     workers->QueueWork([&]() {
         for (auto& [hash, material] : material_map) {
@@ -243,9 +247,19 @@ void CustomTexManager::PreloadTextures(const std::atomic_bool& stop_run,
             }
             preloaded++;
         }
+        complete = true;
     });
     workers->WaitForRequests();
-    async_custom_loading = false;
+    if (complete) {
+        // Everything is in memory. Otherwise the rest keep loading as the settings say: without
+        // the background each one would stop the game when it first shows.
+        async_custom_loading = false;
+    }
+    return complete;
+}
+
+std::size_t CustomTexManager::NumMaterials() const noexcept {
+    return material_map.size();
 }
 
 void CustomTexManager::DumpTexture(const SurfaceParams& params, u32 level, std::span<u8> data,

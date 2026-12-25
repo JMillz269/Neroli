@@ -64,6 +64,7 @@ extern int g_fastmem_handler_state;
 #include "core/frontend/applets/default_applets.h"
 #include "core/hle/service/service.h"
 #include "core/loader/loader.h"
+#include "video_core/custom_textures/custom_tex_manager.h"
 #include "video_core/gpu.h"
 #include "video_core/pica/pica_core.h"
 #include "video_core/renderer_base.h"
@@ -259,6 +260,47 @@ std::string PreloadGame(const std::string& filepath, bool keep_compressed,
     return {};
 }
 
+/// Loads the images of the game's texture pack into memory before the game starts (Preload Custom
+/// Textures). Returns a message for the user when not all of them fit.
+std::string PreloadTexturePack(Core::System& system, const std::atomic<bool>& stop,
+                               std::atomic<double>& progress) {
+    auto& textures = system.CustomTexManager();
+    const std::size_t count = textures.NumMaterials();
+    if (count == 0) {
+        return {};
+    }
+    const std::string not_all = "Not enough memory to preload the whole texture pack. The rest is "
+                                "loaded as the game needs it.";
+    // As for the game itself (PreloadGame): iOS ends an app that goes over its limit, which is far
+    // below the memory of the device.
+    constexpr u64 HEADROOM = 1536ULL << 20;
+    const u64 available = os_proc_available_memory();
+    if (available <= HEADROOM) {
+        LOG_WARNING(Frontend,
+                    "Preload: no memory for the texture pack, iOS leaves the app {} MiB (at least "
+                    "{} MiB stay free for the game itself)",
+                    available >> 20, HEADROOM >> 20);
+        return not_all;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    std::atomic<std::size_t> loaded{0};
+    progress = 0.0;
+    const bool complete = textures.PreloadTextures(
+        stop,
+        [&](VideoCore::LoadCallbackStage, std::size_t value, std::size_t, const std::string&) {
+            loaded.store(value + 1, std::memory_order_relaxed);
+            progress = static_cast<double>(value + 1) / static_cast<double>(count);
+        },
+        available - HEADROOM);
+    progress = -1.0;
+    const double seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    LOG_INFO(Frontend,
+             "Preload: {} of {} textures of the pack in memory in {:.1f} s ({} MiB of memory left)",
+             loaded.load(), count, seconds, os_proc_available_memory() >> 20);
+    return complete || stop.load(std::memory_order_relaxed) ? std::string{} : not_all;
+}
+
 NSString* FindEntryWithLength(NSString* directory, NSUInteger length) {
     NSArray<NSString*>* contents =
         [[NSFileManager defaultManager] contentsOfDirectoryAtPath:directory error:nil];
@@ -451,6 +493,7 @@ const char* ThermalStateName() {
     std::atomic<double> _displayFps;
     std::atomic<double> _shaderProgress;
     std::atomic<double> _preloadProgress;
+    std::atomic<double> _texturePreloadProgress;
     std::atomic<double> _gpuMs;
     std::atomic<double> _stallMs;
     std::atomic<double> _drawsPerFrame;
@@ -577,6 +620,7 @@ const char* ThermalStateName() {
         _displayFps = 0.0;
         _shaderProgress = -1.0;
         _preloadProgress = -1.0;
+        _texturePreloadProgress = -1.0;
         _gpuMs = 0.0;
         _stallMs = 0.0;
         _drawsPerFrame = 0.0;
@@ -629,6 +673,10 @@ const char* ThermalStateName() {
 
 - (double)gamePreloadProgress {
     return _preloadProgress.load();
+}
+
+- (double)texturePreloadProgress {
+    return _texturePreloadProgress.load();
 }
 
 - (double)gpuMilliseconds {
@@ -1374,6 +1422,20 @@ const char* ThermalStateName() {
         movie.StartRecording(movie_path, movie_author);
     } else if (movie_mode == 2) {
         movie.StartPlayback(movie_path);
+    }
+
+    if (Settings::values.custom_textures.GetValue() &&
+        Settings::values.preload_textures.GetValue()) {
+        const std::string problem =
+            PreloadTexturePack(system, _stopRequested, _texturePreloadProgress);
+        if (!problem.empty()) {
+            NSString* message = [NSString stringWithUTF8String:problem.c_str()];
+            dispatch_async(dispatch_get_main_queue(), ^{
+              if (self.onToast) {
+                  self.onToast(message);
+              }
+            });
+        }
     }
 
     system.GPU().ApplyPerProgramSettings(program_id);

@@ -66,9 +66,17 @@ public:
     /// Saves the pack configuration file template to the dump directory if it doesn't exist.
     void PrepareDumping(u64 title_id);
 
-    /// Preloads all registered custom textures
-    void PreloadTextures(const std::atomic_bool& stop_run,
-                         const VideoCore::DiskResourceLoadCallback& callback);
+    /**
+     * Preloads all registered custom textures, on a worker while the caller waits.
+     * @param max_memory Stops once the images take this many bytes, 0 for a limit made from the
+     * memory of the system (a system that limits each app needs its own).
+     * @returns Whether all of them were loaded. The rest are loaded when the game needs them.
+     */
+    bool PreloadTextures(const std::atomic_bool& stop_run,
+                         const VideoCore::DiskResourceLoadCallback& callback, u64 max_memory = 0);
+
+    /// How many textures of the game the pack replaces.
+    std::size_t NumMaterials() const noexcept;
 
     /// Saves the provided pixel data described by params to disk as png
     void DumpTexture(const SurfaceParams& params, u32 level, std::span<u8> data, u64 data_hash);

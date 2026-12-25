@@ -775,7 +775,7 @@ struct GraphicsSettingsView: View {
                 InfoHeader("Texture Packs") {
                     HelpList([
                         HelpItem("Custom Textures", "Replaces the textures of a game with the images in Files › Neroli › load › textures › the game's title ID."),
-                        HelpItem("Preload Custom Textures", "Loads all of a pack's images when the game starts: more memory and a longer start, no stutter when a texture first appears."),
+                        HelpItem("Preload Custom Textures", "Loads all of a pack's images when the game starts: more memory and a longer start, no stutter when a texture first appears. What does not fit in the memory iOS gives the app is loaded when the game needs it."),
                         HelpItem("Load Custom Textures in the Background", "Without preloading, loads each image as it is needed without stopping the game."),
                         HelpItem("Dump Textures", "Saves the textures a game uses to Files › Neroli › dump › textures, to make a pack."),
                         HelpItem(note: "These apply the next time a game starts."),
