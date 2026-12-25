@@ -342,10 +342,7 @@ public:
     void Flush();
 
     /// Marks the command buffer being recorded as the presentation one for GpuStats::present_ns.
-    void MarkPresentation() {
-        presentation_tick = current_tick;
-        NotePassTimingFrame();
-    }
+    void MarkPresentation();
 
     /// Commits the current command buffer and waits for all GPU work to complete.
     void Finish();

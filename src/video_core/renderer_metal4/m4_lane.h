@@ -92,6 +92,11 @@ public:
     /// completion handler's GPU times).
     void MarkFrameGeneration();
 
+    /// The next command buffer submitted with work in it is the presentation (GpuStats::
+    /// present_ns), whether Submit or an event (SignalEvent, WaitForEvent) submits it. Call it
+    /// before recording, with nothing recorded since the last submit.
+    void MarkPresentation();
+
     /// Whether completion handlers wait for a submit (Flush submits even without work then).
     bool HasPendingHandlers() const;
 

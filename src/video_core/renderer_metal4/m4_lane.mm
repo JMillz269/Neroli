@@ -100,6 +100,8 @@ struct Lane::Impl {
     id<MTL4ArgumentTable> compute_table = nil;
 
     // Presentation on Metal 4.
+    bool presentation_next = false; ///< Lane::MarkPresentation
+
     /// MetalFX's Metal 4 effects are made with it (see Lane::Compiler).
     id<MTL4Compiler> compiler = nil;
     /// Signalled once all work before an effect is done; the effect waits for it (its fence).
@@ -1430,6 +1432,10 @@ void Lane::MarkFrameGeneration() {
     impl->Begin().frame_generation = true;
 }
 
+void Lane::MarkPresentation() {
+    impl->presentation_next = true;
+}
+
 id Lane::CommandBufferForEffect(id effect) {
     Impl::Slot& slot = impl->Begin();
     // The textures of MetalFX's effects (scalers and the frame interpolator) by their property
@@ -1508,6 +1514,10 @@ u64 Lane::Submit(bool presentation) {
     }
     Impl::Slot& slot = *impl->current;
     impl->current = nullptr;
+    if (impl->presentation_next) {
+        presentation = true;
+        impl->presentation_next = false;
+    }
 
     const u64 serial = ++impl->done_value;
     bool residency_changed = false;

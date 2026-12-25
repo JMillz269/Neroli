@@ -1643,6 +1643,19 @@ void Scheduler::PopDebugGroup() {
     debug_group_depth--;
 }
 
+void Scheduler::MarkPresentation() {
+    if (m4_lane != nullptr) {
+        // By the command buffer, not the tick: with display-driven pacing the signal of the
+        // frame's event submits it (Lane::SignalEvent), the Flush after it finds nothing left to
+        // submit and does not end the tick, and the game's next frame was counted as the
+        // presentation, the presentation as the game.
+        m4_lane->MarkPresentation();
+    } else {
+        presentation_tick = current_tick;
+    }
+    NotePassTimingFrame();
+}
+
 void Scheduler::Flush() {
     MICROPROFILE_SCOPE(Metal_Submit);
     for (const auto& func : on_submit) {
@@ -1662,7 +1675,7 @@ void Scheduler::Flush() {
         // committed to the classic queue after it any more: frame generation's presentation and
         // the display pacer have Metal 4 lanes of their own, a classic interpolator waits for an
         // event of its own, so no marker on the classic queue waits for the lane.)
-        m4_lane->Submit(current_tick == presentation_tick);
+        m4_lane->Submit();
         lane_ticks.emplace_back(current_tick, m4_lane->LastSerial());
         for (const PendingDrawable& pending : pending_drawables) {
             m4_lane->SignalDrawable(pending.drawable);
