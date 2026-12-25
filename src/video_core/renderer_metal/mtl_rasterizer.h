@@ -558,6 +558,10 @@ private:
         void* depth = nullptr;
         u64 cleared = 0; ///< Scheduler::DepthClears when it was first written
         u64 picture = 0; ///< picture_frame then
+        u64 touched = 0; ///< picture_frame of the last draw that tested or wrote it
+        /// picture_frame when a clear of it was last seen (DepthClears moved on). A game that
+        /// clears it for every picture always has a recent one.
+        u64 clear_picture = 0;
         bool jittered = false;
         bool wanted = false; ///< The color draws over it would have had the jitter
         std::array<f32, 2> value{};
@@ -567,6 +571,9 @@ private:
     /// (EndOverlayFrame): drawing only depth, pasting a jittered picture, after the picture's
     /// jitter moved on (copied out midway), any other reason.
     std::array<u32, 4> depth_jitter_fixes{};
+    /// Depth buffers the game does not clear (DepthJitter::clear_picture), by the first draw into
+    /// them in a picture, for the log: started over by it, and kept the jitter they had.
+    std::array<u32, 2> depth_jitter_uncleared{};
     /// The jitter of this draw (temporal_jitter, or that of its depth buffer).
     std::array<f32, 2> draw_jitter{};
     /// The draw samples one of scene_targets, or another rendered picture the size of its color

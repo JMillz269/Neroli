@@ -804,9 +804,27 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
                 break;
             }
         }
-        const bool current =
-            entry != nullptr && entry->cleared == cleared && entry->picture + 2 >= picture_frame;
+        const bool clear_seen = entry != nullptr && entry->cleared != cleared;
+        // A game may draw over the depth of the picture before instead of clearing it (Mario Kart
+        // 7): no clear is ever seen, and the depth buffer kept the jitter of one picture for
+        // three, so temporal anti-aliasing got a new sample position only every third frame. In
+        // such a game a picture's first draw into the depth buffer starts it over when it writes
+        // the depth without testing it. Only where no clear was seen in the last pictures: a game
+        // that clears its depth and goes on drawing after the top screen was copied out (Pokemon
+        // X and Y) keeps one jitter from clear to clear as before.
+        constexpr u64 UNCLEARED_PICTURES = 8;
+        const bool first_uncleared = entry != nullptr && !clear_seen &&
+                                     (tests || write_depth_fb) &&
+                                     entry->touched != picture_frame &&
+                                     entry->clear_picture + UNCLEARED_PICTURES < picture_frame;
+        const bool drawn_over = first_uncleared && write_depth_fb && !tests;
+        if (first_uncleared) {
+            depth_jitter_uncleared[drawn_over ? 0 : 1]++;
+        }
+        const bool current = entry != nullptr && !clear_seen && !drawn_over &&
+                             entry->picture + 2 >= picture_frame;
         if (current && (tests || write_depth_fb)) {
+            entry->touched = picture_frame;
             if (entry->jittered != jitter || (jitter && entry->value != temporal_jitter)) {
                 const std::size_t reason = !has_color                  ? 0
                                            : samples_jittered          ? 1
@@ -824,6 +842,8 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
             // its own: that the color draws over it wanted before (a depth pre-pass of the
             // jittered scene).
             const bool jittered = has_color ? jitter : entry != nullptr && entry->wanted;
+            const u64 clear_picture =
+                entry == nullptr || clear_seen ? picture_frame : entry->clear_picture;
             if (entry == nullptr) {
                 entry = &depth_jitters[0];
                 for (auto& candidate : depth_jitters) {
@@ -835,6 +855,8 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
             *entry = {.depth = key,
                       .cleared = cleared,
                       .picture = picture_frame,
+                      .touched = picture_frame,
+                      .clear_picture = clear_picture,
                       .jittered = jittered,
                       .wanted = has_color && jitter,
                       .value = temporal_jitter};
@@ -2082,14 +2104,17 @@ bool RasterizerMetal::EndOverlayFrame() {
                  "ones), jittered ones:{}; draws that took the jitter of their depth buffer: {} "
                  "drawing only depth, {} pasting a jittered picture, {} after the jitter moved on "
                  "(picture copied out midway), {} other; left without it in a viewport of the "
-                 "bottom screen: {} into the top screen's buffer, {} into others",
+                 "bottom screen: {} into the top screen's buffer, {} into others; pictures over a "
+                 "depth buffer the game does not clear: {} started it over, {} kept its jitter",
                  jitter_stats_frames, top.draws, top.jittered, top.depth, top.pastes,
                  top.pastes_of_jittered, other.draws, other.jittered, other.depth, other.pastes,
                  other.pastes_of_jittered, sizes.empty() ? " none" : sizes, depth_jitter_fixes[0],
                  depth_jitter_fixes[1], depth_jitter_fixes[2], depth_jitter_fixes[3],
-                 top.bottom_viewport, other.bottom_viewport);
+                 top.bottom_viewport, other.bottom_viewport, depth_jitter_uncleared[0],
+                 depth_jitter_uncleared[1]);
         jitter_stats = {};
         depth_jitter_fixes = {};
+        depth_jitter_uncleared = {};
         jitter_other_sizes = {};
         jitter_stats_frames = 0;
     }
