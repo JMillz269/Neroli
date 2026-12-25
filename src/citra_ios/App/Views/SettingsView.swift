@@ -867,7 +867,7 @@ struct RenderingOptimizationsView: View {
                         HelpItem("Texture Compression", "Saves GPU memory bandwidth: Lossless looks identical, Lossy (A15 and later) saves more with a tiny loss of quality."),
                         HelpItem("Texture Pool", "Keeps the textures of surfaces a game stopped using (up to 192 MB) and gives them to the next surface of the same size and format instead of creating new ones, which helps games that stream a lot. Turn it off if a game shows leftover pictures."),
                         HelpItem("Untracked Stream Buffers", "Stops Metal from tracking the buffers the emulator already keeps in order itself, which saves CPU time in games with many draws. Turn it off if a game flickers."),
-                        HelpItem("Disable Right Eye Render", "Skips drawing the right eye's picture while 3D is off, which saves GPU work. Some games need it drawn (the game hacks know them)."),
+                        HelpItem("Disable Right Eye Render", "Skips drawing the right eye's picture while 3D is off and the left eye is shown, which saves GPU work. Some games need it drawn (the game hacks know them)."),
                         HelpItem(note: "These apply the next time a game starts."),
                     ])
                 }

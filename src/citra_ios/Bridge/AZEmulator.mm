@@ -810,10 +810,10 @@ const char* ThermalStateName() {
     // supports 3D draws its top screen twice, once for each eye, and the right eye's picture was
     // never shown (Mario Kart 7 did twice the draws, passes and copies of its top screen, and
     // Disable Right Eye Render did not catch it). Not while the right eye is the one shown.
-    const bool slider_down = configuration.stereoMode == 0 && configuration.monoEye == 0;
-    values.factor_3d = slider_down ? 0
-                                   : static_cast<u32>(std::clamp<NSInteger>(
-                                         configuration.stereoDepth, 0, 100));
+    const bool left_eye_only = configuration.stereoMode == 0 && configuration.monoEye == 0;
+    values.factor_3d = left_eye_only ? 0
+                                     : static_cast<u32>(std::clamp<NSInteger>(
+                                           configuration.stereoDepth, 0, 100));
     values.swap_eyes_3d = configuration.swapEyes3D;
     values.cardboard_screen_size = static_cast<u32>(std::clamp<NSInteger>(configuration.cardboardSize, 30, 100));
     values.cardboard_x_shift = static_cast<s32>(std::clamp<NSInteger>(configuration.cardboardXShift, -100, 100));
@@ -927,7 +927,9 @@ const char* ThermalStateName() {
     }
     values.custom_textures = configuration.customTextures;
     values.async_custom_loading = configuration.asyncCustomTextures;
-    values.disable_right_eye_render = configuration.disableRightEyeRender;
+    // Only while no one sees the right eye: the core skips it whatever the 3D mode is, and the
+    // switch is on by default, so with 3D on (or the right eye shown) its picture went missing.
+    values.disable_right_eye_render = configuration.disableRightEyeRender && left_eye_only;
     values.use_integer_scaling = configuration.integerScaling;
     values.deterministic_async_operations = configuration.deterministicAsync;
     values.simulate_headphones_plugged = configuration.simulateHeadphones;
