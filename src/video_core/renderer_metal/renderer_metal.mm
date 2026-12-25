@@ -4210,34 +4210,6 @@ void RendererMetal::ApplyTemporalAA() {
         scheduler.UsesMetal4() ? scheduler.Metal4CommandBufferForEffect(taa_scaler) : buffer;
     ((void (*)(id, SEL, id))objc_msgSend)(taa_scaler, encode, encode_into);
     taa_reset = false;
-    if (sharpen) {
-        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
-        pass.colorAttachments[0].texture = taa_output;
-        pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-        id<MTLRenderCommandEncoder> encoder = [buffer renderCommandEncoderWithDescriptor:pass];
-        encoder.label = @"temporal anti-aliasing sharpening";
-        const std::array<ScreenRectVertex, 4> quad{{
-            ScreenRectVertex(0.0f, 0.0f, 0.0f, 0.0f),
-            ScreenRectVertex(out_width, 0.0f, 1.0f, 0.0f),
-            ScreenRectVertex(0.0f, out_height, 0.0f, 1.0f),
-            ScreenRectVertex(out_width, out_height, 1.0f, 1.0f),
-        }};
-        const PresentUniforms uniforms = {
-            .o_resolution = {out_width, out_height, 1.0f / out_width, 1.0f / out_height},
-            .sharpness = options.temporal_aa_sharpness,
-        };
-        [encoder setRenderPipelineState:taa_sharpen_pipeline];
-        [encoder setViewport:MTLViewport{0.0, 0.0, out_width, out_height, 0.0, 1.0}];
-        [encoder setVertexBytes:quad.data()
-                         length:sizeof(ScreenRectVertex) * quad.size()
-                        atIndex:0];
-        [encoder setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
-        [encoder setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:1];
-        [encoder setFragmentTexture:taa_resolved atIndex:0];
-        [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
-        [encoder endEncoding];
-    }
     // 2D over the output as the game drew it (taa_overlay_fs).
     if (taa_overlay_format != taa_output.pixelFormat && present_library != nil) {
         MTLRenderPipelineDescriptor* desc = [MTLRenderPipelineDescriptor new];
@@ -4250,13 +4222,17 @@ void RendererMetal::ApplyTemporalAA() {
                                    : nil;
         taa_overlay_format = taa_output.pixelFormat;
     }
-    if (taa_overlay_pipeline != nil) {
+    // Both in one pass: the sharpened picture stays in the GPU's tile memory for the 2D over it.
+    // In a pass each, the whole output was stored after the first, loaded for the second and
+    // stored again (some 25 MB a frame at 1408x2288).
+    if (sharpen || taa_overlay_pipeline != nil) {
         MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = taa_output;
-        pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+        // Without the sharpening MetalFX wrote the output itself.
+        pass.colorAttachments[0].loadAction = sharpen ? MTLLoadActionDontCare : MTLLoadActionLoad;
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
         id<MTLRenderCommandEncoder> encoder = [buffer renderCommandEncoderWithDescriptor:pass];
-        encoder.label = @"temporal anti-aliasing 2D";
+        encoder.label = @"temporal anti-aliasing sharpening and 2D";
         const std::array<ScreenRectVertex, 4> quad{{
             ScreenRectVertex(0.0f, 0.0f, 0.0f, 0.0f),
             ScreenRectVertex(out_width, 0.0f, 1.0f, 0.0f),
@@ -4265,16 +4241,25 @@ void RendererMetal::ApplyTemporalAA() {
         }};
         const PresentUniforms uniforms = {
             .o_resolution = {out_width, out_height, 1.0f / out_width, 1.0f / out_height},
+            .sharpness = options.temporal_aa_sharpness,
         };
-        [encoder setRenderPipelineState:taa_overlay_pipeline];
         [encoder setViewport:MTLViewport{0.0, 0.0, out_width, out_height, 0.0, 1.0}];
         [encoder setVertexBytes:quad.data()
                          length:sizeof(ScreenRectVertex) * quad.size()
                         atIndex:0];
         [encoder setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
-        [encoder setFragmentTexture:color atIndex:0];
-        [encoder setFragmentTexture:taa_mask atIndex:1];
-        [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        [encoder setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+        if (sharpen) {
+            [encoder setRenderPipelineState:taa_sharpen_pipeline];
+            [encoder setFragmentTexture:taa_resolved atIndex:0];
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        }
+        if (taa_overlay_pipeline != nil) {
+            [encoder setRenderPipelineState:taa_overlay_pipeline];
+            [encoder setFragmentTexture:color atIndex:0];
+            [encoder setFragmentTexture:taa_mask atIndex:1];
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        }
         [encoder endEncoding];
     }
     taa_source = color;
