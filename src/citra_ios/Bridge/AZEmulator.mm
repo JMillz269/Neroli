@@ -781,7 +781,12 @@ const char* ThermalStateName() {
     const bool metalfx_frames = configuration.frameGeneration > 0 && configuration.frameGenerationMetalFX;
     quality.frame_generation_flow = configuration.frameGenerationFlow && metalfx_frames;
     quality.frame_generation_depth = configuration.frameGenerationDepth && metalfx_frames;
-    quality.game_motion = configuration.gameMotion;
+    // The game's motion vectors only while something uses them: temporal anti-aliasing (MetalFX
+    // Temporal), frame generation, or the two tests that show them or go by them. They cost GPU
+    // time in every draw and a copy of each picture's depth and motion.
+    quality.game_motion = configuration.gameMotion &&
+                          (quality.temporal_aa || quality.frame_generation > 0 ||
+                           configuration.showGameMotion || configuration.temporalJitter);
     quality.motion_view = configuration.gameMotion && configuration.showGameMotion;
     quality.shader_wait_us = static_cast<u32>(std::clamp<NSInteger>(configuration.shaderWaitMs, 0, 16)) * 1000;
     quality.max_anisotropy = static_cast<int>(configuration.anisotropy);
