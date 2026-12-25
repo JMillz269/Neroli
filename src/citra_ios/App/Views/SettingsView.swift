@@ -932,7 +932,10 @@ struct LayoutSettingsView: View {
                 Toggle("Upright Screens", isOn: $settings.uprightScreens)
                 Stepper("Screen Gap: \(settings.screenGap)", value: $settings.screenGap,
                         in: 0...200, step: 5)
-                if settings.layout == .largeScreen {
+                // Also for an external display that shows the Large Screen layout.
+                if settings.layout == .largeScreen
+                    || (settings.useExternalDisplay
+                        && settings.secondaryDisplayLayout == SecondaryLayoutOption.largeScreen) {
                     VStack(alignment: .leading) {
                         Text(String(format: "Large Screen Size: %.1fx", settings.largeScreenProportion))
                         Slider(value: $settings.largeScreenProportion, in: 1...16, step: 0.5)
@@ -947,7 +950,7 @@ struct LayoutSettingsView: View {
                 } info: {
                     Text("Upright Screens turns the screens on their side. Screen Gap applies to the "
                          + "layouts that have a gap, the large screen options to the Large Screen "
-                         + "layout.")
+                         + "layout, on this device and on an external display.")
                 }
             }
             .listRowBackground(LGRowBackground())

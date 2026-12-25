@@ -306,6 +306,9 @@ enum GameHack: String, CaseIterable, Identifiable {
 
 /// What the external display shows (see AZConfiguration.secondaryDisplayLayout).
 enum SecondaryLayoutOption {
+    /// Settings::SecondaryDisplayLayout::LargeScreen
+    static let largeScreen = 7
+
     static func title(for value: Int) -> String {
         switch value {
         case 0: return "Top Screen (Bottom Stays on Device)"
