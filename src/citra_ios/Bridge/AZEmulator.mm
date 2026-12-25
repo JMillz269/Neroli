@@ -805,7 +805,15 @@ const char* ThermalStateName() {
     values.render_3d_which_display = configuration.stereoMode == 0
                                          ? Settings::StereoWhichDisplay::None
                                          : Settings::StereoWhichDisplay::PrimaryOnly;
-    values.factor_3d = static_cast<u32>(std::clamp<NSInteger>(configuration.stereoDepth, 0, 100));
+    // The core reports the depth to the game as the position of the console's 3D slider, whatever
+    // the 3D mode is. With 3D off the slider is all the way down: anywhere else, a game that
+    // supports 3D draws its top screen twice, once for each eye, and the right eye's picture was
+    // never shown (Mario Kart 7 did twice the draws, passes and copies of its top screen, and
+    // Disable Right Eye Render did not catch it). Not while the right eye is the one shown.
+    const bool slider_down = configuration.stereoMode == 0 && configuration.monoEye == 0;
+    values.factor_3d = slider_down ? 0
+                                   : static_cast<u32>(std::clamp<NSInteger>(
+                                         configuration.stereoDepth, 0, 100));
     values.swap_eyes_3d = configuration.swapEyes3D;
     values.cardboard_screen_size = static_cast<u32>(std::clamp<NSInteger>(configuration.cardboardSize, 30, 100));
     values.cardboard_x_shift = static_cast<s32>(std::clamp<NSInteger>(configuration.cardboardXShift, -100, 100));
