@@ -884,7 +884,11 @@ const char* ThermalStateName() {
     Metal::SetUpscalerMode(configuration.upscaling == 2   ? Metal::UpscalerMode::Temporal
                            : configuration.upscaling == 1 ? Metal::UpscalerMode::Spatial
                                                           : Metal::UpscalerMode::Off);
-    Metal::SetUpscaleFactor(static_cast<float>(configuration.upscaleFactorTenths) / 10.0f);
+    // Scale belongs to Upscaling. With that off its slider is not even shown, but frame generation
+    // also sizes the frames it makes by it: they go to the size on the screen then.
+    Metal::SetUpscaleFactor(configuration.upscaling == 0
+                                ? 0.0f
+                                : static_cast<float>(configuration.upscaleFactorTenths) / 10.0f);
     Metal::SetSharpness(configuration.sharpPixels, static_cast<int>(configuration.sharpness));
     Metal::SetScreenStyle(static_cast<int>(configuration.sharpenMethod),
                           static_cast<int>(configuration.scaleFilter),
