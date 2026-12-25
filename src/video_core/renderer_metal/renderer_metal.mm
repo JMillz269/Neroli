@@ -109,6 +109,27 @@ struct DisplayPacer {
     u32 min_waiting = 1;
     bool primed = false;
 };
+
+/// What temporal anti-aliasing works with at one size: MetalFX's temporal scaler, its textures and
+/// the passes after it. Made in the background (MakeTemporalAA), taken over by the renderer once
+/// `done` is set (RendererMetal::CreateTemporalAA); nothing else touches it before that.
+struct TemporalAA {
+    u32 width = 0;
+    u32 height = 0;
+    u32 out_width = 0;
+    u32 out_height = 0;
+    MTLPixelFormat format = MTLPixelFormatInvalid;
+    id scaler = nil; ///< nil when the system made none
+    bool reactive = false;
+    id<MTLTexture> output = nil;
+    id<MTLTexture> resolved = nil;
+    id<MTLTexture> depth = nil;
+    id<MTLTexture> motion = nil;
+    id<MTLTexture> mask = nil;
+    id<MTLRenderPipelineState> sharpen = nil;
+    id<MTLRenderPipelineState> overlay = nil;
+    std::atomic<bool> done{false};
+};
 } // namespace Metal
 
 API_AVAILABLE(ios(17.0), macos(14.0), tvos(17.0))
@@ -792,6 +813,7 @@ private:
     /// scaler at 1:1 over its picture, with the game's depth and motion laid out like the picture
     /// and the 2D mask as its reactive mask (ApplyTemporalAA).
     id taa_scaler = nil;
+    std::shared_ptr<TemporalAA> taa_making; ///< Being made in the background, one at a time
     id<MTLLibrary> present_library = nil;          ///< Shaders::PRESENT
     id<MTLRenderPipelineState> taa_overlay_pipeline = nil; ///< taa_overlay_fs, output format
     MTLPixelFormat taa_overlay_format = MTLPixelFormatInvalid;
@@ -930,7 +952,14 @@ private:
     /// Temporal anti-aliasing of the top screen's picture (QualityOptions::temporal_aa): its
     /// texture becomes the scaler's output.
     void ApplyTemporalAA();
-    bool CreateTemporalAA(id<MTLTexture> color, u32 out_width, u32 out_height);
+    enum class TemporalAAState {
+        Ready,  ///< Made and taken over
+        Making, ///< In the background still
+        Failed, ///< The system made no scaler
+    };
+    /// Gets the scaler and textures for this size: starts making them in the background and takes
+    /// them over in a later frame.
+    TemporalAAState CreateTemporalAA(id<MTLTexture> color, u32 out_width, u32 out_height);
     /// Upscaling is MetalFX Temporal (and MetalFX is there): temporal anti-aliasing makes the top
     /// screen's picture at the size it is shown at.
     bool TemporalUpscaling();
@@ -3765,57 +3794,54 @@ f32 RendererMetal::TemporalMaxScale() {
     return taa_max_scale;
 }
 
-bool RendererMetal::CreateTemporalAA(id<MTLTexture> color, u32 out_width, u32 out_height) {
-    taa_scaler = nil;
-    taa_output = taa_resolved = taa_depth = taa_motion = taa_mask = nil;
+namespace {
+/// Makes what `made` asks for (its sizes and format). Runs on a background thread: making MetalFX's
+/// temporal scaler took over 200 ms, and with the two pipelines a quarter of a second, in which the
+/// game stood still at its first 3D picture (Mario Kart 7). `compiler` is the Metal 4 renderer's
+/// MTL4Compiler, nil with the classic one.
+void MakeTemporalAA(TemporalAA& made, id<MTLDevice> device, id compiler, id<MTLLibrary> library) {
     Class descriptor_class = NSClassFromString(@"MTLFXTemporalScalerDescriptor");
     if (descriptor_class == Nil) {
         LOG_WARNING(Render, "Temporal anti-aliasing: MetalFX temporal scaling is not available");
-        return false;
+        return;
     }
-    id<MTLDevice> device = instance.GetDevice();
-    const NSUInteger width = color.width;
-    const NSUInteger height = color.height;
-    const auto make = [&](bool reactive) {
+    const auto start = std::chrono::steady_clock::now();
+    const auto make = [&](bool reactive) -> id {
         id descriptor = [[descriptor_class alloc] init];
-        SetFX(descriptor, @"inputWidth", @(width));
-        SetFX(descriptor, @"inputHeight", @(height));
-        SetFX(descriptor, @"outputWidth", @(out_width));
-        SetFX(descriptor, @"outputHeight", @(out_height));
-        SetFX(descriptor, @"colorTextureFormat", PixelFormatNumber(color.pixelFormat));
+        SetFX(descriptor, @"inputWidth", @(made.width));
+        SetFX(descriptor, @"inputHeight", @(made.height));
+        SetFX(descriptor, @"outputWidth", @(made.out_width));
+        SetFX(descriptor, @"outputHeight", @(made.out_height));
+        SetFX(descriptor, @"colorTextureFormat", PixelFormatNumber(made.format));
         SetFX(descriptor, @"depthTextureFormat", PixelFormatNumber(MTLPixelFormatR32Float));
         SetFX(descriptor, @"motionTextureFormat", PixelFormatNumber(MTLPixelFormatRG16Float));
-        SetFX(descriptor, @"outputTextureFormat", PixelFormatNumber(color.pixelFormat));
+        SetFX(descriptor, @"outputTextureFormat", PixelFormatNumber(made.format));
         if (reactive) {
             SetFX(descriptor, @"reactiveMaskTextureEnabled", @YES);
             SetFX(descriptor, @"reactiveMaskTextureFormat",
                   PixelFormatNumber(MTLPixelFormatR8Unorm));
         }
         // With Metal 4 MetalFX's Metal 4 temporal scaler, encoded into the lane's command buffer.
-        if (id compiler = scheduler.Metal4Compiler()) {
-            SEL make4 = NSSelectorFromString(@"newTemporalScalerWithDevice:compiler:");
-            if (![descriptor respondsToSelector:make4]) {
-                return id{nil};
-            }
-            return ((id(*)(id, SEL, id, id))objc_msgSend)(descriptor, make4, device, compiler);
+        if (compiler != nil) {
+            return NewFX4(descriptor, @"newTemporalScalerWithDevice:", device, compiler);
         }
         return NewFX(descriptor, @"newTemporalScalerWithDevice:", device);
     };
     // With the 2D mask as the reactive mask where the system has one (text and HUDs take no
     // history), else without.
     id probe = [[descriptor_class alloc] init];
-    taa_reactive =
+    made.reactive =
         [probe respondsToSelector:NSSelectorFromString(@"setReactiveMaskTextureEnabled:")];
-    id scaler = taa_reactive ? make(true) : nil;
+    id scaler = made.reactive ? make(true) : nil;
     if (scaler == nil) {
-        taa_reactive = false;
+        made.reactive = false;
         scaler = make(false);
     }
     if (scaler == nil) {
         LOG_WARNING(Render, "Temporal anti-aliasing: the system made no temporal scaler for {}x{} "
                             "to {}x{}",
-                    width, height, out_width, out_height);
-        return false;
+                    made.width, made.height, made.out_width, made.out_height);
+        return;
     }
     const auto usage_of = [&](NSString* key) -> MTLTextureUsage {
         @try {
@@ -3827,37 +3853,113 @@ bool RendererMetal::CreateTemporalAA(id<MTLTexture> color, u32 out_width, u32 ou
     // The output (and what is sharpened into it) at the output's size, the depth, motion and 2D
     // mask at the picture's.
     const auto texture = [&](MTLPixelFormat format, MTLTextureUsage usage, bool output = false) {
-        MTLTextureDescriptor* desc =
-            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
-                                                               width:output ? out_width : width
-                                                              height:output ? out_height : height
-                                                           mipmapped:NO];
+        MTLTextureDescriptor* desc = [MTLTextureDescriptor
+            texture2DDescriptorWithPixelFormat:format
+                                         width:output ? made.out_width : made.width
+                                        height:output ? made.out_height : made.height
+                                     mipmapped:NO];
         desc.usage = usage | MTLTextureUsageShaderRead;
         desc.storageMode = MTLStorageModePrivate;
         return [device newTextureWithDescriptor:desc];
     };
-    taa_output = texture(color.pixelFormat,
-                         usage_of(@"outputTextureUsage") | MTLTextureUsageRenderTarget, true);
-    taa_resolved = texture(color.pixelFormat, usage_of(@"outputTextureUsage"), true);
-    taa_depth = texture(MTLPixelFormatR32Float,
-                        usage_of(@"depthTextureUsage") | MTLTextureUsageRenderTarget);
-    taa_motion = texture(MTLPixelFormatRG16Float,
-                         usage_of(@"motionTextureUsage") | MTLTextureUsageRenderTarget);
-    taa_mask = texture(MTLPixelFormatR8Unorm, MTLTextureUsageRenderTarget);
-    if (taa_output == nil || taa_resolved == nil || taa_depth == nil || taa_motion == nil ||
-        taa_mask == nil) {
-        return false;
+    made.output =
+        texture(made.format, usage_of(@"outputTextureUsage") | MTLTextureUsageRenderTarget, true);
+    made.resolved = texture(made.format, usage_of(@"outputTextureUsage"), true);
+    made.depth = texture(MTLPixelFormatR32Float,
+                         usage_of(@"depthTextureUsage") | MTLTextureUsageRenderTarget);
+    made.motion = texture(MTLPixelFormatRG16Float,
+                          usage_of(@"motionTextureUsage") | MTLTextureUsageRenderTarget);
+    made.mask = texture(MTLPixelFormatR8Unorm, MTLTextureUsageRenderTarget);
+    if (made.output == nil || made.resolved == nil || made.depth == nil || made.motion == nil ||
+        made.mask == nil) {
+        return;
     }
-    taa_scaler = scaler;
-    if (out_width != width || out_height != height) {
-        LOG_INFO(Render, "MetalFX temporal upscaling ready: {}x{} to {}x{} ({} reactive mask)",
-                 width, height, out_width, out_height,
-                 taa_reactive ? "with the 2D mask as its" : "without a");
+    // The passes after the scaler (sharpening, the 2D over it). ApplyTemporalAA makes them itself
+    // when they are missing here.
+    const auto pipeline = [&](NSString* function) -> id<MTLRenderPipelineState> {
+        MTLRenderPipelineDescriptor* desc = [MTLRenderPipelineDescriptor new];
+        desc.vertexFunction = [library newFunctionWithName:@"present_vs"];
+        desc.fragmentFunction = [library newFunctionWithName:function];
+        desc.colorAttachments[0].pixelFormat = made.format;
+        if (desc.vertexFunction == nil || desc.fragmentFunction == nil) {
+            return nil;
+        }
+        return [device newRenderPipelineStateWithDescriptor:desc error:nil];
+    };
+    made.sharpen = pipeline(@"taa_sharpen_fs");
+    made.overlay = pipeline(@"taa_overlay_fs");
+    made.scaler = scaler;
+    const double ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    if (made.out_width != made.width || made.out_height != made.height) {
+        LOG_INFO(Render,
+                 "MetalFX temporal upscaling ready: {}x{} to {}x{} ({} reactive mask), made in "
+                 "{:.0f} ms in the background",
+                 made.width, made.height, made.out_width, made.out_height,
+                 made.reactive ? "with the 2D mask as its" : "without a", ms);
     } else {
-        LOG_INFO(Render, "Temporal anti-aliasing ready for {}x{} ({} reactive mask)", width,
-                 height, taa_reactive ? "with the 2D mask as its" : "without a");
+        LOG_INFO(Render,
+                 "Temporal anti-aliasing ready for {}x{} ({} reactive mask), made in {:.0f} ms in "
+                 "the background",
+                 made.width, made.height, made.reactive ? "with the 2D mask as its" : "without a",
+                 ms);
     }
-    return true;
+}
+} // Anonymous namespace
+
+RendererMetal::TemporalAAState RendererMetal::CreateTemporalAA(id<MTLTexture> color, u32 out_width,
+                                                               u32 out_height) {
+    const u32 width = static_cast<u32>(color.width);
+    const u32 height = static_cast<u32>(color.height);
+    if (taa_making != nullptr && taa_making->done.load(std::memory_order_acquire)) {
+        const std::shared_ptr<TemporalAA> made = std::exchange(taa_making, nullptr);
+        // One made for a size that is not wanted any more (the device was turned meanwhile) goes.
+        if (made->width == width && made->height == height && made->out_width == out_width &&
+            made->out_height == out_height && made->format == color.pixelFormat) {
+            if (made->scaler == nil) {
+                return TemporalAAState::Failed;
+            }
+            taa_scaler = made->scaler;
+            taa_reactive = made->reactive;
+            taa_output = made->output;
+            taa_resolved = made->resolved;
+            taa_depth = made->depth;
+            taa_motion = made->motion;
+            taa_mask = made->mask;
+            if (made->sharpen != nil) {
+                taa_sharpen_pipeline = made->sharpen;
+                taa_sharpen_format = made->format;
+            }
+            if (made->overlay != nil) {
+                taa_overlay_pipeline = made->overlay;
+                taa_overlay_format = made->format;
+            }
+            return TemporalAAState::Ready;
+        }
+    }
+    if (taa_making == nullptr) {
+        // What was made for another size goes first: its output must not be shown again.
+        taa_scaler = nil;
+        taa_output = taa_resolved = taa_depth = taa_motion = taa_mask = nil;
+        const auto job = std::make_shared<TemporalAA>();
+        job->width = width;
+        job->height = height;
+        job->out_width = out_width;
+        job->out_height = out_height;
+        job->format = color.pixelFormat;
+        taa_making = job;
+        // Nothing of the renderer goes along: it may be gone before this is done.
+        id<MTLDevice> device = instance.GetDevice();
+        id compiler = scheduler.Metal4Compiler();
+        id<MTLLibrary> library = present_library;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+          @autoreleasepool {
+              MakeTemporalAA(*job, device, compiler, library);
+          }
+          job->done.store(true, std::memory_order_release);
+        });
+    }
+    return TemporalAAState::Making;
 }
 
 void RendererMetal::ApplyTemporalAA() {
@@ -3944,8 +4046,18 @@ void RendererMetal::ApplyTemporalAA() {
             rasterizer.PauseJitter(true);
             return;
         }
+        const TemporalAAState state = CreateTemporalAA(color, out_w, out_h);
+        if (state == TemporalAAState::Making) {
+            // The game goes on meanwhile: its picture is shown as it is (upscaled the spatial
+            // way, with MetalFX Temporal), and drawn without the jitter nothing takes out yet.
+            taa_reset = true;
+            taa_upscaled = false;
+            taa_skipped++;
+            rasterizer.PauseJitter(true);
+            return;
+        }
         taa_tried = {out_w, out_h};
-        if (!CreateTemporalAA(color, out_w, out_h)) {
+        if (state == TemporalAAState::Failed) {
             taa_failed = true;
             rasterizer.PauseJitter(true);
             return;
