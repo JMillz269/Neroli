@@ -1367,15 +1367,9 @@ void Surface::Download(const VideoCore::BufferTextureCopy& download,
             readbacks.clear();
         }
         auto& entry = readbacks[async_key];
-        // Only an area the game reads every frame (or close to it) gets the previous frame's
-        // result. One read now and then (a snapshot for a transition: Pokemon Y copied an
-        // area again 68 s later and showed the old image) waits for the current contents: the
-        // last result could be any age.
-        const auto now = std::chrono::steady_clock::now();
-        const bool recent = entry.last_request.time_since_epoch().count() != 0 &&
-                            now - entry.last_request <= std::chrono::milliseconds{100};
-        entry.last_request = now;
-        if (!recent) {
+        // Only an area the game reads regularly gets the previous result, see ReadbackRhythm.
+        const ReadbackRhythm::Answer answer = entry.rhythm.Note(runtime->refreshes, async_depth);
+        if (answer == ReadbackRhythm::Answer::Wait) {
             entry.last.clear();
             entry.pending = false;
         }
@@ -1389,19 +1383,21 @@ void Surface::Download(const VideoCore::BufferTextureCopy& download,
             std::memcpy(staging.mapped.data(), entry.last.data(), staging.size);
             if (!entry.pending) {
                 if (entry.buffer == nil || entry.buffer.length < staging.size) {
-                    entry.buffer = [instance->GetDevice()
-                        newBufferWithLength:staging.size
-                                    options:MTLResourceStorageModeShared];
+                    entry.buffer =
+                        [instance->GetDevice() newBufferWithLength:staging.size
+                                                           options:MTLResourceStorageModeShared];
                 }
                 encode_copy(entry.buffer, 0);
                 entry.tick = scheduler->CurrentTick();
                 entry.pending = true;
             }
-            RecordReadback(fmt::format("{} (one frame late): type {} format {} {}x{} scale {} at "
-                                       "{:#x}",
-                                       g_readback_reason, static_cast<int>(type),
-                                       static_cast<int>(pixel_format), rect_width, rect_height,
-                                       res_scale, addr),
+            RecordReadback(fmt::format("{} ({}): type {} format {} {}x{} scale {} at {:#x}",
+                                       g_readback_reason,
+                                       answer == ReadbackRhythm::Answer::AfterPause
+                                           ? "last result after a pause"
+                                           : "one frame late",
+                                       static_cast<int>(type), static_cast<int>(pixel_format),
+                                       rect_width, rect_height, res_scale, addr),
                            std::chrono::duration<double, std::milli>(
                                std::chrono::steady_clock::now() - readback_start)
                                .count(),

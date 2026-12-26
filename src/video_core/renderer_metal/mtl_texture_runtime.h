@@ -4,8 +4,8 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
-#include <chrono>
 #include <mutex>
 #include <span>
 #include <unordered_map>
@@ -172,6 +172,54 @@ public:
     }
 };
 
+/**
+ * Whether a game reads an area of GPU memory regularly: only then may a read get the result of
+ * the one before instead of waiting for the GPU (see Surface::Download).
+ *
+ * The time between reads is counted in refreshes of the emulated screen, not in real time. Mario
+ * Kart 7 checks the depth around the sun every fifth frame at times (83 ms). With a limit of
+ * 100 ms, one read that waited for the GPU made the next one come too late as well, so it waited
+ * too, and so on: a dozen reads in a row, 90% speed for over a second.
+ */
+struct ReadbackRhythm {
+    /// Reads at most this many refreshes apart (100 ms of the game's time) are regular ones.
+    static constexpr u64 REGULAR_GAP = 6;
+    /// A small depth area read regularly this often is a visibility check (the sun's glare).
+    static constexpr u32 CHECK_READS = 30;
+
+    u64 last_refresh = 0;
+    u32 regular_reads = 0;
+    bool read_before = false;
+
+    enum class Answer {
+        Wait,       ///< The current contents, after waiting for the GPU
+        Previous,   ///< The result of the read just before
+        AfterPause, ///< The last result from before a pause, for a visibility check
+    };
+
+    /**
+     * Notes a read at this refresh and says how to answer it. After a pause (the sun was out of
+     * the picture) a visibility check gets its last result once more, and the current one from
+     * the next read on: at worst the glare is a moment late. Everything else waits, as the last
+     * result could be any age (Pokemon Y copied an area for a transition again 68 s later and
+     * showed the old image).
+     */
+    Answer Note(u64 refresh, bool small_depth) {
+        const bool regular = read_before && refresh - last_refresh <= REGULAR_GAP;
+        read_before = true;
+        last_refresh = refresh;
+        if (regular) {
+            regular_reads = std::min(regular_reads + 1, CHECK_READS);
+            return Answer::Previous;
+        }
+        if (small_depth && regular_reads >= CHECK_READS) {
+            return Answer::AfterPause;
+        }
+        regular_reads = 0;
+        return Answer::Wait;
+    }
+};
+
 class TextureRuntime {
     friend class Surface;
 
@@ -197,6 +245,7 @@ public:
 
     /// Once per frame.
     void TickFrame() {
+        ++refreshes;
         texture_pool.Tick();
         scheduler.SweepMsaaTextures();
     }
@@ -274,11 +323,10 @@ private:
         u64 tick = 0;
         bool pending = false;
         std::vector<u8> last;
-        /// When the game last asked for this area: the previous result is only given while it
-        /// asks every frame or so (see Surface::Download).
-        std::chrono::steady_clock::time_point last_request{};
+        ReadbackRhythm rhythm;
     };
     std::unordered_map<u64, AsyncReadback> async_readbacks;
+    u64 refreshes = 0; ///< Refreshes of the emulated screens so far (TickFrame)
 };
 
 /// The current texture of a surface, shared with the framebuffers that render to it so they
