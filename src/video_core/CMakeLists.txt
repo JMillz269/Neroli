@@ -268,7 +268,12 @@ if (ENABLE_METAL)
     list(SORT METAL_SHADER_CACHE_INPUTS)
     set(METAL_SHADER_INPUT_HASHES "")
     foreach(METAL_SHADER_INPUT IN LISTS METAL_SHADER_CACHE_INPUTS)
-        file(SHA256 ${METAL_SHADER_INPUT} METAL_SHADER_INPUT_HASH)
+        # Without the lines that are only a comment: editing one is no reason to throw every
+        # game's shaders away.
+        file(READ ${METAL_SHADER_INPUT} METAL_SHADER_INPUT_TEXT)
+        string(REGEX REPLACE "\n[ \t]*//[^\n]*" "" METAL_SHADER_INPUT_TEXT
+               "\n${METAL_SHADER_INPUT_TEXT}")
+        string(SHA256 METAL_SHADER_INPUT_HASH "${METAL_SHADER_INPUT_TEXT}")
         string(APPEND METAL_SHADER_INPUT_HASHES ${METAL_SHADER_INPUT_HASH})
     endforeach()
     string(SHA256 METAL_SHADER_SOURCE_HASH "${METAL_SHADER_INPUT_HASHES}")
@@ -276,7 +281,16 @@ if (ENABLE_METAL)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${METAL_SHADER_CACHE_INPUTS})
     set_property(SOURCE renderer_metal/mtl_pipeline_cache.mm APPEND PROPERTY
         COMPILE_DEFINITIONS METAL_SHADER_SOURCE_HASH=0x${METAL_SHADER_SOURCE_HASH}ULL)
-    message(STATUS "Metal shader cache key: ${METAL_SHADER_SOURCE_HASH}")
+    # The sources with this key make the same shaders as those of the builds listed in
+    # mtl_pipeline_cache.mm (OLDER_BUILD_HASHES), whose caches are taken as well. Any change to the
+    # sources gives another key and ends that by itself.
+    if (METAL_SHADER_SOURCE_HASH STREQUAL "3022cb80df29ce9a")
+        set_property(SOURCE renderer_metal/mtl_pipeline_cache.mm APPEND PROPERTY
+            COMPILE_DEFINITIONS METAL_SHADER_SAME_AS_OLDER)
+        message(STATUS "Metal shader cache key: ${METAL_SHADER_SOURCE_HASH} (takes older caches)")
+    else()
+        message(STATUS "Metal shader cache key: ${METAL_SHADER_SOURCE_HASH}")
+    endif()
 
     # The Metal backend is Objective-C++ with ARC. Precompiled headers are C++ only.
     set_source_files_properties(${METAL_OBJCXX_SOURCES} PROPERTIES

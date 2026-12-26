@@ -72,6 +72,25 @@ u64 BuildHash() {
 #endif
 }
 
+/// Hashes of earlier builds that make the same shaders although their sources hash differently:
+/// up to 290545ad5, and f23e47f17, where only a comment changed (which threw every cache away and
+/// is not counted any more). src/video_core/CMakeLists.txt defines METAL_SHADER_SAME_AS_OLDER as
+/// long as the sources are still those.
+#ifdef METAL_SHADER_SAME_AS_OLDER
+constexpr std::array<u64, 2> OLDER_BUILD_HASHES{0xec43b9734e6fbb62ULL, 0x96062c5fae1fdc09ULL};
+#else
+constexpr std::array<u64, 0> OLDER_BUILD_HASHES{};
+#endif
+
+/// Whether the shaders of a cache file with this header are the ones this build makes.
+bool IsUsableHeader(CacheHeader header, const CacheHeader& expected) {
+    if (std::find(OLDER_BUILD_HASHES.begin(), OLDER_BUILD_HASHES.end(), header.build_hash) !=
+        OLDER_BUILD_HASHES.end()) {
+        header.build_hash = expected.build_hash;
+    }
+    return std::memcmp(&header, &expected, sizeof(header)) == 0;
+}
+
 u64 ProfileHash(const Pica::Shader::Profile& profile) {
     // The leading u8 flags are the ones the MSL generators look at. The rest of the struct has
     // padding that is not guaranteed to be zero.
@@ -1236,7 +1255,7 @@ void PipelineCache::OpenDiskCache(u64 title_id_) {
         FileUtil::IOFile file{CachePath("cache"), "rb"};
         CacheHeader header{};
         valid = file.IsOpen() && file.ReadBytes(&header, sizeof(header)) == sizeof(header) &&
-                std::memcmp(&header, &expected, sizeof(header)) == 0;
+                IsUsableHeader(header, expected);
     }
     if (!valid) {
         FileUtil::Delete(CachePath("cache"));
@@ -1423,8 +1442,11 @@ void PipelineCache::LoadDiskCache(u64 title_id_, const std::atomic_bool& stop_lo
     // The same header OpenDiskCache keeps. (They used to differ, which threw every cache away.)
     const CacheHeader expected = ExpectedCacheHeader(GetProfile(), fragment_quaternion_fix, VertexFastMath(),
                                                                accurate_mul);
-    if (contents.size() < sizeof(CacheHeader) ||
-        std::memcmp(contents.data(), &expected, sizeof(CacheHeader)) != 0) {
+    CacheHeader found{};
+    if (contents.size() >= sizeof(found)) {
+        std::memcpy(&found, contents.data(), sizeof(found));
+    }
+    if (!IsUsableHeader(found, expected)) {
         LOG_INFO(Render, "Shader cache of {:016X}: {} ({} bytes), starting a new one", title_id,
                  contents.empty() ? "no file"
                                   : "made by another build or with other settings",
