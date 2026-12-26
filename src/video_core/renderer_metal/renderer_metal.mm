@@ -2,6 +2,7 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -53,6 +54,66 @@ MICROPROFILE_DEFINE(Metal_RenderFrame, "Metal", "Render Frame", MP_RGB(128, 128,
 
 namespace Metal {
 
+/// The screens of a frame as DrawScreens draws them, written down (AzaharScreenRecorder) instead
+/// of drawn: the display link draws them straight into the display's texture when the frame is due
+/// (RendererMetal::RenderDisplaySynced). Every draw is a quad with everything it needs.
+struct ScreenDraws {
+    struct Bytes {
+        std::array<u8, 128> data{};
+        u32 length = 0;
+
+        void Set(const void* bytes, std::size_t size) {
+            ASSERT(size <= data.size());
+            std::memcpy(data.data(), bytes, size);
+            length = static_cast<u32>(size);
+        }
+    };
+    struct Draw {
+        id<MTLRenderPipelineState> pipeline = nil;
+        id<MTLSamplerState> sampler = nil;
+        std::array<id<MTLTexture>, 2> textures{};
+        std::array<Bytes, 2> vertex_bytes{}; ///< The quad and its uniforms
+        Bytes fragment_bytes;                ///< The uniforms, at index 1
+        float opacity = 1.0f;
+    };
+    std::vector<Draw> draws;
+    MTLViewport viewport{};
+    MTLClearColor background{};
+
+    bool Uses(id<MTLTexture> texture) const {
+        for (const Draw& draw : draws) {
+            if (draw.textures[0] == texture || draw.textures[1] == texture) {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+/// Draws what was written down.
+static void EncodeScreens(id<MTLRenderCommandEncoder> encoder, const ScreenDraws& screens) {
+    [encoder setViewport:screens.viewport];
+    for (const ScreenDraws::Draw& draw : screens.draws) {
+        [encoder setRenderPipelineState:draw.pipeline];
+        [encoder setFragmentSamplerState:draw.sampler atIndex:0];
+        [encoder setBlendColorRed:0.0f green:0.0f blue:0.0f alpha:draw.opacity];
+        for (u32 i = 0; i < draw.vertex_bytes.size(); i++) {
+            [encoder setVertexBytes:draw.vertex_bytes[i].data.data()
+                             length:draw.vertex_bytes[i].length
+                            atIndex:i];
+        }
+        [encoder setFragmentBytes:draw.fragment_bytes.data.data()
+                           length:draw.fragment_bytes.length
+                          atIndex:1];
+        for (u32 i = 0; i < draw.textures.size(); i++) {
+            if (draw.textures[i] != nil) {
+                [encoder setFragmentTexture:draw.textures[i] atIndex:i];
+            }
+        }
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    }
+}
+
 /// Frames of frame generation waiting for the display (display-driven pacing). The display link
 /// takes the next one at a refresh once the one on screen has been shown for its slot (half a
 /// frame of the game), so the frames follow the display's own refreshes.
@@ -68,6 +129,15 @@ struct DisplayPacer {
         u64 value = 0;
         /// Already waited a refresh for its GPU work (see the display link's delegate).
         bool deferred = false;
+        /// The screens to draw instead of a finished picture (`texture` is nil then).
+        std::shared_ptr<const ScreenDraws> screens;
+
+        bool HasPicture() const {
+            return texture != nil || screens != nullptr;
+        }
+        bool Uses(id<MTLTexture> other) const {
+            return texture == other || (screens != nullptr && screens->Uses(other));
+        }
     };
     std::mutex mutex;
     std::deque<Frame> waiting;
@@ -99,6 +169,8 @@ struct DisplayPacer {
     /// (QualityOptions::present_every_refresh), and that frame.
     bool repeat_frames = false;
     Frame on_screen;
+    /// The one before it: the GPU may just have finished drawing it.
+    Frame before_it;
     u32 late_seconds = 0; ///< Seconds in a row with frames shown late
     double last_log = 0.0;
     /// Draws a frame over the whole drawable.
@@ -108,6 +180,20 @@ struct DisplayPacer {
     /// After a refresh found nothing to show it fills up again first.
     u32 min_waiting = 1;
     bool primed = false;
+
+    /// Whether a frame on screen or waiting for it shows this texture: it must not be drawn over.
+    /// With the mutex held.
+    bool Uses(id<MTLTexture> texture) const {
+        if (on_screen.Uses(texture) || before_it.Uses(texture)) {
+            return true;
+        }
+        for (const Frame& frame : waiting) {
+            if (frame.Uses(texture)) {
+                return true;
+            }
+        }
+        return false;
+    }
 };
 
 /// What temporal anti-aliasing works with at one size: MetalFX's temporal scaler, its textures and
@@ -213,8 +299,9 @@ API_AVAILABLE(ios(17.0), macos(14.0), tvos(17.0))
             p->shown_at = target;
             p->shown++;
             p->missed_this_frame = false;
+            p->before_it = std::move(p->on_screen);
             p->on_screen = next;
-        } else if (p->repeat_frames && p->slot > 0.025 && p->on_screen.texture != nil) {
+        } else if (p->repeat_frames && p->slot > 0.025 && p->on_screen.HasPicture()) {
             // The same picture again: the display keeps refreshing at the rate asked for instead
             // of slowing down between the frames of a 30 FPS game (ProMotion), so the next new
             // frame lands on the refresh it was meant for. Only for frames held three refreshes
@@ -228,8 +315,17 @@ API_AVAILABLE(ios(17.0), macos(14.0), tvos(17.0))
         }
     }
     id<CAMetalDrawable> drawable = update.drawable;
-    if (drawable == nil || next.texture == nil) {
+    if (drawable == nil || !next.HasPicture()) {
         return;
+    }
+    MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = drawable.texture;
+    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    if (next.screens) {
+        // The screens do not cover all of it.
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].clearColor = next.screens->background;
     }
     if (p->m4) {
         // On the pacer's Metal 4 lane: after the frame's GPU work (its event, if it has one),
@@ -240,13 +336,13 @@ API_AVAILABLE(ios(17.0), macos(14.0), tvos(17.0))
         }
         lane.UseDrawable(drawable);
         lane.MarkFrameGeneration(); // Not the game's GPU time
-        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
-        pass.colorAttachments[0].texture = drawable.texture;
-        pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
         id<MTLRenderCommandEncoder> draw =
             [lane.CommandBufferAdapter() renderCommandEncoderWithDescriptor:pass];
-        p->draw(draw, next);
+        if (next.screens) {
+            Metal::EncodeScreens(draw, *next.screens);
+        } else {
+            p->draw(draw, next);
+        }
         [draw endEncoding];
         lane.Submit(true);
         lane.SignalDrawable(drawable);
@@ -272,12 +368,12 @@ API_AVAILABLE(ios(17.0), macos(14.0), tvos(17.0))
     if (own_queue && next.event != nil && !repeat) {
         [buffer encodeWaitForEvent:next.event value:next.value];
     }
-    MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
-    pass.colorAttachments[0].texture = drawable.texture;
-    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> draw = [buffer renderCommandEncoderWithDescriptor:pass];
-    p->draw(draw, next);
+    if (next.screens) {
+        Metal::EncodeScreens(draw, *next.screens);
+    } else {
+        p->draw(draw, next);
+    }
     [draw endEncoding];
     if (repeat) {
         // Not a frame of the game: not counted in the frame timing.
@@ -301,6 +397,49 @@ API_AVAILABLE(ios(17.0), macos(14.0), tvos(17.0))
     }];
     [buffer presentDrawable:drawable];
     [buffer commit];
+}
+@end
+
+/// Stands in for the render command encoder DrawScreens draws with and writes its draws down. It
+/// has the calls the functions that draw the screens make, and no others.
+@interface AzaharScreenRecorder : NSObject {
+@public
+    std::shared_ptr<Metal::ScreenDraws> screens;
+    Metal::ScreenDraws::Draw state; ///< What is set for the next draw
+}
+@end
+
+@implementation AzaharScreenRecorder
+- (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipeline {
+    state.pipeline = pipeline;
+}
+- (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
+    ASSERT(index == 0);
+    state.sampler = sampler;
+}
+- (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
+    ASSERT(index < state.textures.size());
+    state.textures[index] = texture;
+}
+- (void)setVertexBytes:(const void*)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    ASSERT(index < state.vertex_bytes.size());
+    state.vertex_bytes[index].Set(bytes, length);
+}
+- (void)setFragmentBytes:(const void*)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    ASSERT(index == 1);
+    state.fragment_bytes.Set(bytes, length);
+}
+- (void)setViewport:(MTLViewport)viewport {
+    screens->viewport = viewport;
+}
+- (void)setBlendColorRed:(float)red green:(float)green blue:(float)blue alpha:(float)alpha {
+    state.opacity = alpha;
+}
+- (void)drawPrimitives:(MTLPrimitiveType)type
+           vertexStart:(NSUInteger)start
+           vertexCount:(NSUInteger)count {
+    ASSERT(type == MTLPrimitiveTypeTriangleStrip && start == 0 && count == 4);
+    screens->draws.push_back(state);
 }
 @end
 
@@ -554,6 +693,13 @@ private:
     /// A frame without frame generation through the display link (display sync), see
     /// QualityOptions::display_sync. False when the display link could not be started.
     bool RenderDisplaySynced(CAMetalLayer* target, const Layout::FramebufferLayout& layout);
+    /// Gives the frame's draws textures that stay as they are until the display link has drawn
+    /// them: the game's own pictures are copied. False (nothing done) when that would take about
+    /// as much as drawing the screens once more.
+    bool KeepScreenTextures(ScreenDraws& screens, u64 shown_pixels);
+    /// The texture to make the next picture in instead of `current`: `current` itself unless the
+    /// display link still shows it or has yet to, else another one of its kind out of `made`.
+    id<MTLTexture> NextOutput(std::vector<id<MTLTexture>>& made, id<MTLTexture> current);
     void NoteFrameRhythm();
     /// How many of the 3DS's refreshes each new frame of the game is shown for with display
     /// sync: the frame cap, 2 while Steady 30 FPS sees a 30 FPS game, 0 to follow the game.
@@ -607,6 +753,7 @@ private:
         id scaler4 = nil;
         id<MTLTexture> input = nil;
         id<MTLTexture> output = nil;
+        std::vector<id<MTLTexture>> outputs; ///< Those `output` goes through, see NextOutput
         u32 in_width{}, in_height{}, out_width{}, out_height{};
         bool failed{};
         bool has_output{}; ///< `output` holds the scaled result of a game frame
@@ -752,7 +899,12 @@ private:
     /// Display sync: the pictures waiting for the display link or on screen. One that is on screen
     /// or waiting is never drawn over (see RenderDisplaySynced).
     static constexpr u32 DS_COLORS = 6;
+    /// Only used for frames whose screens are not drawn by the display link itself.
     std::array<id<MTLTexture>, DS_COLORS> ds_color{};
+    u32 ds_color_idle{}; ///< Frames since one of them was drawn
+    /// Copies of the game's pictures for the display link (KeepScreenTextures).
+    std::vector<id<MTLTexture>> ds_copies;
+    int ds_direct_logged{-1}; ///< How the frames reach the display, for the log
     u32 ds_index{};
     u32 ds_width{}, ds_height{};
     id<MTLEvent> ds_event = nil;
@@ -818,7 +970,8 @@ private:
     id<MTLRenderPipelineState> taa_overlay_pipeline = nil; ///< taa_overlay_fs, output format
     MTLPixelFormat taa_overlay_format = MTLPixelFormatInvalid;
     id<MTLTexture> taa_output = nil;
-    id<MTLTexture> taa_resolved = nil; ///< MetalFX's output before taa_sharpen_fs
+    std::vector<id<MTLTexture>> taa_outputs; ///< Those it goes through, see NextOutput
+    id<MTLTexture> taa_resolved = nil;       ///< MetalFX's output before taa_sharpen_fs
     /// MetalFX Temporal upscaling: the top screen's size on the display in the picture's
     /// orientation (rows and columns of its texture), from the last frame drawn; 0 not known yet.
     std::array<f32, 2> taa_shown{};
@@ -1677,6 +1830,7 @@ void RendererMetal::PrepareUpscaling(const Layout::FramebufferLayout& layout) {
         DrawQuad(encoder, vertices, screen_infos[job.screen_id].texture, uniforms);
         scheduler.EndEncoding();
 
+        slot.output = NextOutput(slot.outputs, slot.output);
         if (slot.scaler4 != nil) {
             // Metal 4: the same settings on the Metal 4 scaler, encoded into the lane's command
             // buffer (its textures resident, the input pass done before it).
@@ -3922,6 +4076,7 @@ RendererMetal::TemporalAAState RendererMetal::CreateTemporalAA(id<MTLTexture> co
             taa_scaler = made->scaler;
             taa_reactive = made->reactive;
             taa_output = made->output;
+            taa_outputs.clear();
             taa_resolved = made->resolved;
             taa_depth = made->depth;
             taa_motion = made->motion;
@@ -3941,6 +4096,7 @@ RendererMetal::TemporalAAState RendererMetal::CreateTemporalAA(id<MTLTexture> co
         // What was made for another size goes first: its output must not be shown again.
         taa_scaler = nil;
         taa_output = taa_resolved = taa_depth = taa_motion = taa_mask = nil;
+        taa_outputs.clear();
         const auto job = std::make_shared<TemporalAA>();
         job->width = width;
         job->height = height;
@@ -4065,6 +4221,7 @@ void RendererMetal::ApplyTemporalAA() {
         taa_failed = false;
         taa_reset = true;
     }
+    taa_output = NextOutput(taa_outputs, taa_output);
     taa_upscaled = out_w != color.width || out_h != color.height;
     const f32 out_width = static_cast<f32>(out_w);
     const f32 out_height = static_cast<f32>(out_h);
@@ -5446,46 +5603,11 @@ bool RendererMetal::RenderDisplaySynced(CAMetalLayer* target,
         return false;
     }
     id<MTLDevice> device = instance.GetDevice();
-    if (ds_width != layout.width || ds_height != layout.height || ds_color[0] == nil) {
-        MTLTextureDescriptor* desc =
-            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                               width:layout.width
-                                                              height:layout.height
-                                                           mipmapped:NO];
-        desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-        desc.storageMode = MTLStorageModePrivate;
-        for (auto& texture : ds_color) {
-            texture = [device newTextureWithDescriptor:desc];
-            if (texture == nil) {
-                return false;
-            }
-        }
+    if (ds_width != layout.width || ds_height != layout.height) {
+        ds_color.fill(nil);
         ds_width = layout.width;
         ds_height = layout.height;
     }
-    // The next picture the display link is not using: not the one on screen, which it presents
-    // again at every refresh without a new frame (Present Every Refresh), and none that is waiting.
-    // Picking the next one in turn drew over the picture on screen when the frames came faster
-    // than the display took them, which then showed half-drawn. Frames waiting beyond what the
-    // display link keeps are let go first, it would drop them anyway.
-    {
-        std::scoped_lock lock{fg_pacer->mutex};
-        while (fg_pacer->waiting.size() > 1 + fg_pacer->min_waiting) {
-            fg_pacer->waiting.pop_front();
-        }
-        for (u32 tries = 0; tries < DS_COLORS; ++tries) {
-            ds_index = (ds_index + 1) % DS_COLORS;
-            const id<MTLTexture> candidate = ds_color[ds_index];
-            bool in_use = candidate == fg_pacer->on_screen.texture;
-            for (const DisplayPacer::Frame& frame : fg_pacer->waiting) {
-                in_use = in_use || frame.texture == candidate;
-            }
-            if (!in_use) {
-                break;
-            }
-        }
-    }
-    id<MTLTexture> current = ds_color[ds_index];
 
     // How long this frame of the game lasts: as many of the game's refreshes as swaps went by.
     // With the frame cap every frame gets the same time, the waiting frames absorb the
@@ -5500,20 +5622,80 @@ bool RendererMetal::RenderDisplaySynced(CAMetalLayer* target,
 #if AZAHAR_HAS_METALFX
     PrepareUpscaling(layout);
 #endif
-    MTLRenderPassDescriptor* desc = [MTLRenderPassDescriptor renderPassDescriptor];
-    desc.colorAttachments[0].texture = current;
-    desc.colorAttachments[0].loadAction = MTLLoadActionClear;
-    desc.colorAttachments[0].storeAction = MTLStoreActionStore;
-    desc.colorAttachments[0].clearColor =
+    // The screens are written down and drawn by the display link, straight into the display's
+    // texture. Drawn into a texture of their own first, which the display link then drew into the
+    // display's, every frame filled the whole display twice (7.6 million pixels and 45 MB of
+    // memory traffic on an iPhone 16 Pro Max, the game's own picture is 1 million at 3x).
+    AzaharScreenRecorder* recorder = [AzaharScreenRecorder new];
+    recorder->screens = std::make_shared<ScreenDraws>();
+    recorder->screens->background =
         MTLClearColorMake(Settings::values.bg_red.GetValue(), Settings::values.bg_green.GetValue(),
                           Settings::values.bg_blue.GetValue(), 1.0);
-    scheduler.SetPassLabel("present (display sync)");
-    id<MTLRenderCommandEncoder> encoder = scheduler.BeginRendering(desc);
-    DrawScreens(encoder, layout);
-    scheduler.EndEncoding();
+    DrawScreens((id<MTLRenderCommandEncoder>)(id)recorder, layout);
 #if AZAHAR_HAS_METALFX
     upscale_pass = UpscalePass::Off;
 #endif
+    const std::shared_ptr<ScreenDraws> screens = recorder->screens;
+    // Not with a shader of the user's: it may take long, and the display link's part has to be
+    // short to make its refresh. Nor with pictures so large that copying them takes as much.
+    const bool direct =
+        custom_post_pipeline == nil &&
+        KeepScreenTextures(*screens, static_cast<u64>(layout.width) * layout.height);
+    if (ds_direct_logged != (direct ? 1 : 0)) {
+        ds_direct_logged = direct ? 1 : 0;
+        LOG_INFO(Render, "Display sync: the screens are drawn {}",
+                 direct ? "straight into the display's texture"
+                        : "into a texture of their own first, then into the display's");
+    }
+    id<MTLTexture> current = nil;
+    if (direct) {
+        // The textures of the other way go after a while without it.
+        if (++ds_color_idle == 600) {
+            ds_color.fill(nil);
+        }
+    } else {
+        ds_color_idle = 0;
+        // The next picture the display link is not using: not the one on screen, which it presents
+        // again at every refresh without a new frame (Present Every Refresh), and none that is
+        // waiting. Picking the next one in turn drew over the picture on screen when the frames
+        // came faster than the display took them, which then showed half-drawn. Frames waiting
+        // beyond what the display link keeps are let go first, it would drop them anyway.
+        {
+            std::scoped_lock lock{fg_pacer->mutex};
+            while (fg_pacer->waiting.size() > 1 + fg_pacer->min_waiting) {
+                fg_pacer->waiting.pop_front();
+            }
+            for (u32 tries = 0; tries < DS_COLORS; ++tries) {
+                ds_index = (ds_index + 1) % DS_COLORS;
+                if (ds_color[ds_index] == nil || !fg_pacer->Uses(ds_color[ds_index])) {
+                    break;
+                }
+            }
+        }
+        if (ds_color[ds_index] == nil) {
+            MTLTextureDescriptor* desc =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                   width:layout.width
+                                                                  height:layout.height
+                                                               mipmapped:NO];
+            desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            desc.storageMode = MTLStorageModePrivate;
+            ds_color[ds_index] = [device newTextureWithDescriptor:desc];
+            if (ds_color[ds_index] == nil) {
+                return false;
+            }
+        }
+        current = ds_color[ds_index];
+        MTLRenderPassDescriptor* desc = [MTLRenderPassDescriptor renderPassDescriptor];
+        desc.colorAttachments[0].texture = current;
+        desc.colorAttachments[0].loadAction = MTLLoadActionClear;
+        desc.colorAttachments[0].storeAction = MTLStoreActionStore;
+        desc.colorAttachments[0].clearColor = screens->background;
+        scheduler.SetPassLabel("present (display sync)");
+        id<MTLRenderCommandEncoder> encoder = scheduler.BeginRendering(desc);
+        EncodeScreens(encoder, *screens);
+        scheduler.EndEncoding();
+    }
     // The display link draws it on a queue of its own once this event says it is finished.
     if (ds_event == nil) {
         // Shared: the display link reads how far it got (signaledValue).
@@ -5528,9 +5710,159 @@ bool RendererMetal::RenderDisplaySynced(CAMetalLayer* target,
     std::scoped_lock lock{fg_pacer->mutex};
     // The display link shows it once the frame before it has been on screen for its time.
     fg_pacer->slot = frame * held;
-    fg_pacer->waiting.push_back({current, static_cast<float>(layout.width),
-                                 static_cast<float>(layout.height), ds_event, ds_event_value});
+    DisplayPacer::Frame shown;
+    shown.texture = current;
+    shown.width = static_cast<float>(layout.width);
+    shown.height = static_cast<float>(layout.height);
+    shown.event = ds_event;
+    shown.value = ds_event_value;
+    if (direct) {
+        shown.screens = screens;
+    }
+    fg_pacer->waiting.push_back(std::move(shown));
+    // More than the display link keeps: it would drop the oldest anyway.
+    while (fg_pacer->waiting.size() > 1 + fg_pacer->min_waiting) {
+        fg_pacer->waiting.pop_front();
+    }
     return true;
+}
+
+bool RendererMetal::KeepScreenTextures(ScreenDraws& screens, u64 shown_pixels) {
+    // Those of our own are only drawn over once no frame needs them any more (NextOutput). The
+    // game draws over its pictures whenever it likes, and the texture cache hands their textures
+    // to others.
+    const auto ours = [&](id<MTLTexture> texture) {
+        if (texture == nil || texture == taa_output) {
+            return true;
+        }
+#if AZAHAR_HAS_METALFX
+        for (const UpscaleSlot& slot : upscale_slots) {
+            if (texture == slot.output) {
+                return true;
+            }
+        }
+#endif
+        return false;
+    };
+    std::vector<std::pair<id<MTLTexture>, id<MTLTexture>>> copies; // The picture and its copy
+    u64 copied_pixels = 0;
+    for (const ScreenDraws::Draw& draw : screens.draws) {
+        for (id<MTLTexture> texture : draw.textures) {
+            const bool known = std::any_of(copies.begin(), copies.end(),
+                                           [&](const auto& copy) { return copy.first == texture; });
+            if (known || ours(texture)) {
+                continue;
+            }
+            if (texture.textureType != MTLTextureType2D || texture.sampleCount != 1) {
+                return false;
+            }
+            copies.emplace_back(texture, nil);
+            copied_pixels += static_cast<u64>(texture.width) * texture.height;
+        }
+    }
+    if (copied_pixels * 6 > shown_pixels * 5) {
+        return false;
+    }
+    if (copies.empty()) {
+        return true;
+    }
+    {
+        std::scoped_lock lock{fg_pacer->mutex};
+        // Those of sizes that went out of use.
+        if (ds_copies.size() > 16) {
+            std::erase_if(ds_copies,
+                          [&](id<MTLTexture> texture) { return !fg_pacer->Uses(texture); });
+        }
+        for (auto& [texture, copy] : copies) {
+            for (id<MTLTexture> candidate : ds_copies) {
+                const bool taken = std::any_of(copies.begin(), copies.end(), [&](const auto& c) {
+                    return c.second == candidate;
+                });
+                if (!taken && candidate.width == texture.width &&
+                    candidate.height == texture.height &&
+                    candidate.pixelFormat == texture.pixelFormat && !fg_pacer->Uses(candidate)) {
+                    copy = candidate;
+                    break;
+                }
+            }
+        }
+    }
+    for (auto& [texture, copy] : copies) {
+        if (copy == nil) {
+            MTLTextureDescriptor* desc =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:texture.pixelFormat
+                                                                   width:texture.width
+                                                                  height:texture.height
+                                                               mipmapped:NO];
+            desc.usage = MTLTextureUsageShaderRead;
+            desc.storageMode = MTLStorageModePrivate;
+            copy = [instance.GetDevice() newTextureWithDescriptor:desc];
+            if (copy == nil) {
+                return false;
+            }
+            SetLabel(copy, "screen for the display");
+            ds_copies.push_back(copy);
+        }
+    }
+    id<MTLBlitCommandEncoder> blit = scheduler.BlitEncoder();
+    for (const auto& [texture, copy] : copies) {
+        [blit copyFromTexture:texture
+                  sourceSlice:0
+                  sourceLevel:0
+                 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(texture.width, texture.height, 1)
+                    toTexture:copy
+             destinationSlice:0
+             destinationLevel:0
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
+    }
+    scheduler.EndEncoding();
+    for (ScreenDraws::Draw& draw : screens.draws) {
+        for (id<MTLTexture> __strong& texture : draw.textures) {
+            for (const auto& [original, copy] : copies) {
+                if (texture == original) {
+                    texture = copy;
+                    break;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+id<MTLTexture> RendererMetal::NextOutput(std::vector<id<MTLTexture>>& made,
+                                         id<MTLTexture> current) {
+    if (!fg_pacer || current == nil) {
+        return current;
+    }
+    {
+        std::scoped_lock lock{fg_pacer->mutex};
+        if (!fg_pacer->Uses(current)) {
+            return current;
+        }
+        if (made.empty()) {
+            made.push_back(current);
+        }
+        for (id<MTLTexture> texture : made) {
+            if (texture != current && !fg_pacer->Uses(texture)) {
+                return texture;
+            }
+        }
+    }
+    MTLTextureDescriptor* desc =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:current.pixelFormat
+                                                           width:current.width
+                                                          height:current.height
+                                                       mipmapped:NO];
+    desc.usage = current.usage;
+    desc.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> texture = [instance.GetDevice() newTextureWithDescriptor:desc];
+    if (texture == nil) {
+        return current;
+    }
+    SetLabel(texture, "screen for the display");
+    made.push_back(texture);
+    return texture;
 }
 
 bool RendererMetal::RenderPacedPlain(const Layout::FramebufferLayout& layout) {
