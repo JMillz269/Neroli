@@ -1,0 +1,95 @@
+diff --git a/src/dynarmic/backend/arm64/a32_interface.cpp b/src/dynarmic/backend/arm64/a32_interface.cpp
+index 2b9e2a4f..948897da 100644
+--- a/src/dynarmic/backend/arm64/a32_interface.cpp
++++ b/src/dynarmic/backend/arm64/a32_interface.cpp
+@@ -74,6 +74,10 @@ struct Jit::Impl final {
+         return current_address_space.Precompile(IR::LocationDescriptor{descriptor}, keep_free) ? 0 : 1;
+     }
+ 
++    void MarkDoNotFastmem(std::uint64_t descriptor, std::uint32_t access) {
++        current_address_space.MarkDoNotFastmem(IR::LocationDescriptor{descriptor}, access);
++    }
++
+     void ClearCache() {
+         std::unique_lock lock{invalidation_mutex};
+         invalidate_entire_cache = true;
+@@ -201,6 +205,10 @@ int Jit::Precompile(std::uint64_t descriptor, std::size_t keep_free) {
+     return impl->Precompile(descriptor, keep_free);
+ }
+ 
++void Jit::MarkDoNotFastmem(std::uint64_t descriptor, std::uint32_t access) {
++    impl->MarkDoNotFastmem(descriptor, access);
++}
++
+ void Jit::InvalidateCacheRange(std::uint32_t start_address, std::size_t length) {
+     impl->InvalidateCacheRange(start_address, length);
+ }
+diff --git a/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/backend/arm64/address_space.cpp
+index 5d27dac5..74db7bf7 100644
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -27,6 +27,10 @@ void (*g_block_compile_hook)(std::uint64_t descriptor, std::uint64_t nanoseconds
+ /// Called when a code cache is thrown away: full (1, with the bytes it held and its size) or on
+ /// request (0, the cache was invalidated as a whole).
+ void (*g_cache_clear_hook)(int full, std::uint64_t used, std::uint64_t size) = nullptr;
++/// Called when a fastmem access faulted and its block is going to be compiled again without fastmem
++/// for that access: the block and which of its accesses (Jit::MarkDoNotFastmem takes the same). On
++/// the thread that handles the fault, while the one running the code is stopped.
++void (*g_fastmem_fault_hook)(std::uint64_t descriptor, std::uint32_t access) = nullptr;
+ } // namespace Dynarmic
+ 
+ namespace Dynarmic::Backend::Arm64 {
+@@ -92,6 +96,10 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
+     return block_info.entry_point;
+ }
+ 
++void AddressSpace::MarkDoNotFastmem(IR::LocationDescriptor descriptor, unsigned access) {
++    fastmem_manager.MarkDoNotFastmem(DoNotFastmemMarker{descriptor, access});
++}
++
+ bool AddressSpace::Precompile(IR::LocationDescriptor descriptor, size_t keep_free) {
+     if (Get(descriptor)) {
+         return true;
+@@ -375,6 +383,9 @@ FakeCall AddressSpace::FastmemCallback(u64 host_pc) {
+             const auto marker = patch_entry->second.marker;
+             fastmem_manager.MarkDoNotFastmem(marker);
+             InvalidateBasicBlocks({std::get<0>(marker)});
++            if (const auto hook = g_fastmem_fault_hook) {
++                hook(std::get<0>(marker).Value(), static_cast<std::uint32_t>(std::get<1>(marker)));
++            }
+         }
+ 
+         return fc;
+diff --git a/src/dynarmic/backend/arm64/address_space.h b/src/dynarmic/backend/arm64/address_space.h
+index c98a9b4f..15d5c1ee 100644
+--- a/src/dynarmic/backend/arm64/address_space.h
++++ b/src/dynarmic/backend/arm64/address_space.h
+@@ -45,6 +45,9 @@ public:
+     /// the code cache are left.
+     bool Precompile(IR::LocationDescriptor descriptor, size_t keep_free);
+ 
++    /// Azahar: the block's access is compiled without fastmem, as after a fault there.
++    void MarkDoNotFastmem(IR::LocationDescriptor descriptor, unsigned access);
++
+     void InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>& descriptors);
+ 
+     void ClearCache();
+diff --git a/src/dynarmic/interface/A32/a32.h b/src/dynarmic/interface/A32/a32.h
+index 2801c879..cacacd2d 100644
+--- a/src/dynarmic/interface/A32/a32.h
++++ b/src/dynarmic/interface/A32/a32.h
+@@ -56,6 +56,14 @@ public:
+      */
+     int Precompile(std::uint64_t descriptor, std::size_t keep_free);
+ 
++    /**
++     * Azahar: compiles a memory access of a block without fastmem from the start, instead of
++     * finding out by a fault, after which the block is compiled again. For accesses that faulted
++     * in an earlier run (g_fastmem_fault_hook reports them). Blocks compiled already stay as they
++     * are.
++     */
++    void MarkDoNotFastmem(std::uint64_t descriptor, std::uint32_t access);
++
+     /**
+      * Reset CPU state to state at startup. Does not clear code cache.
+      * Cannot be called from a callback.

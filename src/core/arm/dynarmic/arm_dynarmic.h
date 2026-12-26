@@ -69,6 +69,14 @@ public:
     int Precompile(u64 descriptor, std::size_t keep_free) {
         return jit != nullptr ? jit->Precompile(descriptor, keep_free) : 2;
     }
+
+    /// A memory access of a block that is not to use fastmem, as if it had faulted already. Before
+    /// the block is compiled. See Dynarmic::A32::Jit::MarkDoNotFastmem.
+    void MarkDoNotFastmem(u64 descriptor, u32 access) {
+        if (jit != nullptr) {
+            jit->MarkDoNotFastmem(descriptor, access);
+        }
+    }
 #endif
 
 protected:

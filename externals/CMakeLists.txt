@@ -127,26 +127,36 @@ if (IOS AND NOT USE_SYSTEM_OAKNUT AND NOT USE_SYSTEM_DYNARMIC)
     # The dynarmic patches build on each other. Once the last one is in, the earlier ones no
     # longer reverse cleanly on their own, so a tree with all of them is left as it is.
     execute_process(COMMAND ${GIT_EXECUTABLE} apply --reverse --check
-                            ${CMAKE_CURRENT_SOURCE_DIR}/patches/dynarmic-ios-precompile.patch
+                            ${CMAKE_CURRENT_SOURCE_DIR}/patches/dynarmic-ios-fastmem-known.patch
                     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/dynarmic
-                    RESULT_VARIABLE dynarmic_patched OUTPUT_QUIET ERROR_QUIET)
-    if (NOT dynarmic_patched EQUAL 0)
+                    RESULT_VARIABLE dynarmic_all_patched OUTPUT_QUIET ERROR_QUIET)
+    if (NOT dynarmic_all_patched EQUAL 0)
+        execute_process(COMMAND ${GIT_EXECUTABLE} apply --reverse --check
+                                ${CMAKE_CURRENT_SOURCE_DIR}/patches/dynarmic-ios-precompile.patch
+                        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/dynarmic
+                        RESULT_VARIABLE dynarmic_patched OUTPUT_QUIET ERROR_QUIET)
+        if (NOT dynarmic_patched EQUAL 0)
+            azahar_apply_patch(${CMAKE_CURRENT_SOURCE_DIR}/dynarmic
+                               ${CMAKE_CURRENT_SOURCE_DIR}/patches/dynarmic-ios-dual-mapping.patch)
+            # Reports the time compiling each new block takes (the slow frame log). After the patch
+            # above, which changes the same file.
+            azahar_apply_patch(${CMAKE_CURRENT_SOURCE_DIR}/dynarmic
+                               ${CMAKE_CURRENT_SOURCE_DIR}/patches/dynarmic-ios-jit-timing.patch)
+            # Compiling blocks ahead of time (the JIT warm-up of src/citra_ios/Bridge/jit_warmup.h),
+            # and the location of each new block for the hook of the patch above.
+            azahar_apply_patch(${CMAKE_CURRENT_SOURCE_DIR}/dynarmic
+                               ${CMAKE_CURRENT_SOURCE_DIR}/patches/dynarmic-ios-precompile.patch)
+        endif()
+        # Fastmem (src/core/fastmem_arena.h): the exception handler that catches the faults of fastmem
+        # accesses is only set up for a JIT that uses fastmem, and one that can not be set up leaves
+        # fastmem off instead of stopping the app. After the patches above (same files).
         azahar_apply_patch(${CMAKE_CURRENT_SOURCE_DIR}/dynarmic
-                           ${CMAKE_CURRENT_SOURCE_DIR}/patches/dynarmic-ios-dual-mapping.patch)
-        # Reports the time compiling each new block takes (the slow frame log). After the patch
-        # above, which changes the same file.
+                           ${CMAKE_CURRENT_SOURCE_DIR}/patches/dynarmic-ios-fastmem.patch)
+        # Reports the accesses that faulted, and takes those of earlier runs before their blocks are
+        # compiled (the JIT warm-up), which saves the fault and compiling the block twice.
         azahar_apply_patch(${CMAKE_CURRENT_SOURCE_DIR}/dynarmic
-                           ${CMAKE_CURRENT_SOURCE_DIR}/patches/dynarmic-ios-jit-timing.patch)
-        # Compiling blocks ahead of time (the JIT warm-up of src/citra_ios/Bridge/jit_warmup.h),
-        # and the location of each new block for the hook of the patch above.
-        azahar_apply_patch(${CMAKE_CURRENT_SOURCE_DIR}/dynarmic
-                           ${CMAKE_CURRENT_SOURCE_DIR}/patches/dynarmic-ios-precompile.patch)
+                           ${CMAKE_CURRENT_SOURCE_DIR}/patches/dynarmic-ios-fastmem-known.patch)
     endif()
-    # Fastmem (src/core/fastmem_arena.h): the exception handler that catches the faults of fastmem
-    # accesses is only set up for a JIT that uses fastmem, and one that can not be set up leaves
-    # fastmem off instead of stopping the app. After the patches above (same files).
-    azahar_apply_patch(${CMAKE_CURRENT_SOURCE_DIR}/dynarmic
-                       ${CMAKE_CURRENT_SOURCE_DIR}/patches/dynarmic-ios-fastmem.patch)
     # dynarmic generates its Mach exception server from mach/mach_exc.defs, which the iOS SDK
     # lacks; without it there is no fastmem. The definitions are the same on every Apple
     # system, so the macOS SDK's copy on the build machine is used.

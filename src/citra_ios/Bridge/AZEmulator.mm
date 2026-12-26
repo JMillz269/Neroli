@@ -57,6 +57,7 @@ namespace Dynarmic {
 /// Defined by externals/patches/dynarmic-ios-jit-timing.patch.
 extern void (*g_block_compile_hook)(std::uint64_t descriptor, std::uint64_t nanoseconds);
 extern void (*g_cache_clear_hook)(int full, std::uint64_t used, std::uint64_t size);
+extern void (*g_fastmem_fault_hook)(std::uint64_t descriptor, std::uint32_t access);
 /// Defined by externals/patches/dynarmic-ios-fastmem.patch: 1 the exception handler fastmem
 /// needs runs, -1 it could not be set up, -2 the build has none, 0 not set up yet.
 extern int g_fastmem_handler_state;
@@ -1603,6 +1604,8 @@ private:
             Common::FrameCost::Add(Common::FrameCost::Kind::JitCompile, nanoseconds);
         }
     };
+    // And each memory access that turned out not to be reachable directly, for the warm-up.
+    Dynarmic::g_fastmem_fault_hook = &JitWarmup::OnFastmemFault;
     // A code cache thrown away means everything it held is compiled again as it runs, which
     // shows as stutter: logged so it can be told whether the caches are big enough.
     Dynarmic::g_cache_clear_hook = [](int full, std::uint64_t used, std::uint64_t size) {

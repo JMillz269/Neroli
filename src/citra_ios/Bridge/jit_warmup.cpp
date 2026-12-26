@@ -4,8 +4,10 @@
 
 #include <algorithm>
 #include <array>
-#include <optional>
+#include <compare>
 #include <deque>
+#include <mutex>
+#include <optional>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -71,6 +73,34 @@ struct Entry {
     u64 code_hash;
 };
 
+/// A memory access of a block that faulted with fastmem (memory the GPU's cache owns, I/O, pages
+/// iOS can not map one by one): it takes the page table from the start in the next run.
+struct SlowAccess {
+    u64 descriptor;
+    u64 code_hash; ///< As in Entry: the same code was there
+    u32 access;    ///< Which access of the block, dynarmic's number for it
+    u32 reserved = 0;
+
+    auto operator<=>(const SlowAccess&) const = default;
+};
+static_assert(sizeof(SlowAccess) == 24);
+constexpr u32 SLOW_FILE_MAGIC = 0x41534A4E; // "NJSA"
+constexpr u32 SLOW_FILE_VERSION = 1;
+constexpr std::size_t MAX_SLOW = 200'000;
+/// Every run forgets one in this many of them, a different part each time. An access may have
+/// faulted only because its memory was the GPU's at that moment; without this it would never use
+/// fastmem again. Those that still fault are found out again.
+constexpr u32 FORGET_ONE_IN = 16;
+
+/// The faults since the last look (TakeFaults), with the core each happened on.
+struct Fault {
+    u64 descriptor;
+    u32 access;
+    u32 core;
+};
+std::mutex g_faults_mutex;
+std::vector<Fault> g_faults;
+
 struct State {
     Core::System* system = nullptr;
     bool active = false;  ///< Between Start and Stop
@@ -79,6 +109,10 @@ struct State {
 
     std::unordered_set<u64> known; ///< Descriptors in the file or recorded since
     std::vector<Entry> fresh;      ///< Recorded since the last save
+    std::string slow_path;
+    std::vector<SlowAccess> slow;       ///< Of earlier runs, in order
+    std::vector<SlowAccess> fresh_slow; ///< Recorded since the last save
+    std::size_t slow_count = 0;         ///< In the file and recorded since
     /// The blocks of the profile file in its order (the order earlier runs first ran them), and by
     /// guest address with their place in that order, for queueing a range of them again.
     std::vector<Entry> profile;
@@ -104,6 +138,9 @@ struct State {
     // Since the last log line.
     u64 compiled = 0;
     u64 compiled_ns = 0;
+    u64 compiled_elsewhere = 0; ///< Of these, for the cores the warm-up does not compile for
+    u64 faults = 0;             ///< Accesses that faulted on the core the game runs on
+    u64 faults_elsewhere = 0;
     u64 ahead = 0;
     u64 ahead_ns = 0;
     u64 requeued = 0;
@@ -172,7 +209,94 @@ void Load() {
               [](const auto& a, const auto& b) { return a.address < b.address; });
 }
 
+/// Reads the accesses that faulted in earlier runs, forgets some of them (FORGET_ONE_IN) and writes
+/// the rest back.
+void LoadSlowAccesses() {
+    u32 header[4]{};
+    std::vector<SlowAccess>& slow = g_state.slow;
+    {
+        FileUtil::IOFile file(g_state.slow_path, "rb");
+        if (!file.IsOpen()) {
+            return;
+        }
+        if (file.ReadArray(header, 4) == 4 && header[0] == SLOW_FILE_MAGIC &&
+            header[1] == SLOW_FILE_VERSION) {
+            const std::size_t count = std::min<std::size_t>(
+                (file.GetSize() - sizeof(header)) / sizeof(SlowAccess), MAX_SLOW);
+            slow.resize(count);
+            slow.resize(file.ReadArray(slow.data(), count));
+        }
+    }
+    std::sort(slow.begin(), slow.end());
+    slow.erase(std::unique(slow.begin(), slow.end()), slow.end());
+    const u32 run = header[2] + 1;
+    std::erase_if(slow, [run](const SlowAccess& item) {
+        const u64 mixed =
+            (item.descriptor ^ (static_cast<u64>(item.access) << 40)) * 0x9E3779B97F4A7C15ULL;
+        return (static_cast<u32>(mixed >> 32) + run) % FORGET_ONE_IN == 0;
+    });
+    g_state.slow_count = slow.size();
+    // Next to the old file first, so there is always a whole one.
+    const std::string new_path = g_state.slow_path + ".new";
+    {
+        FileUtil::IOFile file(new_path, "wb");
+        const u32 new_header[4]{SLOW_FILE_MAGIC, SLOW_FILE_VERSION, run, 0};
+        if (!file.IsOpen() || file.WriteArray(new_header, 4) != 4 ||
+            file.WriteArray(slow.data(), slow.size()) != slow.size()) {
+            LOG_WARNING(Frontend, "Code warm-up: could not write {}", new_path);
+            return;
+        }
+    }
+    FileUtil::Rename(new_path, g_state.slow_path);
+}
+
+void SaveSlowAccesses() {
+    if (g_state.fresh_slow.empty()) {
+        return;
+    }
+    const bool exists = FileUtil::Exists(g_state.slow_path);
+    if (!exists) {
+        FileUtil::CreateFullPath(g_state.slow_path);
+    }
+    FileUtil::IOFile file(g_state.slow_path, exists ? "ab" : "wb");
+    if (!file.IsOpen()) {
+        LOG_WARNING(Frontend, "Code warm-up: could not write {}", g_state.slow_path);
+        return;
+    }
+    if (!exists) {
+        const u32 header[4]{SLOW_FILE_MAGIC, SLOW_FILE_VERSION, 0, 0};
+        file.WriteArray(header, 4);
+    }
+    file.WriteArray(g_state.fresh_slow.data(), g_state.fresh_slow.size());
+    g_state.fresh_slow.clear();
+}
+
+/// Writes down the accesses that faulted since the last call.
+void TakeFaults() {
+    std::vector<Fault> faults;
+    {
+        std::scoped_lock lock{g_faults_mutex};
+        faults.swap(g_faults);
+    }
+    for (const Fault& fault : faults) {
+        // The warm-up compiles for the core the game runs on (core 0) only.
+        if (fault.core != 0) {
+            g_state.faults_elsewhere++;
+            continue;
+        }
+        g_state.faults++;
+        if (!g_state.enabled || IsSingleStep(fault.descriptor) || g_state.slow_count >= MAX_SLOW) {
+            continue;
+        }
+        if (const auto hash = CodeHash(AddressOf(fault.descriptor))) {
+            g_state.fresh_slow.push_back({fault.descriptor, *hash, fault.access});
+            g_state.slow_count++;
+        }
+    }
+}
+
 void Save() {
+    SaveSlowAccesses();
     if (g_state.fresh.empty()) {
         return;
     }
@@ -214,6 +338,24 @@ int PrecompileOnAppCore(u64 descriptor) {
     return 1; // A core that has nothing to prepare
 }
 
+/// Tells the JIT which accesses of a block faulted in earlier runs, before it is compiled.
+void MarkSlowAccesses([[maybe_unused]] const Entry& entry) {
+#ifdef AZAHAR_JIT_WARMUP
+    const SlowAccess first{entry.descriptor, entry.code_hash, 0};
+    auto it = std::lower_bound(g_state.slow.begin(), g_state.slow.end(), first);
+    if (it == g_state.slow.end() || it->descriptor != entry.descriptor ||
+        it->code_hash != entry.code_hash) {
+        return;
+    }
+    auto* const jit = dynamic_cast<Core::ARM_Dynarmic*>(&g_state.system->GetCore(0));
+    for (; jit != nullptr && it != g_state.slow.end() && it->descriptor == entry.descriptor &&
+           it->code_hash == entry.code_hash;
+         ++it) {
+        jit->MarkDoNotFastmem(it->descriptor, it->access);
+    }
+#endif
+}
+
 void IdleWork(Clock::time_point deadline) {
     if (!g_state.enabled || (g_state.module_queue.empty() && (g_state.queue.empty() ||
                                                               g_state.cache_low))) {
@@ -236,6 +378,7 @@ void IdleWork(Clock::time_point deadline) {
             g_state.skipped++;
             continue;
         }
+        MarkSlowAccesses(entry);
         const int result = PrecompileOnAppCore(entry.descriptor);
         if (result == 2) {
             break; // Executing, try again at the next frame
@@ -319,6 +462,12 @@ void Start(Core::System& system, const std::string& path, bool enabled) {
     g_state.system = &system;
     g_state.active = true;
     g_state.path = path;
+    // "<game>.slow.bin" next to "<game>.bin"
+    g_state.slow_path = path.substr(0, path.rfind('.')) + ".slow.bin";
+    {
+        std::scoped_lock lock{g_faults_mutex};
+        g_faults.clear();
+    }
     g_state.last_log = g_state.last_save = Clock::now();
 #ifdef AZAHAR_CODE_WARMUP
     g_state.enabled = enabled;
@@ -329,14 +478,16 @@ void Start(Core::System& system, const std::string& path, bool enabled) {
         return;
     }
     Load();
+    LoadSlowAccesses();
 #ifdef AZAHAR_CODE_WARMUP
     system.RegisterIdleWork(IdleWork);
     system.RegisterCodeInvalidated(CodeInvalidated);
 #endif
     LOG_INFO(Frontend,
              "Code warm-up: {} blocks of game code from earlier runs are prepared ahead of time "
-             "while the game waits for the next frame",
-             g_state.queue.size());
+             "while the game waits for the next frame, {} memory accesses are known not to be "
+             "reachable directly",
+             g_state.queue.size(), g_state.slow.size());
 }
 
 void Stop() {
@@ -348,9 +499,23 @@ void Stop() {
         g_state.system->RegisterCodeInvalidated({});
     }
     if (g_state.enabled) {
+        TakeFaults();
         Save();
     }
     g_state = State{};
+}
+
+void OnFastmemFault(u64 descriptor, u32 access) {
+    // The emulation thread is stopped at the access, in game code: what it uses can be read here,
+    // and it does not hold the lock.
+    if (g_state.system == nullptr) {
+        return;
+    }
+    const u32 core = g_state.system->GetRunningCore().GetID();
+    std::scoped_lock lock{g_faults_mutex};
+    if (g_faults.size() < MAX_SLOW) {
+        g_faults.push_back({descriptor, access, core});
+    }
 }
 
 void CodeCacheCleared() {
@@ -373,6 +538,9 @@ bool OnBlockCompiled(u64 descriptor, u64 nanoseconds) {
     }
     g_state.compiled++;
     g_state.compiled_ns += nanoseconds;
+    if (g_state.system != nullptr && g_state.system->GetRunningCore().GetID() != 0) {
+        g_state.compiled_elsewhere++;
+    }
     // The blocks of the core the game runs on (core 0), the warm-up compiles for that one.
     if (g_state.enabled && !IsSingleStep(descriptor) && g_state.system != nullptr &&
         g_state.system->GetRunningCore().GetID() == 0 && g_state.known.size() < MAX_ENTRIES &&
@@ -393,6 +561,7 @@ void Tick() {
         return;
     }
     const Clock::time_point now = Clock::now();
+    TakeFaults();
     if (g_state.enabled && now - g_state.last_save > std::chrono::seconds{30}) {
         g_state.last_save = now;
         Save();
@@ -408,14 +577,18 @@ void Tick() {
     LOG_INFO(Frontend,
              "Code: {} blocks prepared while playing ({:.0f} us each, {:.1f} ms in all), {} ahead "
              "of time ({:.0f} us each); warm-up: {} waiting, {} queued again after code loads, "
-             "{} skipped (other code at their address now), {} blocks known",
+             "{} skipped (other code at their address now), {} blocks known; {} of those prepared "
+             "while playing for the other cores; {} memory accesses faulted (their blocks are "
+             "prepared again), {} more on the other cores, {} known",
              g_state.compiled, average_us(g_state.compiled_ns, g_state.compiled),
              static_cast<double>(g_state.compiled_ns) / 1e6, g_state.ahead,
              average_us(g_state.ahead_ns, g_state.ahead),
-             g_state.queue.size() + g_state.module_queue.size(), g_state.requeued,
-             g_state.skipped, g_state.known.size());
+             g_state.queue.size() + g_state.module_queue.size(), g_state.requeued, g_state.skipped,
+             g_state.known.size(), g_state.compiled_elsewhere, g_state.faults,
+             g_state.faults_elsewhere, g_state.slow_count);
     g_state.compiled = g_state.compiled_ns = g_state.ahead = g_state.ahead_ns = 0;
     g_state.requeued = g_state.skipped = 0;
+    g_state.compiled_elsewhere = g_state.faults = g_state.faults_elsewhere = 0;
 }
 
 } // namespace JitWarmup

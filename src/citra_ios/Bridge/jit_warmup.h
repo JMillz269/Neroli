@@ -25,10 +25,14 @@ class System;
  * range (System::InvalidateCacheRange), and the profile's blocks in a range that was loaded are
  * queued again. Code seen for the first time is compiled as before.
  *
+ * With fastmem, a memory access that can not be reached directly faults the first time it runs, and
+ * its block is compiled again without fastmem for it. Those accesses are written down as well (a
+ * file of their own), so the next run compiles their blocks right the first time.
+ *
  * The fast interpreter (no JIT) works the same way with its own profile: its blocks are decoded
  * ahead of time into its block cache.
  *
- * Everything runs on the emulation thread.
+ * Everything runs on the emulation thread, except OnFastmemFault.
  */
 namespace JitWarmup {
 
@@ -43,6 +47,10 @@ void Stop();
 /// A block was compiled (the dynarmic hook) or decoded (the fast interpreter's hook). True when it was compiled ahead of time by the warm-up
 /// itself, whose time does not belong to the frame.
 bool OnBlockCompiled(std::uint64_t descriptor, std::uint64_t nanoseconds);
+
+/// A fastmem access of a block faulted (the dynarmic hook). Called on the thread that handles the
+/// fault, while the emulation thread is stopped at the access.
+void OnFastmemFault(std::uint64_t descriptor, std::uint32_t access);
 
 /// A code cache was thrown away (full or on request): the warm-up has room again.
 void CodeCacheCleared();
