@@ -1827,13 +1827,17 @@ void Scheduler::Wait(u64 tick) {
         m4_lane->WaitFor(lane_ticks.front().second);
         lane_ticks.pop_front();
     }
+    const auto waited = std::chrono::steady_clock::now() - wait_start;
     GpuStats& stats = Stats();
     stats.stall_ns.fetch_add(
-        static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                             std::chrono::steady_clock::now() - wait_start)
-                             .count()),
+        static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(waited).count()),
         std::memory_order_relaxed);
     stats.stalls.fetch_add(1, std::memory_order_relaxed);
+    // Not in the "Slow frame" line, which goes by the frame's CPU time.
+    if (StatisticsEnabled() && waited > std::chrono::milliseconds{40}) {
+        LOG_INFO(Render, "The game waited {:.0f} ms for the GPU at once",
+                 std::chrono::duration<double, std::milli>(waited).count());
+    }
 
     // Completion handlers may run slightly after waitUntilCompleted returns, make sure the known
     // tick reflects the wait.

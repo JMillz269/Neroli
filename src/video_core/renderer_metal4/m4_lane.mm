@@ -3,6 +3,7 @@
 // Refer to the LICENSE.txt file included.
 
 #import <Metal/Metal.h>
+#import <QuartzCore/CABase.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <objc/message.h>
 
@@ -1585,6 +1586,7 @@ u64 Lane::Submit(bool presentation) {
         run->handlers = [impl->pending_handlers copy];
         [impl->pending_handlers removeAllObjects];
     }
+    const double committed = CACurrentMediaTime();
     MTL4CommitOptions* options = [MTL4CommitOptions new];
     [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
       if (feedback.error != nil) {
@@ -1596,6 +1598,17 @@ u64 Lane::Submit(bool presentation) {
       const double start = feedback.GPUStartTime;
       const double end = feedback.GPUEndTime;
       Metal::NoteGpuBusy(start, end); // All of them, also the display link's own
+      // Several frames' worth: the game stood still for it. Either the GPU had this much to do or
+      // was busy with something else (the system comes first), or it did not get to it.
+      if (Metal::StatisticsEnabled() && end - committed > 0.06) {
+          LOG_INFO(Render,
+                   "Long GPU work: {} took {:.0f} ms on the GPU and began {:.0f} ms after it was "
+                   "handed over",
+                   !game          ? "a command buffer of the display link or a made frame"
+                   : presentation ? "a frame's presentation"
+                                  : "a command buffer of the game",
+                   (end - start) * 1e3, (start - committed) * 1e3);
+      }
       if (game && end > start) {
           const u64 ns = static_cast<u64>((end - start) * 1e9);
           Metal::GpuStats& stats = Metal::Stats();
