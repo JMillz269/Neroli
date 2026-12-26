@@ -815,6 +815,14 @@ const char* ThermalStateName() {
     quality.frame_generation_buffer = configuration.frameGenerationBuffer;
     // With display sync the display link owns the layer, so frame generation goes through it too.
     quality.display_sync = configuration.displaySync;
+    // The 3DS refreshes 60 times a second. Without frame generation nothing is shown between
+    // two of its frames, so a display that refreshes 120 times only costs power (Automatic; 120 Hz
+    // chosen in the settings stays). Without display sync iOS decides, and the pacing needs to
+    // know the display's own rate.
+    if (configuration.displayRefreshAutomatic && configuration.displaySync &&
+        quality.frame_generation == 0) {
+        quality.display_hz = std::min(quality.display_hz, 60);
+    }
     quality.frame_cap = configuration.displaySync && configuration.frameCap30 ? 2 : 0;
     quality.steady_thirty = configuration.displaySync && configuration.steadyThirty;
     quality.present_every_refresh = configuration.displaySync && configuration.presentEveryRefresh;

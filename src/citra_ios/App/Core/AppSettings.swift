@@ -776,6 +776,7 @@ final class AppSettings: ObservableObject {
         // frames to its refreshes and decides from it whether 60 FPS games can be interpolated.
         let screenMax = UIScreen.main.maximumFramesPerSecond
         config.displayRefreshRate = refreshRate == .automatic ? screenMax : min(refreshRate.rawValue, screenMax)
+        config.displayRefreshAutomatic = refreshRate == .automatic
         config.shaderWaitMs = shaderWaitMs
         config.framePacing = framePacing
         config.displaySync = displaySync

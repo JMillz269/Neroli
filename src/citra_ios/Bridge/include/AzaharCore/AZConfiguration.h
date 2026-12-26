@@ -107,6 +107,9 @@ typedef NS_ENUM(NSInteger, AZPortraitLayoutOption) {
 @property(nonatomic) BOOL showGameMotion;
 /// Highest refresh rate of the display (UIScreen.maximumFramesPerSecond).
 @property(nonatomic) NSInteger displayRefreshRate;
+/// Display Refresh Rate is Automatic: with display sync and without frame generation the display
+/// link asks for 60 Hz, which every game of the 3DS fits in, to save power.
+@property(nonatomic) BOOL displayRefreshAutomatic;
 /// Milliseconds a draw waits for its shader to build before it is skipped (0 never waits).
 @property(nonatomic) NSInteger shaderWaitMs;
 /// Fragment lighting in half precision with fast normalization (applies to the next game).

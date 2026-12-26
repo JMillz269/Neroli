@@ -180,6 +180,7 @@ struct DisplayPacer {
     /// After a refresh found nothing to show it fills up again first.
     u32 min_waiting = 1;
     bool primed = false;
+    CFRunLoopRef run_loop = nullptr; ///< Of the display link's thread, while it runs
 
     /// Whether a frame on screen or waiting for it shows this texture: it must not be drawn over.
     /// With the mutex held.
@@ -6041,11 +6042,21 @@ bool RendererMetal::StartPacer(CAMetalLayer* layer) {
         dispatch_semaphore_t done = dispatch_semaphore_create(0);
         NSThread* thread = [[NSThread alloc] initWithBlock:^{
           [link addToRunLoop:NSRunLoop.currentRunLoop forMode:NSDefaultRunLoopMode];
+          {
+              std::scoped_lock lock{pacer->mutex};
+              pacer->run_loop = CFRunLoopGetCurrent();
+          }
+          // Asleep between the refreshes, StopPacer wakes it up. The time limit is only for a stop
+          // that comes just before the loop starts to wait (it was 5 ms: 200 wake-ups a second).
           while (!NSThread.currentThread.isCancelled) {
               @autoreleasepool {
                   [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode
-                                         beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.005]];
+                                         beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
               }
+          }
+          {
+              std::scoped_lock lock{pacer->mutex};
+              pacer->run_loop = nullptr;
           }
           [link invalidate];
           dispatch_semaphore_signal(done);
@@ -6076,12 +6087,15 @@ void RendererMetal::StopPacer() {
         CAMetalDisplayLink* link = fg_pacer_link;
         link.paused = YES;
     }
+    // The thread invalidates the link and ends.
+    [fg_pacer_thread cancel];
     if (fg_pacer) {
         std::scoped_lock lock{fg_pacer->mutex};
         fg_pacer->waiting.clear();
+        if (fg_pacer->run_loop != nullptr) {
+            CFRunLoopStop(fg_pacer->run_loop);
+        }
     }
-    // The thread invalidates the link and ends.
-    [fg_pacer_thread cancel];
     fg_pacer_thread = nil;
     dispatch_semaphore_t done = fg_pacer_done;
     fg_pacer_done = nil;
@@ -6091,7 +6105,7 @@ void RendererMetal::StopPacer() {
     fg_pacer.reset();
     // Wait until the link is invalidated: a new link or a drawable taken from the layer while the
     // old link still holds it could hang (seen when the screens were swapped, which stops and
-    // restarts the pacing). The thread checks every 5 ms; the wait is bounded all the same.
+    // restarts the pacing). It is woken up for it; the wait is bounded all the same.
     if (done != nil) {
         dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC));
     }

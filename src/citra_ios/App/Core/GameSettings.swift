@@ -166,6 +166,7 @@ struct GameOverrides: Codable, Equatable {
         if let refreshRate {
             let screenMax = UIScreen.main.maximumFramesPerSecond
             config.displayRefreshRate = refreshRate == 0 ? screenMax : min(refreshRate, screenMax)
+            config.displayRefreshAutomatic = refreshRate == 0
         }
         if let frameCap30 { config.frameCap30 = frameCap30 }
         if let steadyThirty { config.steadyThirty = steadyThirty }
