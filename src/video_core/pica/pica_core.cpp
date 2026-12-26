@@ -1264,6 +1264,110 @@ PicaCore::RenderPropertiesGuess PicaCore::GuessCmdRenderProperties(PAddr list, u
     return find_info;
 }
 
+std::string PicaCore::DescribeCmdList(PAddr list, u32 size) const {
+    constexpr u32 max_words = 0x80000;
+    constexpr size_t max_groups = 8;
+
+    struct Group {
+        PAddr color;
+        s32 width;
+        s32 height;
+        u32 draws;
+        u32 first_command;
+    };
+    std::vector<Group> groups;
+    size_t left_out = 0;
+
+    // The registers as the list would leave them, without touching the real ones.
+    auto sim = regs.internal.reg_array;
+    const auto viewport_size = [&sim](size_t id) {
+        return static_cast<s32>(f24::FromRaw(sim[id] & 0xFFFFFF).ToFloat32() * 2);
+    };
+
+    const u32* words = reinterpret_cast<const u32*>(memory.GetPhysicalPointer(list));
+    u32 length = size / sizeof(u32);
+    u32 index = 0;
+    u32 commands = 0;
+    u32 total = 0;
+    u32 jumps = 0;
+    bool jumped = false;
+
+    const auto write = [&](u32 id, u32 value, u32 parameter_mask) {
+        if (id >= RegsInternal::NUM_REGS) {
+            return;
+        }
+        const u32 mask = ExpandBitsToBytes[parameter_mask];
+        sim[id] = (sim[id] & ~mask) | (value & mask);
+        switch (id) {
+        case PICA_REG_INDEX(pipeline.trigger_draw):
+        case PICA_REG_INDEX(pipeline.trigger_draw_indexed): {
+            const Group group{
+                .color = (sim[PICA_REG_INDEX(framebuffer.framebuffer.color_buffer_address)] &
+                          0xFFFFFFF) *
+                         8,
+                .width = viewport_size(PICA_REG_INDEX(rasterizer.viewport_size_x)),
+                .height = viewport_size(PICA_REG_INDEX(rasterizer.viewport_size_y)),
+                .draws = 1,
+                .first_command = commands,
+            };
+            if (!groups.empty() && groups.back().color == group.color &&
+                groups.back().width == group.width && groups.back().height == group.height) {
+                groups.back().draws++;
+            } else if (groups.size() < max_groups) {
+                groups.push_back(group);
+            } else {
+                left_out++;
+            }
+            break;
+        }
+        case PICA_REG_INDEX(pipeline.command_buffer.trigger[0]):
+        case PICA_REG_INDEX(pipeline.command_buffer.trigger[1]): {
+            const u32 channel =
+                id - static_cast<u32>(PICA_REG_INDEX(pipeline.command_buffer.trigger[0]));
+            const PAddr addr =
+                (sim[PICA_REG_INDEX(pipeline.command_buffer.addr[0]) + channel] & 0xFFFFFFF) * 8;
+            words = reinterpret_cast<const u32*>(memory.GetPhysicalPointer(addr));
+            length = (sim[PICA_REG_INDEX(pipeline.command_buffer.size[0]) + channel] & 0xFFFFF) * 2;
+            index = 0;
+            jumps++;
+            jumped = true;
+            break;
+        }
+        default:
+            break;
+        }
+    };
+
+    while (words != nullptr && index + 1 < length && total < max_words) {
+        index += index % 2;
+        if (index + 1 >= length) {
+            break;
+        }
+        const u32 value = words[index];
+        const CommandHeader header{words[index + 1]};
+        index += 2;
+        commands++;
+        const u32 count = header.extra_data_length;
+        total += 2 + count;
+        jumped = false;
+        write(header.cmd_id, value, header.parameter_mask);
+        for (u32 i = 0; i < count && !jumped && index < length; i++) {
+            write(header.cmd_id + (header.group_commands ? i + 1 : 0), words[index++],
+                  header.parameter_mask);
+        }
+    }
+
+    std::string text = fmt::format("{} commands, {} jumps", commands, jumps);
+    for (const Group& group : groups) {
+        text += fmt::format(", {} draws {}x{} at {:#x} from command {}", group.draws, group.width,
+                            group.height, group.color, group.first_command);
+    }
+    if (left_out > 0) {
+        text += fmt::format(", {} more", left_out);
+    }
+    return text;
+}
+
 template <class Archive>
 void PicaCore::CommandList::serialize(Archive& ar, const u32 file_version) {
     ar & addr;

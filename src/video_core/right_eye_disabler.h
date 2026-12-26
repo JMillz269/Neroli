@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <string>
 #include "common/common_types.h"
 
 namespace VideoCore {
@@ -36,6 +37,17 @@ private:
     bool cmd_queue_trigger_happened = false;
     bool display_tranfer_happened = false;
     bool report_end_frame_pending = false;
+
+    /// What one frame of the game did, for the log: now and then a frame's command lists and
+    /// copies are written down in their order, with what was skipped, to see why a game's right
+    /// eye is (not) left out.
+    void EndTracedFrame();
+    static constexpr u32 TRACE_INTERVAL = 600; ///< Frames of the game from one trace to the next
+    static constexpr u32 MAX_TRACES = 12;      ///< Traces per game
+    u32 trace_frames = 0;
+    u32 traces_done = 0;
+    bool tracing = false;
+    std::string trace;
 
     GPU& gpu;
 };

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <memory>
+#include <string>
 #include "common/common_types.h"
 #include "core/hle/service/gsp/gsp_interrupt.h"
 #include "video_core/pica/dirty_regs.h"
@@ -417,6 +418,10 @@ public:
     };
 
     RenderPropertiesGuess GuessCmdRenderProperties(PAddr list, u32 size);
+
+    /// The render targets, viewports and number of draws of a whole command list, in its order,
+    /// for the log. Reads the list without running it.
+    std::string DescribeCmdList(PAddr list, u32 size) const;
 
 private:
     Memory::MemorySystem& memory;
