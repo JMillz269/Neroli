@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <string>
 #include "common/assert.h"
 #include "common/frame_cost.h"
@@ -29,6 +30,27 @@ namespace Metal {
 GpuStats& Stats() {
     static GpuStats stats;
     return stats;
+}
+
+namespace {
+std::mutex g_busy_mutex;
+double g_busy_until = 0.0;   ///< The end of the last time counted
+double g_busy_seconds = 0.0; ///< Counted since TakeGpuBusy
+} // namespace
+
+void NoteGpuBusy(double start, double end) {
+    // They come in about the order they end in.
+    std::scoped_lock lock{g_busy_mutex};
+    const double from = std::max(start, g_busy_until);
+    if (end > from) {
+        g_busy_seconds += end - from;
+        g_busy_until = end;
+    }
+}
+
+double TakeGpuBusy() {
+    std::scoped_lock lock{g_busy_mutex};
+    return std::exchange(g_busy_seconds, 0.0);
 }
 
 namespace {
@@ -719,6 +741,7 @@ id<MTLCommandBuffer> Scheduler::ClassicCommandBuffer() {
           while (known_end < end && !Stats().game_end.compare_exchange_weak(
                                         known_end, end, std::memory_order_relaxed)) {
           }
+          NoteGpuBusy(buffer.GPUStartTime, end);
           if (end > start) {
               const u64 ns = static_cast<u64>((end - start) * 1e9);
               Stats().gpu_ns.fetch_add(ns, std::memory_order_relaxed);

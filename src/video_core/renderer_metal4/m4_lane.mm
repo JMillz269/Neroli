@@ -1595,6 +1595,7 @@ u64 Lane::Submit(bool presentation) {
       // a made frame's is frame generation's (MarkFrameGeneration).
       const double start = feedback.GPUStartTime;
       const double end = feedback.GPUEndTime;
+      Metal::NoteGpuBusy(start, end); // All of them, also the display link's own
       if (game && end > start) {
           const u64 ns = static_cast<u64>((end - start) * 1e9);
           Metal::GpuStats& stats = Metal::Stats();

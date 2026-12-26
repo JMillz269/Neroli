@@ -21,8 +21,10 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <pthread.h>
 #include <pthread/qos.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include "audio_core/dsp_interface.h"
@@ -476,6 +478,107 @@ const char* ThermalStateName() {
     }
     return "unknown";
 }
+
+/// What the app takes from the battery, for the log. Heat is what limits long sessions, and the
+/// GPU time per frame does not show it: iOS lowers the GPU's clock until the work just fits, so
+/// less work shows as a lower clock instead of a shorter time.
+class PowerMeter {
+public:
+    /// Starts over (at the start, and after a pause).
+    void Restart() {
+        last = Read();
+        [[maybe_unused]] const double busy = Metal::TakeGpuBusy();
+    }
+
+    /// Logs the average since the last time, every ten seconds.
+    void Tick() {
+        const Sample now = Read();
+        const double seconds = std::chrono::duration<double>(now.time - last.time).count();
+        if (seconds < 10.0) {
+            return;
+        }
+        const Sample before = std::exchange(last, now);
+        const double gpu_busy = Metal::TakeGpuBusy();
+        std::string text = fmt::format("CPU {:.0f}% of a core",
+                                       (now.cpu_seconds - before.cpu_seconds) / seconds * 100.0);
+        if (now.energy_nj > before.energy_nj) {
+            text +=
+                fmt::format(" ({:.2f} W)",
+                            static_cast<double>(now.energy_nj - before.energy_nj) * 1e-9 / seconds);
+        }
+        if (now.wakeups > before.wakeups) {
+            text += fmt::format(", {:.0f} wake-ups a second",
+                                static_cast<double>(now.wakeups - before.wakeups) / seconds);
+        }
+        text += fmt::format("; GPU busy {:.0f}% of the time", gpu_busy / seconds * 100.0);
+        if (now.gpu_ns > before.gpu_ns) {
+            text += fmt::format(" ({:.0f}% by the system's count)",
+                                static_cast<double>(now.gpu_ns - before.gpu_ns) * 1e-9 / seconds *
+                                    100.0);
+        }
+        // The battery and the brightness are the main thread's to ask. By name: this framework
+        // does not link UIKit, the app does.
+        const std::string so_far = text;
+        dispatch_async(dispatch_get_main_queue(), ^{
+          id device = [NSClassFromString(@"UIDevice") valueForKey:@"currentDevice"];
+          id screen = [NSClassFromString(@"UIScreen") valueForKey:@"mainScreen"];
+          std::string battery = "battery unknown";
+          if (device != nil) {
+              [device setValue:@YES forKey:@"batteryMonitoringEnabled"];
+              const float level = [[device valueForKey:@"batteryLevel"] floatValue];
+              // UIDeviceBatteryState
+              constexpr std::array<const char*, 4> states{"state unknown", "on battery", "charging",
+                                                          "full, plugged in"};
+              const NSInteger state = [[device valueForKey:@"batteryState"] integerValue];
+              if (level >= 0.0f) {
+                  battery = fmt::format("battery {:.0f}% ({})", level * 100.0f,
+                                        states[state >= 0 && state < 4 ? state : 0]);
+              }
+          }
+          if (screen != nil) {
+              battery += fmt::format(", brightness {:.0f}%",
+                                     [[screen valueForKey:@"brightness"] floatValue] * 100.0f);
+          }
+          LOG_INFO(Frontend, "Power over {:.0f} s: {}; {}, device {}{}", seconds, so_far, battery,
+                   ThermalStateName(),
+                   NSProcessInfo.processInfo.lowPowerModeEnabled ? ", low power mode" : "");
+        });
+    }
+
+private:
+    struct Sample {
+        std::chrono::steady_clock::time_point time{};
+        double cpu_seconds = 0.0;
+        u64 energy_nj = 0; ///< Of the CPU
+        u64 wakeups = 0;
+        u64 gpu_ns = 0;
+    };
+
+    static Sample Read() {
+        Sample sample;
+        sample.time = std::chrono::steady_clock::now();
+        rusage usage{};
+        if (getrusage(RUSAGE_SELF, &usage) == 0) {
+            const auto time = [](const timeval& t) {
+                return static_cast<double>(t.tv_sec) + static_cast<double>(t.tv_usec) * 1e-6;
+            };
+            sample.cpu_seconds = time(usage.ru_utime) + time(usage.ru_stime);
+        }
+#if defined(__arm64__)
+        task_power_info_v2_data_t info{};
+        mach_msg_type_number_t count = TASK_POWER_INFO_V2_COUNT;
+        if (task_info(mach_task_self(), TASK_POWER_INFO_V2, reinterpret_cast<task_info_t>(&info),
+                      &count) == KERN_SUCCESS) {
+            sample.energy_nj = info.task_energy;
+            sample.wakeups = info.cpu_energy.task_interrupt_wakeups;
+            sample.gpu_ns = info.gpu_energy.task_gpu_utilisation;
+        }
+#endif
+        return sample;
+    }
+
+    Sample last;
+};
 } // namespace
 
 @implementation AZEmulator {
@@ -1513,6 +1616,8 @@ const char* ThermalStateName() {
     // them once per second of wall time and publish the result.
     using StatsClock = std::chrono::steady_clock;
     auto last_stats_time = StatsClock::now();
+    PowerMeter power;
+    power.Restart();
     bool fastmem_reported = false;
     int fastmem_log_countdown = -1; ///< Seconds to the next coverage line (fastmem on)
     while (!_stopRequested) {
@@ -1585,6 +1690,7 @@ const char* ThermalStateName() {
             // Do not count the time spent paused in the speed.
             [[maybe_unused]] const auto discarded = system.GetAndResetPerfStats();
             last_stats_time = StatsClock::now();
+            power.Restart();
         }
 
         const auto result = system.RunLoop();
@@ -1662,6 +1768,7 @@ const char* ThermalStateName() {
                 for (const std::string& line : Metal::TakePassTimingSummary(10)) {
                     LOG_INFO(Frontend, "GPU time {}", line);
                 }
+                power.Tick();
             }
             if (gpu.frames > 0) {
                 _gpuMs = gpu.gpu_ms;

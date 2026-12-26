@@ -122,6 +122,14 @@ void SetPacingDisplayHz(int hz);
 
 GpuStats& Stats();
 
+/// A command buffer ran on the GPU from `start` to `end` (host time, seconds), on any queue. The
+/// buffers overlap, so the sum of their times says little about how busy the GPU is: this counts
+/// the time during which at least one of them ran.
+void NoteGpuBusy(double start, double end);
+
+/// Seconds the GPU was busy with this app's command buffers since the last call.
+double TakeGpuBusy();
+
 /// What is asking for the data of a surface while it is read back from the GPU (every readback
 /// makes the emulation thread wait for the GPU), to tell where the waits come from.
 inline thread_local const char* g_readback_reason = nullptr;

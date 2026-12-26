@@ -307,6 +307,10 @@ FrameStats TakeFrameStats();
 void SetStatisticsEnabled(bool enabled);
 bool StatisticsEnabled();
 
+/// Seconds the GPU was busy with this app's command buffers since the last call (the time during
+/// which at least one of them ran, see NoteGpuBusy in mtl_scheduler.h).
+double TakeGpuBusy();
+
 /// Where the GPU readbacks of the last interval came from, see mtl_scheduler.h.
 std::vector<std::string> TakeReadbackSummary(std::size_t max_lines);
 
