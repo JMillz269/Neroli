@@ -85,8 +85,10 @@ struct SlowAccess {
 };
 static_assert(sizeof(SlowAccess) == 24);
 constexpr u32 SLOW_FILE_MAGIC = 0x41534A4E; // "NJSA"
-constexpr u32 SLOW_FILE_VERSION = 1;
-constexpr std::size_t MAX_SLOW = 200'000;
+/// 2: the program is laid out so that nearly all of it is reached directly (Process::MapImage).
+/// Version 1 holds the accesses from before that and is discarded: they would stay slow.
+constexpr u32 SLOW_FILE_VERSION = 2;
+constexpr std::size_t MAX_SLOW = 400'000;
 /// Every run forgets one in this many of them, a different part each time. An access may have
 /// faulted only because its memory was the GPU's at that moment; without this it would never use
 /// fastmem again. Those that still fault are found out again.
@@ -289,8 +291,12 @@ void TakeFaults() {
             continue;
         }
         if (const auto hash = CodeHash(AddressOf(fault.descriptor))) {
-            g_state.fresh_slow.push_back({fault.descriptor, *hash, fault.access});
-            g_state.slow_count++;
+            const SlowAccess item{fault.descriptor, *hash, fault.access};
+            // Known already when the game ran the block before the warm-up came to it.
+            if (!std::binary_search(g_state.slow.begin(), g_state.slow.end(), item)) {
+                g_state.fresh_slow.push_back(item);
+                g_state.slow_count++;
+            }
         }
     }
 }
