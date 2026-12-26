@@ -196,12 +196,50 @@ struct DisplayPacer {
     }
 };
 
+/// The part of a picture that is shown, in its pixels.
+struct PicturePart {
+    u32 x = 0;
+    u32 y = 0;
+    u32 width = 0;
+    u32 height = 0;
+    bool whole = true;
+};
+
+/// From the texture coordinates it is shown with (the screens are stored turned: their `top` and
+/// `bottom` run along the texture's x, `left` and `right` along its y). All of it when it does not
+/// start or end between two pixels.
+static PicturePart ShownPart(const Common::Rectangle<f32>& t, u32 width, u32 height) {
+    const PicturePart all{0, 0, width, height, true};
+    PicturePart part{};
+    const auto range = [](f32 a, f32 b, u32 size, u32& start, u32& length) {
+        const f32 from = std::min(a, b) * static_cast<f32>(size);
+        const f32 to = std::max(a, b) * static_cast<f32>(size);
+        const f32 first = std::round(from);
+        const f32 last = std::round(to);
+        if (std::abs(from - first) > 0.02f || std::abs(to - last) > 0.02f || first < 0.0f ||
+            last > static_cast<f32>(size) || last - first < 32.0f) {
+            return false;
+        }
+        start = static_cast<u32>(first);
+        length = static_cast<u32>(last - first);
+        return true;
+    };
+    if (!range(t.top, t.bottom, width, part.x, part.width) ||
+        !range(t.left, t.right, height, part.y, part.height) ||
+        (part.width == width && part.height == height)) {
+        return all;
+    }
+    part.whole = false;
+    return part;
+}
+
 /// What temporal anti-aliasing works with at one size: MetalFX's temporal scaler, its textures and
 /// the passes after it. Made in the background (MakeTemporalAA), taken over by the renderer once
 /// `done` is set (RendererMetal::CreateTemporalAA); nothing else touches it before that.
 struct TemporalAA {
-    u32 width = 0;
+    u32 width = 0; ///< Of the part of the picture that is shown
     u32 height = 0;
+    bool part = false; ///< The picture is larger than that: the part is copied out of it
     u32 out_width = 0;
     u32 out_height = 0;
     MTLPixelFormat format = MTLPixelFormatInvalid;
@@ -212,6 +250,8 @@ struct TemporalAA {
     id<MTLTexture> depth = nil;
     id<MTLTexture> motion = nil;
     id<MTLTexture> mask = nil;
+    id<MTLTexture> picture = nil; ///< The shown part of the picture (`part`)
+    id<MTLRenderPipelineState> inputs = nil;
     id<MTLRenderPipelineState> sharpen = nil;
     id<MTLRenderPipelineState> overlay = nil;
     std::atomic<bool> done{false};
@@ -983,6 +1023,10 @@ private:
     id<MTLTexture> taa_depth = nil;
     id<MTLTexture> taa_motion = nil;
     id<MTLTexture> taa_mask = nil;
+    /// The shown part of the picture, nil when all of it is shown (then the scaler takes the
+    /// picture itself).
+    id<MTLTexture> taa_picture = nil;
+    id<MTLRenderPipelineState> taa_inputs_pipeline = nil; ///< taa_inputs_fs or .._picture_fs
     bool taa_reactive = false;      ///< The scaler takes the 2D mask as its reactive mask
     bool taa_reset = true;          ///< Its history starts over at the next frame
     bool taa_failed = false;        ///< The system made no scaler for this picture
@@ -1026,8 +1070,6 @@ private:
     /// Draws a screen's game motion vectors into the motion input of MetalFX, and the per-pixel
     /// 2D mask into fx_overlay_mask.
     id<MTLRenderPipelineState> game_motion_pipeline = nil;
-    /// game_motion_pipeline for temporal anti-aliasing (taa_motion_layout_fs).
-    id<MTLRenderPipelineState> taa_motion_pipeline = nil;
     /// The real frame over a made one where the per-pixel 2D mask has text, menus or HUDs.
     id<MTLRenderPipelineState> made_overlay_pipeline = nil;
     /// How much of the real frame each pixel of a made one shows (R8, the masks' size), from the
@@ -1112,7 +1154,8 @@ private:
     };
     /// Gets the scaler and textures for this size: starts making them in the background and takes
     /// them over in a later frame.
-    TemporalAAState CreateTemporalAA(id<MTLTexture> color, u32 out_width, u32 out_height);
+    TemporalAAState CreateTemporalAA(id<MTLTexture> color, const PicturePart& part, u32 out_width,
+                                     u32 out_height);
     /// Upscaling is MetalFX Temporal (and MetalFX is there): temporal anti-aliasing makes the top
     /// screen's picture at the size it is shown at.
     bool TemporalUpscaling();
@@ -1276,15 +1319,6 @@ void RendererMetal::CompilePresentPipelines() {
         if (motion_desc.fragmentFunction != nil) {
             game_motion_pipeline = [device newRenderPipelineStateWithDescriptor:motion_desc
                                                                           error:nil];
-        }
-        // Temporal anti-aliasing's: also the mark of see-through layers in its reactive mask.
-        motion_desc.fragmentFunction = [library newFunctionWithName:@"taa_motion_layout_fs"];
-        if (motion_desc.fragmentFunction != nil) {
-            taa_motion_pipeline = [device newRenderPipelineStateWithDescriptor:motion_desc
-                                                                         error:nil];
-        }
-        if (taa_motion_pipeline == nil) {
-            taa_motion_pipeline = game_motion_pipeline;
         }
     }
     {
@@ -3949,6 +3983,13 @@ f32 RendererMetal::TemporalMaxScale() {
 }
 
 namespace {
+/// Texture coordinates of a picture that is only the part these showed of the one before (its
+/// directions stay: the screens are stored turned, maybe flipped).
+Common::Rectangle<f32> WholePicture(const Common::Rectangle<f32>& t) {
+    return Common::Rectangle<f32>(t.left <= t.right ? 0.0f : 1.0f, t.top <= t.bottom ? 0.0f : 1.0f,
+                                  t.left <= t.right ? 1.0f : 0.0f, t.top <= t.bottom ? 1.0f : 0.0f);
+}
+
 /// Makes what `made` asks for (its sizes and format). Runs on a background thread: making MetalFX's
 /// temporal scaler took over 200 ms, and with the two pipelines a quarter of a second, in which the
 /// game stood still at its first 3D picture (Mario Kart 7). `compiler` is the Metal 4 renderer's
@@ -4024,9 +4065,35 @@ void MakeTemporalAA(TemporalAA& made, id<MTLDevice> device, id compiler, id<MTLL
     made.motion = texture(MTLPixelFormatRG16Float,
                           usage_of(@"motionTextureUsage") | MTLTextureUsageRenderTarget);
     made.mask = texture(MTLPixelFormatR8Unorm, MTLTextureUsageRenderTarget);
+    if (made.part) {
+        made.picture =
+            texture(made.format, usage_of(@"colorTextureUsage") | MTLTextureUsageRenderTarget);
+    }
     if (made.output == nil || made.resolved == nil || made.depth == nil || made.motion == nil ||
-        made.mask == nil) {
+        made.mask == nil || (made.part && made.picture == nil)) {
         return;
+    }
+    // The pass that makes the scaler's inputs.
+    {
+        MTLRenderPipelineDescriptor* desc = [MTLRenderPipelineDescriptor new];
+        desc.vertexFunction = [library newFunctionWithName:@"present_vs"];
+        desc.fragmentFunction =
+            [library newFunctionWithName:made.part ? @"taa_inputs_picture_fs" : @"taa_inputs_fs"];
+        desc.colorAttachments[0].pixelFormat = MTLPixelFormatRG16Float;
+        desc.colorAttachments[1].pixelFormat = MTLPixelFormatR8Unorm;
+        desc.colorAttachments[2].pixelFormat = MTLPixelFormatR32Float;
+        if (made.part) {
+            desc.colorAttachments[3].pixelFormat = made.format;
+        }
+        NSError* error = nil;
+        if (desc.vertexFunction != nil && desc.fragmentFunction != nil) {
+            made.inputs = [device newRenderPipelineStateWithDescriptor:desc error:&error];
+        }
+        if (made.inputs == nil) {
+            LOG_WARNING(Render, "Temporal anti-aliasing: no pipeline for its inputs ({})",
+                        error ? error.localizedDescription.UTF8String : "no shader");
+            return;
+        }
     }
     // The passes after the scaler (sharpening, the 2D over it). ApplyTemporalAA makes them itself
     // when they are missing here.
@@ -4061,15 +4128,17 @@ void MakeTemporalAA(TemporalAA& made, id<MTLDevice> device, id compiler, id<MTLL
 }
 } // Anonymous namespace
 
-RendererMetal::TemporalAAState RendererMetal::CreateTemporalAA(id<MTLTexture> color, u32 out_width,
-                                                               u32 out_height) {
-    const u32 width = static_cast<u32>(color.width);
-    const u32 height = static_cast<u32>(color.height);
+RendererMetal::TemporalAAState RendererMetal::CreateTemporalAA(id<MTLTexture> color,
+                                                               const PicturePart& part,
+                                                               u32 out_width, u32 out_height) {
+    const u32 width = part.width;
+    const u32 height = part.height;
     if (taa_making != nullptr && taa_making->done.load(std::memory_order_acquire)) {
         const std::shared_ptr<TemporalAA> made = std::exchange(taa_making, nullptr);
         // One made for a size that is not wanted any more (the device was turned meanwhile) goes.
-        if (made->width == width && made->height == height && made->out_width == out_width &&
-            made->out_height == out_height && made->format == color.pixelFormat) {
+        if (made->width == width && made->height == height && made->part == !part.whole &&
+            made->out_width == out_width && made->out_height == out_height &&
+            made->format == color.pixelFormat) {
             if (made->scaler == nil) {
                 return TemporalAAState::Failed;
             }
@@ -4081,6 +4150,8 @@ RendererMetal::TemporalAAState RendererMetal::CreateTemporalAA(id<MTLTexture> co
             taa_depth = made->depth;
             taa_motion = made->motion;
             taa_mask = made->mask;
+            taa_picture = made->picture;
+            taa_inputs_pipeline = made->inputs;
             if (made->sharpen != nil) {
                 taa_sharpen_pipeline = made->sharpen;
                 taa_sharpen_format = made->format;
@@ -4095,11 +4166,12 @@ RendererMetal::TemporalAAState RendererMetal::CreateTemporalAA(id<MTLTexture> co
     if (taa_making == nullptr) {
         // What was made for another size goes first: its output must not be shown again.
         taa_scaler = nil;
-        taa_output = taa_resolved = taa_depth = taa_motion = taa_mask = nil;
+        taa_output = taa_resolved = taa_depth = taa_motion = taa_mask = taa_picture = nil;
         taa_outputs.clear();
         const auto job = std::make_shared<TemporalAA>();
         job->width = width;
         job->height = height;
+        job->part = !part.whole;
         job->out_width = out_width;
         job->out_height = out_height;
         job->format = color.pixelFormat;
@@ -4168,25 +4240,32 @@ void RendererMetal::ApplyTemporalAA() {
     // more through the scaler it showed two outputs in turn, a shimmer over the whole picture.)
     if (frame == taa_frame && taa_output != nil) {
         screen.texture = taa_output;
+        if (taa_picture != nil) {
+            screen.texcoords = WholePicture(screen.texcoords);
+        }
         return;
     }
+    // Only the part of the picture that is shown goes through the scaler: Mario Kart 7 draws
+    // 256x416 and shows 240x400 of it, a tenth less to make, sharpen and store.
+    const PicturePart part =
+        ShownPart(screen.texcoords, static_cast<u32>(color.width), static_cast<u32>(color.height));
     // MetalFX Temporal upscaling: the output at the size the top screen is shown at (as the
     // last frame's layout had it, and no larger than the Scale setting and MetalFX allow).
     // Otherwise anti-aliasing at the picture's own size.
-    u32 out_w = static_cast<u32>(color.width);
-    u32 out_h = static_cast<u32>(color.height);
+    u32 out_w = part.width;
+    u32 out_h = part.height;
     if (TemporalUpscaling() && taa_shown[0] >= 1.0f && taa_shown[1] >= 1.0f) {
         const auto& tc = screen.texcoords;
-        const f32 span_u = std::abs(tc.bottom - tc.top);
-        const f32 span_v = std::abs(tc.right - tc.left);
+        const f32 span_u = part.whole ? std::abs(tc.bottom - tc.top) : 1.0f;
+        const f32 span_v = part.whole ? std::abs(tc.right - tc.left) : 1.0f;
         if (span_u > 0.0f && span_v > 0.0f) {
             const f32 max_scale = TemporalMaxScale();
             const auto size = [&](u32 in, f32 span, f32 shown) {
-                // The part shown (texcoords) to its size on the display, the whole texture with it.
-                const u32 part = static_cast<u32>(std::lround(static_cast<f32>(in) * span));
-                const f32 scale = static_cast<f32>(
-                                      UpscaledSize(part, static_cast<u32>(std::lround(shown)))) /
-                                  std::max(static_cast<f32>(part), 1.0f);
+                // What is shown (texcoords) to its size on the display, the whole with it.
+                const u32 seen = static_cast<u32>(std::lround(static_cast<f32>(in) * span));
+                const f32 scale =
+                    static_cast<f32>(UpscaledSize(seen, static_cast<u32>(std::lround(shown)))) /
+                    std::max(static_cast<f32>(seen), 1.0f);
                 return static_cast<u32>(
                     std::lround(static_cast<f32>(in) * std::clamp(scale, 1.0f, max_scale)));
             };
@@ -4195,14 +4274,14 @@ void RendererMetal::ApplyTemporalAA() {
         }
     }
     if (taa_output == nil || taa_output.width != out_w || taa_output.height != out_h ||
-        taa_depth.width != color.width || taa_depth.height != color.height ||
-        taa_output.pixelFormat != color.pixelFormat) {
+        taa_depth.width != part.width || taa_depth.height != part.height ||
+        (taa_picture == nil) != part.whole || taa_output.pixelFormat != color.pixelFormat) {
         // A size that could not be made is not tried again every frame; another one is.
         if (taa_failed && taa_tried[0] == out_w && taa_tried[1] == out_h) {
             rasterizer.PauseJitter(true);
             return;
         }
-        const TemporalAAState state = CreateTemporalAA(color, out_w, out_h);
+        const TemporalAAState state = CreateTemporalAA(color, part, out_w, out_h);
         if (state == TemporalAAState::Making) {
             // The game goes on meanwhile: its picture is shown as it is (upscaled the spatial
             // way, with MetalFX Temporal), and drawn without the jitter nothing takes out yet.
@@ -4222,7 +4301,7 @@ void RendererMetal::ApplyTemporalAA() {
         taa_reset = true;
     }
     taa_output = NextOutput(taa_outputs, taa_output);
-    taa_upscaled = out_w != color.width || out_h != color.height;
+    taa_upscaled = out_w != part.width || out_h != part.height;
     const f32 out_width = static_cast<f32>(out_w);
     const f32 out_height = static_cast<f32>(out_h);
     rasterizer.PauseJitter(false);
@@ -4243,73 +4322,64 @@ void RendererMetal::ApplyTemporalAA() {
     };
     const f32 width = static_cast<f32>(color.width);
     const f32 height = static_cast<f32>(color.height);
-    const auto uv00 = depth_uv(0.0f, 0.0f);
-    const auto uv10 = depth_uv(1.0f, 0.0f);
-    const auto uv01 = depth_uv(0.0f, 1.0f);
-    const auto uv11 = depth_uv(1.0f, 1.0f);
+    // The corners of the part in the whole picture.
+    const f32 u0 = static_cast<f32>(part.x) / width;
+    const f32 v0 = static_cast<f32>(part.y) / height;
+    const f32 u1 = static_cast<f32>(part.x + part.width) / width;
+    const f32 v1 = static_cast<f32>(part.y + part.height) / height;
+    const auto uv00 = depth_uv(u0, v0);
+    const auto uv10 = depth_uv(u1, v0);
+    const auto uv01 = depth_uv(u0, v1);
+    const auto uv11 = depth_uv(u1, v1);
+    const f32 part_width = static_cast<f32>(part.width);
+    const f32 part_height = static_cast<f32>(part.height);
     const std::array<ScreenRectVertex, 4> vertices{{
         ScreenRectVertex(0.0f, 0.0f, uv00[0], uv00[1]),
-        ScreenRectVertex(width, 0.0f, uv10[0], uv10[1]),
-        ScreenRectVertex(0.0f, height, uv01[0], uv01[1]),
-        ScreenRectVertex(width, height, uv11[0], uv11[1]),
+        ScreenRectVertex(part_width, 0.0f, uv10[0], uv10[1]),
+        ScreenRectVertex(0.0f, part_height, uv01[0], uv01[1]),
+        ScreenRectVertex(part_width, part_height, uv11[0], uv11[1]),
     }};
     scheduler.EndEncoding();
     id<MTLCommandBuffer> buffer = scheduler.CommandBuffer();
     {
-        // Motion (and the 2D mask) as for frame generation's input.
+        // The motion and the 2D mask as for frame generation's input, the depth with nearer
+        // larger and the depth of layers, and the shown part of the picture (taa_inputs_fs).
         MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
-        pass.colorAttachments[0].texture = taa_motion;
-        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
-        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
-        pass.colorAttachments[1].texture = taa_mask;
-        pass.colorAttachments[1].loadAction = MTLLoadActionClear;
-        pass.colorAttachments[1].storeAction = MTLStoreActionStore;
-        pass.colorAttachments[1].clearColor = MTLClearColorMake(0, 0, 0, 0);
+        const std::array<id<MTLTexture>, 4> targets{taa_motion, taa_mask, taa_depth, taa_picture};
+        for (u32 i = 0; i < targets.size(); i++) {
+            if (targets[i] != nil) {
+                pass.colorAttachments[i].texture = targets[i];
+                pass.colorAttachments[i].loadAction = MTLLoadActionDontCare; // All covered
+                pass.colorAttachments[i].storeAction = MTLStoreActionStore;
+            }
+        }
         id<MTLRenderCommandEncoder> encoder = [buffer renderCommandEncoderWithDescriptor:pass];
-        encoder.label = @"temporal anti-aliasing motion";
-        const PresentUniforms uniforms = {
-            .o_resolution = {width, height, 1.0f / width, 1.0f / height},
-        };
-        [encoder setRenderPipelineState:taa_motion_pipeline];
-        [encoder setViewport:MTLViewport{0.0, 0.0, width, height, 0.0, 1.0}];
-        [encoder setVertexBytes:vertices.data()
-                         length:sizeof(ScreenRectVertex) * vertices.size()
-                        atIndex:0];
-        [encoder setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
-        [encoder setFragmentTexture:screen.motion atIndex:0];
-        [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
-        [encoder endEncoding];
-    }
-    {
-        // Depth with nearer larger, with the depth of layers (depth_layout_fs).
-        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
-        pass.colorAttachments[0].texture = taa_depth;
-        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
-        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
-        id<MTLRenderCommandEncoder> encoder = [buffer renderCommandEncoderWithDescriptor:pass];
-        encoder.label = @"temporal anti-aliasing depth";
+        encoder.label = @"temporal anti-aliasing inputs";
         const bool layers = screen.motion.width == screen.depth.width &&
                             screen.motion.height == screen.depth.height &&
                             screen.motion.pixelFormat == MTLPixelFormatRGBA16Float;
         const PresentUniforms uniforms = {
-            .o_resolution = {width, height, 1.0f / width, 1.0f / height},
-            .fill_color = {layers ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f},
+            .o_resolution = {part_width, part_height, 1.0f / part_width, 1.0f / part_height},
+            .fill_color = {layers ? 1.0f : 0.0f, static_cast<f32>(part.x), static_cast<f32>(part.y),
+                           0.0f},
             .use_fill = screen.depth_reversed ? 0 : 1,
         };
-        [encoder setRenderPipelineState:depth_layout_pipeline];
-        [encoder setViewport:MTLViewport{0.0, 0.0, width, height, 0.0, 1.0}];
+        [encoder setRenderPipelineState:taa_inputs_pipeline];
+        [encoder setViewport:MTLViewport{0.0, 0.0, part_width, part_height, 0.0, 1.0}];
         [encoder setVertexBytes:vertices.data()
                          length:sizeof(ScreenRectVertex) * vertices.size()
                         atIndex:0];
         [encoder setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
         [encoder setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:1];
-        [encoder setFragmentTexture:screen.depth atIndex:0];
-        [encoder setFragmentTexture:layers ? screen.motion : screen.depth atIndex:1];
+        [encoder setFragmentTexture:screen.motion atIndex:0];
+        [encoder setFragmentTexture:screen.depth atIndex:1];
+        if (taa_picture != nil) {
+            [encoder setFragmentTexture:color atIndex:2];
+        }
         [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
         [encoder endEncoding];
     }
+    id<MTLTexture> picture = taa_picture != nil ? taa_picture : color;
     // The jitter the frame was drawn with, from pixels of its render target to pixels of the
     // picture (the same shares as the texture coordinates, a flip turns it around).
     // The jitter this picture was drawn with (kept with it when it was copied out).
@@ -4320,7 +4390,7 @@ void RendererMetal::ApplyTemporalAA() {
     const f32 jitter_y = jitter[1] * sv == 0.0f
                              ? 0.0f
                              : jitter[1] / static_cast<f32>(screen.depth.height) / sv * height;
-    SetFX(taa_scaler, @"colorTexture", color);
+    SetFX(taa_scaler, @"colorTexture", picture);
     SetFX(taa_scaler, @"depthTexture", taa_depth);
     SetFX(taa_scaler, @"motionTexture", taa_motion);
     // Sharpened after MetalFX (taa_sharpen_fs): its temporal scaler at 1:1 has no sharpness of
@@ -4341,8 +4411,8 @@ void RendererMetal::ApplyTemporalAA() {
     if (taa_reactive) {
         SetFX(taa_scaler, @"reactiveMaskTexture", taa_mask);
     }
-    SetFX(taa_scaler, @"inputContentWidth", @(color.width));
-    SetFX(taa_scaler, @"inputContentHeight", @(color.height));
+    SetFX(taa_scaler, @"inputContentWidth", @(part.width));
+    SetFX(taa_scaler, @"inputContentHeight", @(part.height));
     const f32 jitter_share = static_cast<f32>(options.temporal_aa_jitter_percent) / 100.0f;
     if (options.temporal_aa_jitter_percent != taa_jitter_percent_logged) {
         taa_jitter_percent_logged = options.temporal_aa_jitter_percent;
@@ -4413,7 +4483,7 @@ void RendererMetal::ApplyTemporalAA() {
         }
         if (taa_overlay_pipeline != nil) {
             [encoder setRenderPipelineState:taa_overlay_pipeline];
-            [encoder setFragmentTexture:color atIndex:0];
+            [encoder setFragmentTexture:picture atIndex:0];
             [encoder setFragmentTexture:taa_mask atIndex:1];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
         }
@@ -4441,12 +4511,17 @@ void RendererMetal::ApplyTemporalAA() {
                  jitter_share * jitter_y, options.temporal_aa_jitter_percent);
     }
     if (++taa_frames + taa_skipped >= 600) {
-        LOG_INFO(Render, "Temporal anti-aliasing: {} of the last {} frames (the others had no "
-                         "depth or motion of the game), sharpened {}, {}x{} to {}x{}",
+        LOG_INFO(Render,
+                 "Temporal anti-aliasing: {} of the last {} frames (the others had no "
+                 "depth or motion of the game), sharpened {}, {}x{} to {}x{}",
                  taa_frames, taa_frames + taa_skipped,
-                 sharpen ? fmt::format("{}%", options.temporal_aa_sharpness) : "not",
-                 color.width, color.height, out_w, out_h);
+                 sharpen ? fmt::format("{}%", options.temporal_aa_sharpness) : "not", part.width,
+                 part.height, out_w, out_h);
         taa_frames = taa_skipped = 0;
+    }
+    if (taa_picture != nil) {
+        // The output has only what was shown (after the log above, which gives the game's).
+        screen.texcoords = WholePicture(screen.texcoords);
     }
 }
 

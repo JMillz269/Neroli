@@ -543,20 +543,6 @@ fragment GameMotionOut game_motion_layout_fs(PresentVOut in [[stage_in]],
     return game_motion_layout(in, motion, dfdx(in.tex_coord), dfdy(in.tex_coord));
 }
 
-// The same for temporal anti-aliasing, whose reactive mask also takes the see-through layers
-// (rain, sparks, glows): their mark is the fourth channel, 1 + how much they show (the motion
-// of a layer, see the generator's motion_output 3). There the picture is taken from this frame
-// instead of moved along from the frames before.
-fragment GameMotionOut taa_motion_layout_fs(PresentVOut in [[stage_in]],
-                                            texture2d<float> motion [[texture(0)]]) {
-    constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);
-    GameMotionOut out = game_motion_layout(in, motion, dfdx(in.tex_coord), dfdy(in.tex_coord));
-    // Two channels (without temporal anti-aliasing's mark) read as an alpha of 1: no mark.
-    const float w = motion.sample(nearest_sampler, in.tex_coord).a;
-    out.mask = max(out.mask, clamp(w - 1.0f, 0.0f, 1.0f));
-    return out;
-}
-
 // The per-pixel 2D mask over a made frame: where the real frame after it or the one before it
 // has text, a menu or a HUD (game_motion_layout_fs), the real frame after it is shown instead of
 // what MetalFX made. 2D changes at the game's own frame rate and is never scrambled; the 3D
@@ -667,21 +653,83 @@ fragment float4 taa_sharpen_fs(PresentVOut in [[stage_in]], texture2d<float> src
 // depth test keeps smaller values (use_fill set here) has it turned around. With fill_color.x,
 // where a layer over the picture drawn without writing depth (a fairy) wrote its own motion, its
 // depth from the motion of the same picture (z: 1 + its depth, MetalFSConfig::motion_output 3).
-fragment float depth_layout_fs(PresentVOut in [[stage_in]], texture2d<float> depth [[texture(0)]],
-                               texture2d<float> layers [[texture(1)]],
-                               constant PresentUniforms& u [[buffer(1)]]) {
+static float depth_layout(float2 uv, texture2d<float> depth, texture2d<float> layers,
+                          constant PresentUniforms& u) {
     constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);
-    float d = depth.sample(nearest_sampler, in.tex_coord).r;
+    float d = depth.sample(nearest_sampler, uv).r;
     if (u.fill_color.x != 0.0f) {
-        const float layer = layers.sample(nearest_sampler, in.tex_coord).b;
+        const float layer = layers.sample(nearest_sampler, uv).b;
         if (layer >= 1.0f) {
             d = layer - 1.0f;
         }
     }
     return u.use_fill != 0 ? 1.0f - d : d;
 }
-)";
 
+fragment float depth_layout_fs(PresentVOut in [[stage_in]], texture2d<float> depth [[texture(0)]],
+                               texture2d<float> layers [[texture(1)]],
+                               constant PresentUniforms& u [[buffer(1)]]) {
+    return depth_layout(in.tex_coord, depth, layers, u);
+}
+
+// What MetalFX's temporal scaler takes for temporal anti-aliasing, all in one pass: the game's
+// motion and the 2D mask (game_motion_layout), the depth (depth_layout), and the shown part of the
+// picture where not all of it is shown (Mario Kart 7 draws 256x416 and shows 240x400 of it).
+// The mask, MetalFX's reactive mask here, also takes the see-through layers (rain, sparks,
+// glows): their mark is the fourth channel of the motion, 1 + how much they show (the motion of a
+// layer, see the generator's motion_output 3). There the picture is taken from this frame instead
+// of moved along from the frames before.
+struct TaaInputs {
+    float2 motion [[color(0)]];
+    float mask [[color(1)]];
+    float depth [[color(2)]];
+};
+
+struct TaaInputsPicture {
+    float2 motion [[color(0)]];
+    float mask [[color(1)]];
+    float depth [[color(2)]];
+    float4 picture [[color(3)]];
+};
+
+static TaaInputs taa_inputs(float2 uv, GameMotionOut layout, texture2d<float> motion,
+                            texture2d<float> depth, constant PresentUniforms& u) {
+    constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);
+    TaaInputs out;
+    out.motion = layout.motion;
+    // Two channels (without temporal anti-aliasing's mark) read as an alpha of 1: no mark.
+    const float w = motion.sample(nearest_sampler, uv).a;
+    out.mask = max(layout.mask, clamp(w - 1.0f, 0.0f, 1.0f));
+    out.depth = depth_layout(uv, depth, motion, u);
+    return out;
+}
+
+fragment TaaInputs taa_inputs_fs(PresentVOut in [[stage_in]], texture2d<float> motion [[texture(0)]],
+                                 texture2d<float> depth [[texture(1)]],
+                                 constant PresentUniforms& u [[buffer(1)]]) {
+    return taa_inputs(in.tex_coord,
+                      game_motion_layout(in, motion, dfdx(in.tex_coord), dfdy(in.tex_coord)),
+                      motion, depth, u);
+}
+
+// fill_color.yz: where the shown part starts in the picture, in its pixels.
+fragment TaaInputsPicture taa_inputs_picture_fs(PresentVOut in [[stage_in]],
+                                                texture2d<float> motion [[texture(0)]],
+                                                texture2d<float> depth [[texture(1)]],
+                                                texture2d<float> picture [[texture(2)]],
+                                                constant PresentUniforms& u [[buffer(1)]]) {
+    const TaaInputs inputs =
+        taa_inputs(in.tex_coord,
+                   game_motion_layout(in, motion, dfdx(in.tex_coord), dfdy(in.tex_coord)), motion,
+                   depth, u);
+    TaaInputsPicture out;
+    out.motion = inputs.motion;
+    out.mask = inputs.mask;
+    out.depth = inputs.depth;
+    out.picture = picture.read(uint2(in.position.xy) + uint2(u.fill_color.yz));
+    return out;
+}
+)";
 
 /// Appended to PRESENT and the user's post-processing shader (which defines post_effect).
 constexpr std::string_view PRESENT_POST_WRAPPER = R"(

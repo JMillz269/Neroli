@@ -529,7 +529,7 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
             // where it was in the frame before.
             // A vertex behind the camera in the frame before has no position on the screen there.
             // w: 2 where the motion is a guess (VS_MOTION_UNSURE), for temporal anti-aliasing's
-            // reactive mask (taa_motion_layout_fs reads w - 1); 1 elsewhere.
+            // reactive mask (taa_inputs_fs reads w - 1); 1 elsewhere.
             out += "    result.motion = float4(in.motion_before.z > 1e-6f ? in.motion_before.xy / "
                    "in.motion_before.z - in.position.xy : float2(0.0f), 0.0f, "
                    "in.motion_before.w > 0.5f ? 2.0f : 1.0f);\n";
