@@ -42,9 +42,10 @@ constexpr u32 FILE_MAGIC = 0x504A574E; // "NWJP"
 constexpr u32 FILE_VERSION = 2;
 /// A profile never grows beyond this many blocks (16 bytes each).
 constexpr std::size_t MAX_ENTRIES = 400'000;
-/// The code cache of a core is 32 MiB (see ARM_Dynarmic::MakeJit). Compiling ahead of time stops
-/// while less than this is left, so it never fills the cache: a full cache is thrown away as a
-/// whole, which would cost far more than it saves.
+/// The code cache of the core games run on is 64 MiB, 32 MiB when code memory is short (see
+/// ARM_Dynarmic::MakeJit). Compiling ahead of time stops while less than this is left, so it never
+/// fills the cache: a full cache is thrown away as a whole, which would cost far more than it
+/// saves.
 [[maybe_unused]] constexpr std::size_t KEEP_FREE = 12 * 1024 * 1024;
 /// The same for the fast interpreter's block arena (24 MiB, see fastinterp_cache.h): once it is
 /// full its oldest blocks make room, which may be code the game runs.

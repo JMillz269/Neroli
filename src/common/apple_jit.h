@@ -56,6 +56,10 @@ void MarkHelperArenaPrepared();
 /// Returns the mode chosen by the last Initialize call.
 Mode GetMode();
 
+/// The largest code buffer the arena can still give out, in bytes. 0 without an arena (every
+/// mode but DualMapping).
+std::size_t LargestFreeBlock();
+
 const char* GetModeName(Mode mode);
 
 } // namespace Common::AppleJIT

@@ -9,7 +9,11 @@
 #ifdef __APPLE__
 #include <TargetConditionals.h>
 #endif
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+#include "common/apple_jit.h"
+#endif
 #include "common/assert.h"
+#include "common/logging/log.h"
 #include "common/microprofile.h"
 #include "core/arm/dynarmic/arm_dynarmic.h"
 #include "core/arm/dynarmic/arm_dynarmic_cp15.h"
@@ -392,7 +396,24 @@ std::unique_ptr<Dynarmic::A32::Jit> ARM_Dynarmic::MakeJit() {
 
 #if defined(__APPLE__) && TARGET_OS_IPHONE
     // Code caches come from a fixed size executable arena on iOS, see common/apple_jit.h
-    config.code_cache_size = 32 * 1024 * 1024;
+    constexpr std::size_t MIB = 1024 * 1024;
+    config.code_cache_size = 32 * MIB;
+    // Twice that for the core games run on: the code of Mario Kart 7 known from earlier runs (142
+    // thousand blocks) did not fit next to the room kept free for new code (see jit_warmup.cpp),
+    // and the rest was compiled in the middle of races, up to 34 ms at once. Only while the arena
+    // has plenty left, it has to do for every core and process. It takes no more memory: the
+    // JIT helper has written to every page of the arena.
+    const std::size_t arena_free = Common::AppleJIT::LargestFreeBlock();
+    if (arena_free > 0 && arena_free < 96 * MIB) {
+        config.code_cache_size = 16 * MIB; // The last ones share what is left
+    }
+    if (GetID() == 0 && current_page_table) {
+        if (arena_free >= 256 * MIB) {
+            config.code_cache_size = 64 * MIB;
+        }
+        LOG_INFO(Core_ARM11, "JIT: a code cache of {} MiB for the game ({} MiB of the arena free)",
+                 config.code_cache_size / MIB, arena_free / MIB);
+    }
 #endif
 
     return std::make_unique<Dynarmic::A32::Jit>(config);

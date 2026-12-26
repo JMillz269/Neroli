@@ -2,6 +2,7 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <iterator>
@@ -169,6 +170,18 @@ public:
         return mode;
     }
 
+    std::size_t LargestFreeBlock() {
+        std::scoped_lock lock{mutex};
+        if (mode != Mode::DualMapping) {
+            return 0;
+        }
+        std::size_t largest = 0;
+        for (const auto& [offset, size] : free_blocks) {
+            largest = std::max(largest, size);
+        }
+        return largest;
+    }
+
     /// Reserves the arena of the helper route: executable memory (it never becomes executable
     /// by itself on TXM devices, the debugger has to write every page) and the writable alias of
     /// the same memory. Returns the executable address, nullptr when it could not be reserved.
@@ -310,6 +323,10 @@ Mode Initialize(bool has_txm) {
 
 Mode GetMode() {
     return GetState().GetMode();
+}
+
+std::size_t LargestFreeBlock() {
+    return GetState().LargestFreeBlock();
 }
 
 void* ReserveHelperArena(std::size_t* size) {
