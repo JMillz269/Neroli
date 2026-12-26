@@ -1189,7 +1189,10 @@ void PicaCore::LoadVertices(bool is_indexed) {
 }
 
 PicaCore::RenderPropertiesGuess PicaCore::GuessCmdRenderProperties(PAddr list, u32 size) {
+    // How far the list is read for its viewport and color buffer, and how far for its first draw
+    // if there was none by then (Mario Kart 7's 2D lists start with over 300 commands of state).
     constexpr size_t max_iterations = 0x100;
+    constexpr size_t max_iterations_to_draw = 0x2000;
 
     RenderPropertiesGuess find_info{};
 
@@ -1203,7 +1206,17 @@ PicaCore::RenderPropertiesGuess PicaCore::GuessCmdRenderProperties(PAddr list, u
     }
     cmd_list.Reset(list, head, size);
 
-    auto process_write = [this, &find_info](u32 cmd_id, u32 value) {
+    // Where the list's jumps lead. A list usually sets the address right before it jumps, which
+    // the registers do not show yet, as nothing of the list has run.
+    auto next_list = regs.internal.pipeline.command_buffer;
+    bool jumped = false;
+
+    auto process_write = [this, &find_info, &next_list, &jumped](u32 cmd_id, u32 value,
+                                                                 u32 parameter_mask) {
+        const u32 write_mask = ExpandBitsToBytes[parameter_mask];
+        const auto masked = [value, write_mask](u32 old) {
+            return (old & ~write_mask) | (value & write_mask);
+        };
         switch (cmd_id) {
         case PICA_REG_INDEX(rasterizer.viewport_size_y):
             find_info.vp_height = value;
@@ -1217,15 +1230,28 @@ PicaCore::RenderPropertiesGuess PicaCore::GuessCmdRenderProperties(PAddr list, u
         case PICA_REG_INDEX(pipeline.trigger_draw_indexed):
             find_info.has_draw = true;
             break;
+        case PICA_REG_INDEX(pipeline.command_buffer.size[0]):
+        case PICA_REG_INDEX(pipeline.command_buffer.size[1]): {
+            auto& reg = next_list.size[cmd_id - PICA_REG_INDEX(pipeline.command_buffer.size[0])];
+            reg.Assign(masked(reg.Value()));
+            break;
+        }
+        case PICA_REG_INDEX(pipeline.command_buffer.addr[0]):
+        case PICA_REG_INDEX(pipeline.command_buffer.addr[1]): {
+            auto& reg = next_list.addr[cmd_id - PICA_REG_INDEX(pipeline.command_buffer.addr[0])];
+            reg.Assign(masked(reg.Value()));
+            break;
+        }
         [[unlikely]] case PICA_REG_INDEX(pipeline.command_buffer.trigger[0]):
         [[unlikely]] case PICA_REG_INDEX(pipeline.command_buffer.trigger[1]): {
             const u32 index =
                 static_cast<u32>(cmd_id - PICA_REG_INDEX(pipeline.command_buffer.trigger[0]));
-            const PAddr addr = regs.internal.pipeline.command_buffer.GetPhysicalAddress(index);
-            const u32 size = regs.internal.pipeline.command_buffer.GetSize(index);
+            const PAddr addr = next_list.GetPhysicalAddress(index);
+            const u32 size = next_list.GetSize(index);
             const u8* head = memory.GetPhysicalPointer(addr);
             if (head != nullptr) {
                 cmd_list.Reset(addr, head, size);
+                jumped = true;
             }
             break;
         }
@@ -1236,26 +1262,34 @@ PicaCore::RenderPropertiesGuess PicaCore::GuessCmdRenderProperties(PAddr list, u
     };
 
     size_t iterations = 0;
-    while (cmd_list.current_index < cmd_list.length && iterations < max_iterations) {
+    while (iterations < max_iterations ||
+           (!find_info.has_draw && iterations < max_iterations_to_draw)) {
         // Align read pointer to 8 bytes
         if (cmd_list.current_index % 2 != 0) {
             cmd_list.current_index++;
+        }
+        if (cmd_list.current_index + 1 >= cmd_list.length) {
+            break;
         }
 
         // Read the header and the value to write.
         const u32 value = cmd_list.head[cmd_list.current_index++];
         const CommandHeader header{cmd_list.head[cmd_list.current_index++]};
+        jumped = false;
 
         // Write to the requested PICA register.
-        if (process_write(header.cmd_id, value))
-            break;
+        bool done = process_write(header.cmd_id, value, header.parameter_mask);
 
         // Write any extra paramters as well.
-        for (u32 i = 0; i < header.extra_data_length; ++i) {
+        for (u32 i = 0; i < header.extra_data_length && !done && !jumped &&
+                        cmd_list.current_index < cmd_list.length;
+             ++i) {
             const u32 cmd = header.cmd_id + (header.group_commands ? i + 1 : 0);
             const u32 extra_value = cmd_list.head[cmd_list.current_index++];
-            if (process_write(cmd, extra_value))
-                break;
+            done = process_write(cmd, extra_value, header.parameter_mask);
+        }
+        if (done) {
+            break;
         }
 
         iterations++;
