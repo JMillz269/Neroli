@@ -5,6 +5,8 @@
 #pragma once
 
 #include <optional>
+#include <span>
+#include <vector>
 #include <boost/icl/interval_set.hpp>
 #include <boost/serialization/export.hpp>
 #include "common/common_types.h"
@@ -85,6 +87,37 @@ private:
     template <class Archive>
     void serialize(Archive& ar, const unsigned int);
 };
+
+/// A part of a process's address space and where it is in FCRAM (offset from its start).
+struct MemoryPlacement {
+    VAddr addr;
+    u32 offset;
+    u32 size;
+
+    bool operator==(const MemoryPlacement&) const = default;
+};
+
+/**
+ * Places the parts of a program (code, read-only data, data, stack) in FCRAM right below `top`, so
+ * the host can map as much of them as possible one to one into a mirror of the address space
+ * (fastmem). The host maps memory in pieces larger than the 3DS's pages (16 KiB on iOS), and only
+ * where address and FCRAM offset agree within a piece. Put below each other in order, as the
+ * kernel's heap allocations are, that is a matter of luck for each part.
+ *
+ * The same FCRAM is used as in that order, [top - all sizes, top), only what is where in it
+ * differs: whole pieces first, the pages left over (the ends of the parts) where they fill up. So
+ * what the process allocates later ends up exactly where it did before.
+ *
+ * @param parts Address and size of each part, page aligned, in order of their addresses.
+ * @param top End of the free FCRAM to use.
+ * @param piece_size The size the host maps memory in, a power of two.
+ * @returns The placements in order of their addresses, empty when the parts do not allow it.
+ */
+std::vector<MemoryPlacement> PlaceInWholePieces(std::span<const std::pair<VAddr, u32>> parts,
+                                                u32 top, u32 piece_size);
+
+/// How many bytes of the placements (in order of their addresses) the host can map one to one.
+u32 BytesInWholePieces(std::span<const MemoryPlacement> placements, u32 piece_size);
 
 } // namespace Kernel
 

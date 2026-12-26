@@ -645,6 +645,12 @@ FastmemArena* MemorySystem::GetFastmemArena(PageTable& page_table) {
     return arena.get();
 }
 
+u32 MemorySystem::FastmemPieceSize() const {
+    return impl->fastmem_wanted && !impl->fastmem_failed
+               ? static_cast<u32>(Common::HostMappingGranularity())
+               : 0;
+}
+
 std::pair<u64, u64> MemorySystem::FastmemCoverage() const {
     const auto& table = impl->current_page_table;
     if (!table || table->pointers.fastmem == nullptr) {

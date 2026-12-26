@@ -716,6 +716,8 @@ public:
      * start of emulation) or the host can not have it.
      */
     FastmemArena* GetFastmemArena(PageTable& page_table);
+    /// The size of the pieces the host maps memory in for fastmem, 0 when it is off.
+    u32 FastmemPieceSize() const;
     /// Applies the page table's changes to its fastmem arena (before the JIT runs).
     void SyncFastmem(PageTable& page_table);
     /**

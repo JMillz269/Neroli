@@ -231,10 +231,25 @@ void Process::Run(s32 main_thread_priority, u32 stack_size) {
 
     VAddr out_addr{};
 
+    const auto image_part = [](const CodeSet::Segment& segment, VMAPermission permissions,
+                               MemoryState memory_state) {
+        return ImagePart{segment.addr, segment.size, permissions, memory_state};
+    };
+    const ImagePart image[]{
+        image_part(codeset->CodeSegment(), VMAPermission::ReadExecute, MemoryState::Code),
+        image_part(codeset->RODataSegment(), VMAPermission::Read, MemoryState::Code),
+        image_part(codeset->DataSegment(), VMAPermission::ReadWrite, MemoryState::Private),
+        {Memory::HEAP_VADDR_END - stack_size, stack_size, VMAPermission::ReadWrite,
+         MemoryState::Locked},
+    };
+    const bool image_mapped = MapImage(image);
+
     auto MapSegment = [&](CodeSet::Segment& segment, VMAPermission permissions,
                           MemoryState memory_state) {
-        HeapAllocate(std::addressof(out_addr), segment.addr, segment.size, permissions,
-                     memory_state, true);
+        if (!image_mapped) {
+            HeapAllocate(std::addressof(out_addr), segment.addr, segment.size, permissions,
+                         memory_state, true);
+        }
         kernel.memory.WriteBlock(*this, segment.addr, codeset->memory.data() + segment.offset,
                                  segment.size);
     };
@@ -245,8 +260,10 @@ void Process::Run(s32 main_thread_priority, u32 stack_size) {
     MapSegment(codeset->DataSegment(), VMAPermission::ReadWrite, MemoryState::Private);
 
     // Allocate and map stack
-    HeapAllocate(std::addressof(out_addr), Memory::HEAP_VADDR_END - stack_size, stack_size,
-                 VMAPermission::ReadWrite, MemoryState::Locked, true);
+    if (!image_mapped) {
+        HeapAllocate(std::addressof(out_addr), Memory::HEAP_VADDR_END - stack_size, stack_size,
+                     VMAPermission::ReadWrite, MemoryState::Locked, true);
+    }
 
     // Map special address mappings
     kernel.MapSharedPages(vm_manager);
@@ -348,6 +365,62 @@ Result Process::HeapAllocate(VAddr* out_addr, VAddr target, u32 size, VMAPermiss
 
     *out_addr = target;
     return ResultSuccess;
+}
+
+bool Process::MapImage(std::span<const ImagePart> parts) {
+    const u32 piece_size = kernel.memory.FastmemPieceSize();
+    if (piece_size <= Memory::CITRA_PAGE_SIZE || memory_region->free_blocks.empty()) {
+        return false;
+    }
+    std::vector<std::pair<VAddr, u32>> ranges;
+    u32 total = 0;
+    for (const ImagePart& part : parts) {
+        const auto vma = vm_manager.FindVMA(part.addr);
+        if (part.size == 0 || vma == vm_manager.vma_map.end() ||
+            vma->second.type != VMAType::Free ||
+            vma->second.base + vma->second.size < part.addr + part.size) {
+            return false;
+        }
+        ranges.emplace_back(part.addr, part.size);
+        total += part.size;
+    }
+    // Where HeapAllocate would put them, below each other from the end of the free memory.
+    const u32 top = memory_region->free_blocks.rbegin()->upper();
+    const std::vector<MemoryPlacement> placements = PlaceInWholePieces(ranges, top, piece_size);
+    if (placements.empty() || !memory_region->LinearAllocate(top - total, total)) {
+        return false;
+    }
+
+    std::vector<MemoryPlacement> in_order;
+    for (u32 end = top; const ImagePart& part : parts) {
+        end -= part.size;
+        in_order.push_back({part.addr, end, part.size});
+    }
+    LOG_INFO(Kernel,
+             "Fastmem: the program and its stack ({} KiB) are laid out for {} KiB host pages, {} "
+             "KiB can be reached directly ({} KiB in the usual order)",
+             total / 1024, piece_size / 1024, BytesInWholePieces(placements, piece_size) / 1024,
+             BytesInWholePieces(in_order, piece_size) / 1024);
+
+    std::fill(kernel.memory.GetFCRAMPointer(top - total), kernel.memory.GetFCRAMPointer(top), 0);
+    for (const ImagePart& part : parts) {
+        for (const MemoryPlacement& placement : placements) {
+            const VAddr start = std::max(part.addr, placement.addr);
+            const VAddr end = std::min(part.addr + part.size, placement.addr + placement.size);
+            if (start >= end) {
+                continue;
+            }
+            auto vma = vm_manager.MapBackingMemory(
+                start, kernel.memory.GetFCRAMRef(placement.offset + (start - placement.addr)),
+                end - start, part.state);
+            ASSERT(vma.Succeeded());
+            vm_manager.Reprotect(vma.Unwrap(), part.permissions);
+        }
+    }
+    holding_memory += MemoryRegionInfo::Interval(top - total, top);
+    memory_used += total;
+    resource_limit->Reserve(ResourceLimitType::Commit, total);
+    return true;
 }
 
 Result Process::HeapFree(VAddr target, u32 size) {

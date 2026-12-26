@@ -8,6 +8,7 @@
 #include <bitset>
 #include <cstddef>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 #include <boost/container/static_vector.hpp>
@@ -224,6 +225,19 @@ public:
                         MemoryState memory_state = MemoryState::Private,
                         bool skip_range_check = false);
     Result HeapFree(VAddr target, u32 size);
+
+    /**
+     * Maps the program and its stack so that fastmem reaches as much of them as possible (see
+     * PlaceInWholePieces). Nothing is mapped and false returned when fastmem has no use for it or
+     * the memory does not allow it; HeapAllocate does it then.
+     */
+    struct ImagePart {
+        VAddr addr;
+        u32 size;
+        VMAPermission permissions;
+        MemoryState state;
+    };
+    bool MapImage(std::span<const ImagePart> parts);
 
     Result LinearAllocate(VAddr* out_addr, VAddr target, u32 size, VMAPermission perms);
     Result LinearFree(VAddr target, u32 size);

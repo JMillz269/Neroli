@@ -178,6 +178,109 @@ void KernelSystem::MapSharedPages(VMManager& address_space) {
     address_space.Reprotect(shared_page_vma, VMAPermission::Read);
 }
 
+std::vector<MemoryPlacement> PlaceInWholePieces(std::span<const std::pair<VAddr, u32>> parts,
+                                                u32 top, u32 piece_size) {
+    // The runs of addresses without a gap: a piece may span two parts.
+    std::vector<std::pair<u64, u64>> runs; // Start and end
+    u64 total = 0;
+    for (const auto& [addr, size] : parts) {
+        if ((addr | size) % Memory::CITRA_PAGE_SIZE != 0 ||
+            (!runs.empty() && addr < runs.back().second)) {
+            return {};
+        }
+        if (size == 0) {
+            continue;
+        }
+        total += size;
+        if (!runs.empty() && runs.back().second == addr) {
+            runs.back().second += size;
+        } else {
+            runs.emplace_back(addr, static_cast<u64>(addr) + size);
+        }
+    }
+    if (total == 0 || total > top) {
+        return {};
+    }
+
+    // Whole pieces go from the last piece boundary down, the rest of the pages fill what is left
+    // above and below them.
+    std::vector<MemoryPlacement> result;
+    std::vector<std::pair<u64, u64>> rest;
+    const u32 pieces_top = top - top % piece_size;
+    u32 offset = pieces_top;
+    for (const auto& [start, end] : runs) {
+        const u64 first = (start + piece_size - 1) / piece_size * piece_size;
+        const u64 last = end / piece_size * piece_size;
+        if (first >= last) {
+            rest.emplace_back(start, end);
+            continue;
+        }
+        if (start < first) {
+            rest.emplace_back(start, first);
+        }
+        if (last < end) {
+            rest.emplace_back(last, end);
+        }
+        const u32 size = static_cast<u32>(last - first);
+        if (size > offset) {
+            return {};
+        }
+        offset -= size;
+        result.push_back({static_cast<VAddr>(first), offset, size});
+    }
+    const u32 bottom = top - static_cast<u32>(total);
+    if (offset < bottom) {
+        return {}; // Not enough of the rest to fill the space above
+    }
+    // Two holes: [bottom, offset) and [pieces_top, top).
+    std::pair<u32, u32> holes[2]{{bottom, offset}, {pieces_top, top}};
+    std::size_t hole = 0;
+    for (auto [start, end] : rest) {
+        while (start < end) {
+            while (holes[hole].first == holes[hole].second) {
+                ++hole;
+            }
+            const u32 size = static_cast<u32>(
+                std::min<u64>(end - start, holes[hole].second - holes[hole].first));
+            result.push_back({static_cast<VAddr>(start), holes[hole].first, size});
+            holes[hole].first += size;
+            start += size;
+        }
+    }
+    std::sort(result.begin(), result.end(),
+              [](const auto& a, const auto& b) { return a.addr < b.addr; });
+    return result;
+}
+
+u32 BytesInWholePieces(std::span<const MemoryPlacement> placements, u32 piece_size) {
+    u32 bytes = 0;
+    // What the pieces before this placement left open: a piece may span placements that lie next
+    // to each other in FCRAM as well.
+    u64 run_addr = 0;
+    u64 run_offset = 0;
+    u64 run_size = 0;
+    const auto count = [&] {
+        if (run_addr % piece_size == run_offset % piece_size) {
+            const u64 first = (run_addr + piece_size - 1) / piece_size * piece_size;
+            const u64 last = (run_addr + run_size) / piece_size * piece_size;
+            bytes += last > first ? static_cast<u32>(last - first) : 0;
+        }
+    };
+    for (const MemoryPlacement& placement : placements) {
+        if (run_size != 0 && run_addr + run_size == placement.addr &&
+            run_offset + run_size == placement.offset) {
+            run_size += placement.size;
+            continue;
+        }
+        count();
+        run_addr = placement.addr;
+        run_offset = placement.offset;
+        run_size = placement.size;
+    }
+    count();
+    return bytes;
+}
+
 void MemoryRegionInfo::Reset(u32 base, u32 size) {
     ASSERT(!is_locked);
 
