@@ -11,17 +11,18 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cmath>
 #include <chrono>
-#include <mach/mach.h>
-#include <os/proc.h>
+#include <cmath>
 #include <condition_variable>
+#include <ctime>
 #include <exception>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
+#include <mach/mach.h>
+#include <os/proc.h>
 #include <pthread.h>
 #include <pthread/qos.h>
 #include <sys/resource.h>
@@ -832,8 +833,13 @@ private:
     // The native Metal renderer is the only hardware renderer on iOS.
     Settings::values.graphics_api = Settings::GraphicsAPI::Metal;
 
+    // With the time of day: some things iOS does come at a full minute.
+    const std::time_t started = std::time(nullptr);
+    std::tm local{};
+    localtime_r(&started, &local);
     LOG_INFO(Frontend, "Azahar {} for iOS, user directory: {}", Common::g_build_fullname,
              path.UTF8String);
+    LOG_INFO(Frontend, "Started at {:02}:{:02}:{:02}", local.tm_hour, local.tm_min, local.tm_sec);
     // Ask for executable memory as early as possible: on TXM devices the debugger provides it and
     // is detached afterwards.
     const bool jit = AZEmulator.isJITAvailable;

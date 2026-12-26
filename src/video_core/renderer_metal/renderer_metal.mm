@@ -164,7 +164,18 @@ struct DisplayPacer {
     std::atomic<u32> presented_dropped{0};
     /// When a frame last reached the screen later than asked (presentation time), 0 for never.
     std::atomic<double> last_late{0.0};
+    /// How long after its refresh the latest frame of this second came, in seconds.
+    std::atomic<double> latest{0.0};
+    void NoteLate(double by) {
+        double before = latest.load(std::memory_order_relaxed);
+        while (by > before && !latest.compare_exchange_weak(before, by)) {
+        }
+    }
     u32 deferred = 0; ///< Frames that waited a refresh for their GPU work, this second
+    double refresh = 1.0 / 60.0;  ///< Between two refreshes at the rate asked for
+    double last_target = 0.0;     ///< The refresh the display link called for last
+    double longest_gap = 0.0;     ///< Between two refreshes it called for, this second
+    double shortest_notice = 1.0; ///< From its call to the refresh, this second
     /// Present the frame on screen again at every refresh without a new one
     /// (QualityOptions::present_every_refresh), and that frame.
     bool repeat_frames = false;
@@ -273,7 +284,8 @@ API_AVAILABLE(ios(17.0), macos(14.0), tvos(17.0))
         return;
     }
     const double target = update.targetPresentationTimestamp;
-    Metal::NoteDisplayCallback(CACurrentMediaTime(), target);
+    const double now = CACurrentMediaTime();
+    Metal::NoteDisplayCallback(now, target);
     Metal::DisplayPacer::Frame next;
     bool repeat = false;
     {
@@ -284,21 +296,34 @@ API_AVAILABLE(ios(17.0), macos(14.0), tvos(17.0))
             p->waiting.pop_front();
         }
         p->refreshes++;
+        p->shortest_notice = std::min(p->shortest_notice, target - now);
+        if (const double gap = target - p->last_target; gap < 0.25) {
+            p->longest_gap = std::max(p->longest_gap, gap); // Longer: a pause
+        }
+        p->last_target = target;
         if (p->last_log <= 0.0) {
             p->last_log = target;
         } else if (target - p->last_log >= 1.0) {
             const u32 late = p->presented_late.exchange(0);
             const u32 dropped = p->presented_dropped.exchange(0);
-            // Only seconds with something to report: a frame missing or late.
-            if (p->not_ready > 0 || late > 0 || dropped > 0 || p->deferred > 0) {
+            const double latest = p->latest.exchange(0.0);
+            // Only seconds with something to report: a frame missing or late, or a refresh iOS
+            // did not call for.
+            if (p->not_ready > 0 || late > 0 || dropped > 0 || p->deferred > 0 ||
+                p->longest_gap > p->refresh * 1.2) {
                 LOG_INFO(Render,
                          "Display link: {} refreshes, {} frames shown ({:.1f} waiting on "
                          "average), {} times no frame was ready when one was due, {} shown at a "
                          "later refresh than asked and {} overtaken by a repeat (lead {:.0f} "
-                         "refreshes), {} waited a refresh for the GPU",
+                         "refreshes), {} waited a refresh for the GPU; the latest came {:.1f} ms "
+                         "late, the longest time between two refreshes was {:.1f} ms, the "
+                         "shortest notice for one {:.1f} ms",
                          p->refreshes, p->shown, p->shown > 0 ? p->queued_sum / p->shown : 0.0,
-                         p->not_ready, late, dropped, link.preferredFrameLatency, p->deferred);
+                         p->not_ready, late, dropped, link.preferredFrameLatency, p->deferred,
+                         latest * 1000.0, p->longest_gap * 1000.0, p->shortest_notice * 1000.0);
             }
+            p->longest_gap = 0.0;
+            p->shortest_notice = 1.0;
             p->deferred = 0;
             p->refreshes = 0;
             p->shown = 0;
@@ -397,6 +422,7 @@ API_AVAILABLE(ios(17.0), macos(14.0), tvos(17.0))
                   keep->last_late.store(target, std::memory_order_relaxed);
               } else if (presented.presentedTime > target + 0.002) {
                   late->fetch_add(1, std::memory_order_relaxed);
+                  keep->NoteLate(presented.presentedTime - target);
                   keep->last_late.store(presented.presentedTime, std::memory_order_relaxed);
               }
             }];
@@ -433,6 +459,7 @@ API_AVAILABLE(ios(17.0), macos(14.0), tvos(17.0))
           keep->last_late.store(target, std::memory_order_relaxed);
       } else if (presented.presentedTime > target + 0.002) {
           late->fetch_add(1, std::memory_order_relaxed);
+          keep->NoteLate(presented.presentedTime - target);
           keep->last_late.store(presented.presentedTime, std::memory_order_relaxed);
       }
     }];
@@ -6000,6 +6027,7 @@ bool RendererMetal::StartPacer(CAMetalLayer* layer) {
             return false;
         }
         auto pacer = std::make_shared<DisplayPacer>();
+        pacer->refresh = 1.0 / hz;
         pacer->command_queue = instance.GetCommandQueue();
         if (scheduler.UsesMetal4()) {
             pacer->m4 = std::make_unique<Metal4::Lane>(instance.GetDevice());
