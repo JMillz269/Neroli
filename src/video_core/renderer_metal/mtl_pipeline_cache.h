@@ -181,7 +181,8 @@ public:
      */
     void UseMetal4Compiler();
 
-    /// Writes the pipeline binaries built since the last call to the binary archive.
+    /// Writes the pipeline binaries built since the last call to the binary archive, in the
+    /// background.
     void SaveBinaryArchive();
 
     /// Called once per emulated frame, saves the binary archive from time to time.
@@ -250,20 +251,26 @@ private:
     bool disk_cache_open{};
     FileUtil::IOFile cache_file;
 
-    // GPU binaries of the pipelines. Shared with the workers, guarded by the mutex.
-    std::mutex archive_mutex;
-    id<MTLBinaryArchive> binary_archive = nil;
-    std::atomic<bool> archive_dirty{};
-    /// Every pipeline made this session that can be archived, in order: each save writes a new
-    /// archive with all of them (see SaveBinaryArchive).
-    std::vector<MTLRenderPipelineDescriptor*> archived_descs;
-    std::vector<PipelineKey> archived_keys;
-    /// Pipelines a save failed on, never added again.
-    std::unordered_set<u64> archive_excluded;
-    /// Saving the archive works (it is turned off after a save that cannot be made to work).
-    bool archive_enabled{};
-    /// One save at a time (SaveBinaryArchive builds the new archive without archive_mutex).
-    std::mutex archive_save_mutex;
+    /// GPU binaries of the pipelines. Shared with the workers and with a save in the background,
+    /// which may still be going on after this cache is gone. Guarded by the mutex.
+    struct Archive {
+        std::mutex mutex;
+        id<MTLBinaryArchive> binaries = nil;
+        std::atomic<bool> dirty{};
+        /// Every pipeline made this session that can be archived, in order: each save writes a new
+        /// archive with all of them (see SaveBinaryArchive).
+        std::vector<MTLRenderPipelineDescriptor*> descs;
+        std::vector<PipelineKey> keys;
+        /// Pipelines a save failed on, never added again.
+        std::unordered_set<u64> excluded;
+        /// Saving the archive works (it is turned off after a save that cannot be made to work).
+        bool enabled{};
+
+        /// Writes the archive to `path` when there are new pipelines. On the queue of
+        /// SaveBinaryArchive, one at a time.
+        void Save(id<MTLDevice> device, const std::string& path);
+    };
+    std::shared_ptr<Archive> archive = std::make_shared<Archive>();
     u32 frames_since_save{};
     /// Microseconds this frame spent waiting for pipelines to build (see GetPipeline).
     u32 frame_wait_us{};

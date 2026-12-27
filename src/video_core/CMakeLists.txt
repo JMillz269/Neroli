@@ -284,7 +284,7 @@ if (ENABLE_METAL)
     # The sources with this key make the same shaders as those of the builds listed in
     # mtl_pipeline_cache.mm (OLDER_BUILD_HASHES), whose caches are taken as well. Any change to the
     # sources gives another key and ends that by itself.
-    if (METAL_SHADER_SOURCE_HASH STREQUAL "3022cb80df29ce9a")
+    if (METAL_SHADER_SOURCE_HASH STREQUAL "0abcf17ef92bd8a5")
         set_property(SOURCE renderer_metal/mtl_pipeline_cache.mm APPEND PROPERTY
             COMPILE_DEFINITIONS METAL_SHADER_SAME_AS_OLDER)
         message(STATUS "Metal shader cache key: ${METAL_SHADER_SOURCE_HASH} (takes older caches)")

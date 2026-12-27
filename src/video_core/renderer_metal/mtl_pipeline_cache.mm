@@ -74,10 +74,12 @@ u64 BuildHash() {
 
 /// Hashes of earlier builds that make the same shaders although their sources hash differently:
 /// up to 290545ad5, and f23e47f17, where only a comment changed (which threw every cache away and
-/// is not counted any more). src/video_core/CMakeLists.txt defines METAL_SHADER_SAME_AS_OLDER as
-/// long as the sources are still those.
+/// is not counted any more), and up to 6584d957f, before the binary archive was saved in the
+/// background. src/video_core/CMakeLists.txt defines METAL_SHADER_SAME_AS_OLDER as long as the
+/// sources are still those.
 #ifdef METAL_SHADER_SAME_AS_OLDER
-constexpr std::array<u64, 2> OLDER_BUILD_HASHES{0xec43b9734e6fbb62ULL, 0x96062c5fae1fdc09ULL};
+constexpr std::array<u64, 3> OLDER_BUILD_HASHES{0xec43b9734e6fbb62ULL, 0x96062c5fae1fdc09ULL,
+                                                0x3022cb80df29ce9aULL};
 #else
 constexpr std::array<u64, 0> OLDER_BUILD_HASHES{};
 #endif
@@ -790,9 +792,9 @@ void PipelineCache::BuildPipeline(Pipeline& pipeline) {
                                     key.write_mask != static_cast<u8>(MTLColorWriteMaskNone);
             const u64 key_hash = key.Hash();
             {
-                std::scoped_lock lock{archive_mutex};
-                if (binary_archive != nil && archivable) {
-                    desc.binaryArchives = @[ binary_archive ];
+                std::scoped_lock lock{archive->mutex};
+                if (archive->binaries != nil && archivable) {
+                    desc.binaryArchives = @[ archive->binaries ];
                     state = [device newRenderPipelineStateWithDescriptor:desc
                                                                  options:
                                                                      MTLPipelineOptionFailOnBinaryArchiveMiss
@@ -821,12 +823,14 @@ void PipelineCache::BuildPipeline(Pipeline& pipeline) {
             // found in the loaded archive too, it is replaced). Nothing is added to an archive
             // that was loaded or saved: a pipeline added after that could not be packed ("expecting
             // 'fragment' stage in pipeline no. N", always the first one added since).
-            if (state != nil && archivable && !archive_excluded.contains(key_hash)) {
-                std::scoped_lock lock{archive_mutex};
-                archived_descs.push_back(desc);
-                archived_keys.push_back(key);
-                if (!from_archive) {
-                    archive_dirty.store(true, std::memory_order_relaxed);
+            if (state != nil && archivable) {
+                std::scoped_lock lock{archive->mutex};
+                if (!archive->excluded.contains(key_hash)) {
+                    archive->descs.push_back(desc);
+                    archive->keys.push_back(key);
+                    if (!from_archive) {
+                        archive->dirty.store(true, std::memory_order_relaxed);
+                    }
                 }
             }
             pipeline.state = state;
@@ -1023,8 +1027,8 @@ void PipelineCache::TickFrame() {
         return;
     }
     frames_since_save = 0;
-    if (archive_dirty.load(std::memory_order_relaxed)) {
-        workers->QueueWork([this] { SaveBinaryArchive(); });
+    if (archive->dirty.load(std::memory_order_relaxed)) {
+        SaveBinaryArchive();
     }
 }
 
@@ -1280,50 +1284,70 @@ void PipelineCache::OpenDiskCache(u64 title_id_) {
             desc.url = [NSURL fileURLWithPath:ToNSString(archive_path)];
         }
         NSError* error = nil;
-        id<MTLBinaryArchive> archive = [device newBinaryArchiveWithDescriptor:desc error:&error];
-        if (archive == nil && desc.url != nil) {
+        id<MTLBinaryArchive> loaded = [device newBinaryArchiveWithDescriptor:desc error:&error];
+        if (loaded == nil && desc.url != nil) {
             // Written by another OS or GPU driver version.
             LOG_INFO(Render, "Discarding the Metal binary archive: {}",
                      error ? [error.localizedDescription UTF8String] : "unknown error");
             FileUtil::Delete(archive_path);
             desc.url = nil;
-            archive = [device newBinaryArchiveWithDescriptor:desc error:&error];
+            loaded = [device newBinaryArchiveWithDescriptor:desc error:&error];
         }
-        std::scoped_lock lock{archive_mutex};
-        binary_archive = archive;
-        archive_enabled = archive != nil;
-        archived_descs.clear();
-        archived_keys.clear();
-        archive_dirty.store(false, std::memory_order_relaxed);
+        std::scoped_lock lock{archive->mutex};
+        archive->binaries = loaded;
+        archive->enabled = loaded != nil;
+        archive->descs.clear();
+        archive->keys.clear();
+        archive->dirty.store(false, std::memory_order_relaxed);
     }
 }
 
 void PipelineCache::SaveBinaryArchive() {
-    // One save at a time; the pipeline builds only wait for the short copy of the list.
-    std::scoped_lock save_lock{archive_save_mutex};
-    std::vector<MTLRenderPipelineDescriptor*> descs;
-    std::vector<PipelineKey> keys;
+    if (!archive->dirty.load(std::memory_order_relaxed)) {
+        return;
+    }
+    // Packing the pipelines takes seconds (8 for the 2430 of Pokemon Y), so nothing waits for it:
+    // closing a game did, and the app did not react for as long. One save at a time, and one that
+    // was started when a game ended goes on without it.
+    static dispatch_queue_t queue = dispatch_queue_create(
+        "Metal binary archive",
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+    const std::shared_ptr<Archive> saved = archive;
+    const std::string path = CachePath("binarchive");
+    id<MTLDevice> device = instance.GetDevice();
+    dispatch_async(queue, ^{
+      saved->Save(device, path);
+    });
+}
+
+void PipelineCache::Archive::Save(id<MTLDevice> device, const std::string& path) {
+    // The pipeline builds only wait for the short copy of the list.
+    std::vector<MTLRenderPipelineDescriptor*> to_pack;
+    std::vector<PipelineKey> to_pack_keys;
     {
-        std::scoped_lock lock{archive_mutex};
-        if (!archive_enabled || !archive_dirty.load(std::memory_order_relaxed)) {
+        std::scoped_lock lock{mutex};
+        if (!enabled || !dirty.load(std::memory_order_relaxed)) {
             return;
         }
-        archive_dirty.store(false, std::memory_order_relaxed);
-        descs = archived_descs;
-        keys = archived_keys;
+        dirty.store(false, std::memory_order_relaxed);
+        to_pack = descs;
+        to_pack_keys = keys;
     }
+    const auto start = std::chrono::steady_clock::now();
     // A new archive with every pipeline of this session, written next to the file and then
     // replacing it. The loaded one is only used to find binaries, never added to.
-    const std::string path = CachePath("binarchive");
     const std::string temp_path = path + ".tmp";
-    id<MTLDevice> device = instance.GetDevice();
+    if (FileUtil::Exists(temp_path)) {
+        // Of a save that iOS cut short.
+        FileUtil::Delete(temp_path);
+    }
     const auto build_and_save = [&](NSError** error) {
         MTLBinaryArchiveDescriptor* desc = [MTLBinaryArchiveDescriptor new];
         id<MTLBinaryArchive> fresh = [device newBinaryArchiveWithDescriptor:desc error:error];
         if (fresh == nil) {
             return false;
         }
-        for (MTLRenderPipelineDescriptor* pipeline_desc : descs) {
+        for (MTLRenderPipelineDescriptor* pipeline_desc : to_pack) {
             [fresh addRenderPipelineFunctionsWithDescriptor:pipeline_desc error:nil];
         }
         return static_cast<bool>([fresh serializeToURL:[NSURL fileURLWithPath:ToNSString(temp_path)]
@@ -1341,28 +1365,28 @@ void PipelineCache::SaveBinaryArchive() {
                 break;
             }
             const std::size_t index = std::strtoul(message.c_str() + at + 14, nullptr, 10);
-            if (index >= keys.size()) {
+            if (index >= to_pack_keys.size()) {
                 break;
             }
-            const PipelineKey bad = keys[index];
+            const PipelineKey bad = to_pack_keys[index];
             LOG_WARNING(Render,
                         "Metal binary archive: cannot pack pipeline {} of {} (color format {}, "
                         "write mask {:x}, blend {}, depth format {}, stencil format {}, vertex "
                         "program {:016x}, fragment program {:016x}); leaving it out",
-                        index, keys.size(), bad.color_format, bad.write_mask, bad.blend_enable,
-                        bad.depth_format, bad.stencil_format, bad.vs_hash, bad.fs_hash);
-            keys.erase(keys.begin() + index);
-            descs.erase(descs.begin() + index);
+                        index, to_pack_keys.size(), bad.color_format, bad.write_mask,
+                        bad.blend_enable, bad.depth_format, bad.stencil_format, bad.vs_hash,
+                        bad.fs_hash);
+            to_pack_keys.erase(to_pack_keys.begin() + index);
+            to_pack.erase(to_pack.begin() + index);
             {
-                std::scoped_lock lock{archive_mutex};
-                archive_excluded.insert(bad.Hash());
-                const auto it = std::find_if(archived_keys.begin(), archived_keys.end(),
-                                             [&](const PipelineKey& k) {
-                                                 return std::memcmp(&k, &bad, sizeof(k)) == 0;
-                                             });
-                if (it != archived_keys.end()) {
-                    archived_descs.erase(archived_descs.begin() + (it - archived_keys.begin()));
-                    archived_keys.erase(it);
+                std::scoped_lock lock{mutex};
+                excluded.insert(bad.Hash());
+                const auto it = std::find_if(keys.begin(), keys.end(), [&](const PipelineKey& k) {
+                    return std::memcmp(&k, &bad, sizeof(k)) == 0;
+                });
+                if (it != keys.end()) {
+                    descs.erase(descs.begin() + (it - keys.begin()));
+                    keys.erase(it);
                 }
             }
             error = nil;
@@ -1370,9 +1394,10 @@ void PipelineCache::SaveBinaryArchive() {
         }
     }
     if (saved) {
-        FileUtil::Delete(path);
+        // In one step: the game may be starting again and read the file right now.
         FileUtil::Rename(temp_path, path);
-        LOG_INFO(Render, "Saved the Metal binary archive ({} pipelines)", descs.size());
+        LOG_INFO(Render, "Saved the Metal binary archive ({} pipelines, {:.1f} s)", to_pack.size(),
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
         return;
     }
     // Still failing: stop saving instead of retrying forever, and drop the file so the next
@@ -1381,10 +1406,10 @@ void PipelineCache::SaveBinaryArchive() {
                 error ? [error.localizedDescription UTF8String] : "unknown error");
     FileUtil::Delete(temp_path);
     FileUtil::Delete(path);
-    std::scoped_lock lock{archive_mutex};
-    archive_enabled = false;
-    archived_descs.clear();
-    archived_keys.clear();
+    std::scoped_lock lock{mutex};
+    enabled = false;
+    descs.clear();
+    keys.clear();
 }
 
 bool PipelineCache::VertexFastMath() const {
