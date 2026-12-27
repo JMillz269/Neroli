@@ -250,6 +250,7 @@ final class EmulationSession: ObservableObject {
         if !AZEmulator.isJITAvailable && (settings.cpuJIT || settings.shaderJIT) {
             NSLog("Neroli: JIT is not available, falling back to the interpreters")
         }
+        logSettings(of: game, reason: "Starting")
         AZEmulator.shared.apply(configuration: settings.makeConfiguration(for: game))
         // A game can use its own controller profile for as long as it runs.
         if let id = GameOverridesStore.shared.overrides(for: game).controllerProfile,
@@ -328,6 +329,7 @@ final class EmulationSession: ObservableObject {
     /// Starts the current game over (a movie that was set starts with it).
     func restartCurrentGame(settings: AppSettings) {
         guard let game = currentGame else { return }
+        AZEmulator.log("Session: Restart was chosen for \(game.title)")
         stop()
         Task { @MainActor in
             // The game view has to go away and come back for the new run to get its surface.
@@ -337,6 +339,9 @@ final class EmulationSession: ObservableObject {
     }
 
     func stop() {
+        if let game = currentGame {
+            AZEmulator.log("Session: closing \(game.title)")
+        }
         pendingGame = nil
         AZEmulator.shared.stop()
         cleanUp()
@@ -345,7 +350,19 @@ final class EmulationSession: ObservableObject {
     /// Applies changed settings to the running game where possible.
     func apply(settings: AppSettings) {
         guard let game = currentGame else { return }
+        logSettings(of: game, reason: "Settings changed for")
         AZEmulator.shared.apply(configuration: settings.makeConfiguration(for: game))
+    }
+
+    /// The settings a game has of its own, for the log: what a game was started with, and when a
+    /// change or Reset to Global Settings reached it.
+    private func logSettings(of game: Game, reason: String) {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let own = (try? encoder.encode(GameOverridesStore.shared.overrides(for: game)))
+            .flatMap { String(data: $0, encoding: .utf8) } ?? "?"
+        AZEmulator.log("Session: \(reason) \(game.title), settings of its own: "
+            + (own == "{}" ? "none" : own))
     }
 
     private func handleStopped(error: Error?) {

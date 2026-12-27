@@ -104,7 +104,7 @@ void NotePixelTraits(const PixelTraits& traits);
 
 /// Counts a frame of the main display that reached the screen at this time (the presentedTime
 /// of its drawable), for the statistics of the intervals between frames.
-void RecordPresentedTime(double time);
+void RecordPresentedTime(double time, double held = 0.0);
 
 /// Turns the collecting of the statistics for the log (render passes, CPU time) on or off. Off,
 /// the renderer does not do the work of keeping them.

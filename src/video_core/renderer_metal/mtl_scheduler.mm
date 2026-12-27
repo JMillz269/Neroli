@@ -1621,7 +1621,7 @@ void Scheduler::EndPass() {
     }
 }
 
-void RecordPresentedTime(double now) {
+void RecordPresentedTime(double now, double held) {
     if (now <= 0.0) {
         return; // The frame was dropped
     }
@@ -1641,7 +1641,8 @@ void RecordPresentedTime(double now) {
     stats.present_interval_sq_us.fetch_add(us * us, std::memory_order_relaxed);
     // Compared with the frame time of the moment, which changes with fast forward.
     const double limit_now = Settings::GetFrameLimit();
-    if (limit_now > 0.0 && interval > kFramePeriod * 100.0 / limit_now * 1.4) {
+    // A frame of a 30 FPS game stays for two refreshes, which is not late.
+    if (limit_now > 0.0 && interval > std::max(kFramePeriod * 100.0 / limit_now, held) * 1.4) {
         stats.present_late.fetch_add(1, std::memory_order_relaxed);
     }
 }

@@ -288,6 +288,7 @@ API_AVAILABLE(ios(17.0), macos(14.0), tvos(17.0))
     Metal::NoteDisplayCallback(now, target);
     Metal::DisplayPacer::Frame next;
     bool repeat = false;
+    double held = 0.0; ///< How long a frame stays on screen
     {
         std::scoped_lock lock{p->mutex};
         // Behind (the game or the interpolation hitched): keep only the newest pair (plus the one
@@ -358,6 +359,7 @@ API_AVAILABLE(ios(17.0), macos(14.0), tvos(17.0))
                 take = false;
             }
         }
+        held = p->slot;
         if (take) {
             p->queued_sum += static_cast<double>(p->waiting.size());
             next = p->waiting.front();
@@ -416,7 +418,7 @@ API_AVAILABLE(ios(17.0), macos(14.0), tvos(17.0))
             std::atomic<u32>* late = &p->presented_late;
             const std::shared_ptr<Metal::DisplayPacer> keep = p;
             [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
-              Metal::RecordPresentedTime(presented.presentedTime);
+              Metal::RecordPresentedTime(presented.presentedTime, held);
               if (presented.presentedTime <= 0.0) {
                   keep->presented_dropped.fetch_add(1, std::memory_order_relaxed);
                   keep->last_late.store(target, std::memory_order_relaxed);
@@ -451,7 +453,7 @@ API_AVAILABLE(ios(17.0), macos(14.0), tvos(17.0))
     std::atomic<u32>* late = &p->presented_late;
     const std::shared_ptr<Metal::DisplayPacer> keep = p;
     [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
-      Metal::RecordPresentedTime(presented.presentedTime);
+      Metal::RecordPresentedTime(presented.presentedTime, held);
       if (presented.presentedTime <= 0.0) {
           // Never shown: it was not ready at its refresh and the repeat of the next refresh
           // (the same picture) went instead, a refresh late. Late as well for the GPU wait.
