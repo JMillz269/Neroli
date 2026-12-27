@@ -31,6 +31,7 @@
 #include "video_core/gpu.h"
 #include "video_core/pica/pica_core.h"
 #include "video_core/renderer_base.h"
+#include "video_core/renderer_metal/mtl_frame_watch.h"
 #include "video_core/renderer_metal/mtl_instance.h"
 #include "video_core/renderer_metal/mtl_rasterizer.h"
 #include "video_core/renderer_metal/mtl_scheduler.h"
@@ -121,6 +122,58 @@ static void EncodeScreens(id<MTLRenderCommandEncoder> encoder, const ScreenDraws
     }
 }
 
+/// The frames shown, small, for FrameWatch: drawn by the display link after each frame, looked at
+/// once the GPU is done with them. With Write Log only.
+struct SmallFrames {
+    struct Slot {
+        id<MTLTexture> texture = nil;
+        std::atomic<bool> busy{false}; ///< Being drawn, or not looked at yet
+    };
+    std::array<Slot, 12> slots;
+    u64 next = 0; ///< On the display link's thread only
+    std::mutex mutex;
+    FrameWatch watch; ///< With the mutex held, like the rest
+    u64 looked_at = 0;
+    u32 logged = 0;
+    std::atomic<bool> enough{false}; ///< So many logged that no more are drawn
+
+    /// One is finished. The GPU finishes them in order, and so do the callbacks but for a rare
+    /// one: that one is left out.
+    void Look(u64 number, const char* kind, double shown) {
+        Slot& slot = slots[number % slots.size()];
+        std::scoped_lock lock{mutex};
+        constexpr u32 MOST_LOGGED = 24;
+        if (number >= looked_at && logged < MOST_LOGGED) {
+            looked_at = number + 1;
+            FrameWatch::Picture picture;
+            picture.kind = kind;
+            picture.shown = shown;
+            std::array<std::array<u8, 4>, FrameWatch::PIXELS> bytes;
+            [slot.texture getBytes:bytes.data()
+                       bytesPerRow:FrameWatch::WIDTH * 4
+                        fromRegion:MTLRegionMake2D(0, 0, FrameWatch::WIDTH, FrameWatch::HEIGHT)
+                       mipmapLevel:0];
+            for (std::size_t i = 0; i < bytes.size(); i++) {
+                picture.rgb[i] = {bytes[i][2], bytes[i][1], bytes[i][0]}; // Stored as BGRA
+            }
+            if (const auto stray = watch.Add(picture)) {
+                enough.store(++logged >= MOST_LOGGED, std::memory_order_relaxed);
+                LOG_INFO(Render,
+                         "Stray picture: {:.0f} ms ago {} in a row did not belong, {} (before it "
+                         "{}, after it {}); {:.0f}% of the picture was different, {:.0f}% between "
+                         "those around it. {}x{}, a byte per pixel (RGB 3-3-2), base64: before {} "
+                         "stray {} after {}",
+                         (CACurrentMediaTime() - stray->stray.shown) * 1000.0, stray->frames,
+                         stray->stray.kind, stray->before.kind, stray->after.kind,
+                         stray->off * 100.0, stray->apart * 100.0, FrameWatch::WIDTH,
+                         FrameWatch::HEIGHT, FrameWatch::Text(stray->before),
+                         FrameWatch::Text(stray->stray), FrameWatch::Text(stray->after));
+            }
+        }
+        slot.busy.store(false, std::memory_order_release);
+    }
+};
+
 /// Frames of frame generation waiting for the display (display-driven pacing). The display link
 /// takes the next one at a refresh once the one on screen has been shown for its slot (half a
 /// frame of the game), so the frames follow the display's own refreshes.
@@ -141,6 +194,7 @@ struct DisplayPacer {
         /// A frame of the game that frame generation made none for: it takes the time of two
         /// (`slot` after the one before it, twice).
         bool alone = false;
+        const char* kind = "a frame without frame generation"; ///< For the log (SmallFrames)
 
         bool HasPicture() const {
             return texture != nil || screens != nullptr;
@@ -223,12 +277,15 @@ struct DisplayPacer {
         slot = std::clamp(time * 0.5, 0.008, 0.05);
         if (made != nullptr) {
             waiting.push_back(*made);
+            waiting.back().kind = "a made frame";
         }
+        real.kind = made != nullptr ? "a real frame" : "a real frame with none made before it";
         real.alone = made == nullptr;
         last_alone = real.alone;
         waiting.push_back(std::move(real));
     }
     bool last_alone = false; ///< The last one handed over: the next is expected as late
+    std::shared_ptr<SmallFrames> small_frames; ///< Made when it is first needed
 
     /// Whether a frame on screen or waiting for it shows this texture: it must not be drawn over.
     /// With the mutex held.
@@ -302,6 +359,65 @@ struct TemporalAA {
     id<MTLRenderPipelineState> overlay = nil;
     std::atomic<bool> done{false};
 };
+} // namespace Metal
+
+namespace Metal {
+/// Draws the frame just presented once more, small, in a submit of its own (SmallFrames).
+static void WatchFrame(DisplayPacer& pacer, id<MTLDevice> device, const DisplayPacer::Frame& frame,
+                       double target) {
+    if (!pacer.small_frames) {
+        pacer.small_frames = std::make_shared<SmallFrames>();
+    }
+    const std::shared_ptr<SmallFrames> small = pacer.small_frames;
+    const u64 number = small->next;
+    SmallFrames::Slot& slot = small->slots[number % small->slots.size()];
+    if (small->enough.load(std::memory_order_relaxed) ||
+        slot.busy.load(std::memory_order_acquire)) {
+        return; // (Busy: the GPU is far behind)
+    }
+    if (slot.texture == nil) {
+        MTLTextureDescriptor* desc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                               width:FrameWatch::WIDTH
+                                                              height:FrameWatch::HEIGHT
+                                                           mipmapped:NO];
+        desc.usage = MTLTextureUsageRenderTarget;
+        desc.storageMode = MTLStorageModeShared;
+        slot.texture = [device newTextureWithDescriptor:desc];
+        if (slot.texture == nil) {
+            return;
+        }
+    }
+    small->next++;
+    slot.busy.store(true, std::memory_order_release);
+    MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = slot.texture;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    if (frame.screens != nullptr) {
+        pass.colorAttachments[0].clearColor = frame.screens->background;
+    }
+    Metal4::Lane& lane = *pacer.m4;
+    lane.MarkFrameGeneration(); // Not the game's GPU time
+    id<MTLCommandBuffer> buffer = lane.CommandBufferAdapter();
+    id<MTLRenderCommandEncoder> draw = [buffer renderCommandEncoderWithDescriptor:pass];
+    if (frame.screens != nullptr) {
+        ScreenDraws screens = *frame.screens;
+        screens.viewport = MTLViewport{0.0, 0.0, FrameWatch::WIDTH, FrameWatch::HEIGHT, 0.0, 1.0};
+        EncodeScreens(draw, screens);
+    } else {
+        DisplayPacer::Frame shrunk = frame;
+        shrunk.width = static_cast<float>(FrameWatch::WIDTH);
+        shrunk.height = static_cast<float>(FrameWatch::HEIGHT);
+        pacer.draw(draw, shrunk);
+    }
+    [draw endEncoding];
+    const char* kind = frame.kind;
+    [buffer addCompletedHandler:^(id<MTLCommandBuffer>) {
+      small->Look(number, kind, target);
+    }];
+    lane.Submit(false);
+}
 } // namespace Metal
 
 API_AVAILABLE(ios(17.0), macos(14.0), tvos(17.0))
@@ -468,6 +584,9 @@ API_AVAILABLE(ios(17.0), macos(14.0), tvos(17.0))
             }];
         }
         [drawable present];
+        if (!repeat && Metal::StatisticsEnabled()) {
+            Metal::WatchFrame(*p, drawable.texture.device, next, target);
+        }
         return;
     }
     const bool own_queue = (next.event != nil || repeat) && p->present_queue != nil;

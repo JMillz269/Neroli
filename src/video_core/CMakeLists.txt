@@ -218,6 +218,7 @@ endif()
 if (ENABLE_METAL)
     target_sources(video_core PRIVATE
         renderer_metal/mtl_common.h
+        renderer_metal/mtl_frame_watch.h
         renderer_metal/mtl_instance.h
         renderer_metal/mtl_instance.mm
         renderer_metal/mtl_pipeline_cache.h
