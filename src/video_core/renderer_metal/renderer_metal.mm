@@ -138,6 +138,9 @@ struct DisplayPacer {
         bool deferred = false;
         /// The screens to draw instead of a finished picture (`texture` is nil then).
         std::shared_ptr<const ScreenDraws> screens;
+        /// A frame of the game that frame generation made none for: it takes the time of two
+        /// (`slot` after the one before it, twice).
+        bool alone = false;
 
         bool HasPicture() const {
             return texture != nil || screens != nullptr;
@@ -199,6 +202,30 @@ struct DisplayPacer {
     u32 min_waiting = 1;
     bool primed = false;
     CFRunLoopRef run_loop = nullptr; ///< Of the display link's thread, while it runs
+
+    /// How many slots of time the waiting frames fill. With the mutex held.
+    u32 SlotsWaiting() const {
+        u32 slots = 0;
+        for (const Frame& frame : waiting) {
+            slots += frame.alone ? 2 : 1;
+        }
+        return slots;
+    }
+    /// Hands over a frame of the game and the one made before it, if there is one. `time` is that
+    /// from one frame of the game to the next. A frame without a made one is due after all of that
+    /// time. It was due after half of it: the frames went out twice as fast as the game makes them,
+    /// two or three in a row, and then there was none for up to 67 ms (at 30 FPS).
+    void Push(const Frame* made, Frame real, double time) {
+        std::scoped_lock lock{mutex};
+        slot = std::clamp(time * 0.5, 0.008, 0.05);
+        if (made != nullptr) {
+            waiting.push_back(*made);
+        }
+        real.alone = made == nullptr;
+        last_alone = real.alone;
+        waiting.push_back(std::move(real));
+    }
+    bool last_alone = false; ///< The last one handed over: the next is expected as late
 
     /// Whether a frame on screen or waiting for it shows this texture: it must not be drawn over.
     /// With the mutex held.
@@ -300,7 +327,8 @@ API_AVAILABLE(ios(17.0), macos(14.0), tvos(17.0))
         std::scoped_lock lock{p->mutex};
         // Behind (the game or the interpolation hitched): keep only the newest pair (plus the one
         // the buffer holds).
-        while (p->waiting.size() > 1 + p->min_waiting) {
+        while (p->waiting.size() > 2 &&
+               p->SlotsWaiting() - (p->waiting.front().alone ? 2 : 1) > p->min_waiting) {
             p->waiting.pop_front();
         }
         p->refreshes++;
@@ -339,15 +367,18 @@ API_AVAILABLE(ios(17.0), macos(14.0), tvos(17.0))
             p->queued_sum = 0.0;
             p->last_log = target;
         }
-        const bool due = p->shown_at <= 0.0 || target - p->shown_at >= p->slot - 0.002 ||
-                         target < p->shown_at;
+        // The time the frame on screen stays: until the next one, or the one expected, is due.
+        const bool alone = p->waiting.empty() ? p->last_alone : p->waiting.front().alone;
+        const double stay = alone ? p->slot * 2.0 : p->slot;
+        const bool due =
+            p->shown_at <= 0.0 || target - p->shown_at >= stay - 0.002 || target < p->shown_at;
         if (due && p->waiting.empty() && p->shown_at > 0.0 && !p->missed_this_frame) {
             p->not_ready++;
             p->missed_this_frame = true;
             p->primed = false;
         }
         if (!p->primed) {
-            p->primed = p->waiting.size() >= p->min_waiting;
+            p->primed = p->SlotsWaiting() >= p->min_waiting;
         }
         bool take = !p->waiting.empty() && due && p->primed;
         // A frame held for several refreshes (30 FPS) reached the screen late a moment ago: its
@@ -366,7 +397,7 @@ API_AVAILABLE(ios(17.0), macos(14.0), tvos(17.0))
                 take = false;
             }
         }
-        held = p->slot;
+        held = stay;
         if (take) {
             p->queued_sum += static_cast<double>(p->waiting.size());
             next = p->waiting.front();
@@ -5283,12 +5314,8 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             // of the made frame's submit, or of the game's): nothing to draw here (MetalFX wrote
             // the made frame whole) and nothing for the display link to wait for.
             made = made && made_texture != nil;
-            std::scoped_lock lock{pacer->mutex};
-            pacer->slot = std::clamp(interval * 0.5, 0.008, 0.05);
-            if (made) {
-                pacer->waiting.push_back({made_texture, width, height, nil, 0});
-            }
-            pacer->waiting.push_back({current, width, height, nil, 0});
+            const DisplayPacer::Frame between{made_texture, width, height, nil, 0};
+            pacer->Push(made ? &between : nullptr, {current, width, height, nil, 0}, interval);
             return;
         }
         // With the Metal 4 renderer on frame generation's own Metal 4 lane (this runs one frame
@@ -5454,14 +5481,9 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             const u64 value = present_value->fetch_add(1, std::memory_order_relaxed) + 1;
             [buffer encodeSignalEvent:present_event value:value];
             commit();
-            {
-                std::scoped_lock lock{pacer->mutex};
-                pacer->slot = std::clamp(interval * 0.5, 0.008, 0.05);
-                if (made) {
-                    pacer->waiting.push_back({made_texture, width, height, present_event, value});
-                }
-                pacer->waiting.push_back({current, width, height, present_event, value});
-            }
+            const DisplayPacer::Frame between{made_texture, width, height, present_event, value};
+            pacer->Push(made ? &between : nullptr, {current, width, height, present_event, value},
+                        interval);
             return;
         }
 
@@ -5822,6 +5844,7 @@ bool RendererMetal::RenderDisplaySynced(CAMetalLayer* target,
     std::scoped_lock lock{fg_pacer->mutex};
     // The display link shows it once the frame before it has been on screen for its time.
     fg_pacer->slot = frame * held;
+    fg_pacer->last_alone = false;
     DisplayPacer::Frame shown;
     shown.texture = current;
     shown.width = static_cast<float>(layout.width);
@@ -6020,6 +6043,7 @@ bool RendererMetal::RenderPacedPlain(const Layout::FramebufferLayout& layout) {
     scheduler.Flush();
     std::scoped_lock lock{fg_pacer->mutex};
     fg_pacer->slot = 1.0 / 60.0;
+    fg_pacer->last_alone = false;
     fg_pacer->waiting.push_back({current, static_cast<float>(layout.width),
                                  static_cast<float>(layout.height), ds_event, ds_event_value});
     return true;
