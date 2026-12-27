@@ -865,7 +865,9 @@ private:
         u32 in_width{}, in_height{}, out_width{}, out_height{};
         bool failed{};
         bool has_output{}; ///< `output` holds the scaled result of a game frame
+        u64 used_in{};     ///< The PrepareUpscaling that used it last
     };
+    u64 upscale_count{}; ///< PrepareUpscaling calls: frames shown
     enum class UpscalePass { Off, Collect, Draw };
 
     bool UpscalingActive();
@@ -1889,6 +1891,7 @@ void RendererMetal::PrepareUpscaling(const Layout::FramebufferLayout& layout) {
     upscale_jobs.clear();
     upscale_cursor = 0;
     upscale_pass = UpscalePass::Off;
+    upscale_count++;
     if (!UpscalingActive()) {
         return;
     }
@@ -1909,8 +1912,12 @@ void RendererMetal::PrepareUpscaling(const Layout::FramebufferLayout& layout) {
         UpscaleSlot& slot = upscale_slots[i];
 
         // The game did not present a new frame since the output was made (a 30 fps game shown at
-        // 60 Hz), so scaling the same picture again would only burn GPU time.
-        if (slot.has_output && !Core::PerfStats::game_frames_updated) {
+        // 60 Hz), so scaling the same picture again would only burn GPU time. Only when the frame
+        // before used it too: while temporal anti-aliasing shows the screen the output stays as it
+        // was, a picture from long ago.
+        const bool in_use = slot.has_output && slot.used_in + 1 == upscale_count;
+        slot.used_in = upscale_count;
+        if (in_use && !Core::PerfStats::game_frames_updated) {
             job.ready = true;
             any = true;
             continue;
