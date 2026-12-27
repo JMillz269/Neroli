@@ -1842,18 +1842,22 @@ private:
                              ? fmt::format(", Metal 4 lane GPU {:.1f} ms of the GPU time",
                                            gpu.lane_ms)
                              : std::string{});
-                if (gpu.fg_made > 0 || gpu.fg_skipped > 0) {
+                if (gpu.fg_made > 0 || gpu.fg_skipped > 0 || gpu.fg_in_line > 0) {
                     LOG_INFO(Frontend,
                              "Frame generation: {:.0f} frames made ({:.1f} ms each; {}), {:.0f} "
                              "game frames dropped because the previous ones were still on their "
-                             "way",
+                             "way{}",
                              gpu.fg_made, gpu.fg_ms,
                              gpu.fg_made_vt <= 0.0 ? std::string{"all by MetalFX"}
                              : gpu.fg_made_vt >= gpu.fg_made
                                  ? std::string{"all by VideoToolbox"}
                                  : fmt::format("{:.0f} by VideoToolbox, the rest by MetalFX",
                                                gpu.fg_made_vt),
-                             gpu.fg_skipped);
+                             gpu.fg_skipped,
+                             gpu.fg_in_line > 0
+                                 ? fmt::format(", {:.0f} without a made one waited for their turn",
+                                               gpu.fg_in_line)
+                                 : std::string{});
                 }
             }
         }

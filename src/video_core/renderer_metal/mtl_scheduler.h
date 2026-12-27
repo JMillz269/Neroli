@@ -59,6 +59,7 @@ struct GpuStats {
     std::atomic<u32> fg_made{};    ///< Frames made
     std::atomic<u32> fg_made_vt{}; ///< Of those, made by VideoToolbox (not MetalFX)
     std::atomic<u32> fg_skipped{}; ///< Frames not made because the previous one was not done yet
+    std::atomic<u32> fg_in_line{}; ///< Frames without one that waited for those being made before
     // The same for adaptive frame generation, read once a second by the renderer itself.
     std::atomic<u64> adapt_fg_ns{};
     std::atomic<u32> adapt_fg_made{};
