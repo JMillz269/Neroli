@@ -85,9 +85,10 @@ struct SlowAccess {
 };
 static_assert(sizeof(SlowAccess) == 24);
 constexpr u32 SLOW_FILE_MAGIC = 0x41534A4E; // "NJSA"
-/// 2: the program is laid out so that nearly all of it is reached directly (Process::MapImage).
-/// Version 1 holds the accesses from before that and is discarded: they would stay slow.
-constexpr u32 SLOW_FILE_VERSION = 2;
+/// Raised when more of the game's memory is reached directly than before, which discards what was
+/// recorded until then: those accesses would stay slow. 2: the program is laid out for it
+/// (Process::MapImage). 3: its heap too (Process::HeapAllocate).
+constexpr u32 SLOW_FILE_VERSION = 3;
 constexpr std::size_t MAX_SLOW = 400'000;
 /// Every run forgets one in this many of them, a different part each time. An access may have
 /// faulted only because its memory was the GPU's at that moment; without this it would never use

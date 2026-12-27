@@ -207,10 +207,28 @@ std::vector<MemoryPlacement> PlaceInWholePieces(std::span<const std::pair<VAddr,
     std::vector<MemoryPlacement> result;
     std::vector<std::pair<u64, u64>> rest;
     const u32 pieces_top = top - top % piece_size;
+    const auto first_piece = [piece_size](u64 start) {
+        return (start + piece_size - 1) / piece_size * piece_size;
+    };
+    // The space above that boundary has to be filled with pages left over. Without enough of them
+    // (a heap block is whole pieces only) the last whole piece is given up for it.
+    u64 rest_size = total;
+    std::size_t last_whole = runs.size();
+    for (std::size_t i = 0; i < runs.size(); ++i) {
+        const u64 first = first_piece(runs[i].first);
+        const u64 last = runs[i].second / piece_size * piece_size;
+        if (first < last) {
+            rest_size -= last - first;
+            last_whole = i;
+        }
+    }
+    const bool give_up_one = rest_size < top - pieces_top && last_whole != runs.size();
     u32 offset = pieces_top;
-    for (const auto& [start, end] : runs) {
-        const u64 first = (start + piece_size - 1) / piece_size * piece_size;
-        const u64 last = end / piece_size * piece_size;
+    for (std::size_t i = 0; i < runs.size(); ++i) {
+        const auto [start, end] = runs[i];
+        const u64 first = first_piece(start);
+        const u64 last =
+            end / piece_size * piece_size - (give_up_one && i == last_whole ? piece_size : 0);
         if (first >= last) {
             rest.emplace_back(start, end);
             continue;

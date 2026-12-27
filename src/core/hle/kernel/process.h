@@ -238,6 +238,8 @@ public:
         MemoryState state;
     };
     bool MapImage(std::span<const ImagePart> parts);
+    /// The size of the host pages that memory is lined up with for fastmem, 0 to leave it as it is.
+    u32 PieceSizeToLineUp() const;
 
     Result LinearAllocate(VAddr* out_addr, VAddr target, u32 size, VMAPermission perms);
     Result LinearFree(VAddr target, u32 size);

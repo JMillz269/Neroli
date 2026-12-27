@@ -98,11 +98,11 @@ struct MemoryPlacement {
 };
 
 /**
- * Places the parts of a program (code, read-only data, data, stack) in FCRAM right below `top`, so
- * the host can map as much of them as possible one to one into a mirror of the address space
- * (fastmem). The host maps memory in pieces larger than the 3DS's pages (16 KiB on iOS), and only
- * where address and FCRAM offset agree within a piece. Put below each other in order, as the
- * kernel's heap allocations are, that is a matter of luck for each part.
+ * Places the parts of a program (code, read-only data, data, stack), or a block of its heap, in
+ * FCRAM right below `top`, so the host can map as much of them as possible one to one into a mirror
+ * of the address space (fastmem). The host maps memory in pieces larger than the 3DS's pages (16
+ * KiB on iOS), and only where address and FCRAM offset agree within a piece. Put below each other
+ * in order, as the kernel's heap allocations are, that is a matter of luck for each part.
  *
  * The same FCRAM is used as in that order, [top - all sizes, top), only what is where in it
  * differs: whole pieces first, the pages left over (the ends of the parts) where they fill up. So

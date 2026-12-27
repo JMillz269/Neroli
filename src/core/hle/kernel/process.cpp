@@ -15,6 +15,7 @@
 #include "common/common_funcs.h"
 #include "common/logging/log.h"
 #include "common/serialization/boost_vector.hpp"
+#include "common/settings.h"
 #include "core/core.h"
 #ifdef ENABLE_GDBSTUB
 #include "core/gdbstub/gdbstub.h"
@@ -319,6 +320,15 @@ VAddr Process::GetLinearHeapLimit() const {
     return GetLinearHeapBase() + memory_region->size;
 }
 
+u32 Process::PieceSizeToLineUp() const {
+    // Plugins map the memory of a game as one block (svcMapProcessMemoryEx takes no other).
+    if (Settings::values.plugin_loader_enabled.GetValue()) {
+        return 0;
+    }
+    const u32 piece_size = kernel.memory.FastmemPieceSize();
+    return piece_size > Memory::CITRA_PAGE_SIZE ? piece_size : 0;
+}
+
 Result Process::HeapAllocate(VAddr* out_addr, VAddr target, u32 size, VMAPermission perms,
                              MemoryState memory_state, bool skip_range_check) {
     LOG_DEBUG(Kernel, "Allocate heap target={:08X}, size={:08X}", target, size);
@@ -343,7 +353,7 @@ Result Process::HeapAllocate(VAddr* out_addr, VAddr target, u32 size, VMAPermiss
         return ResultOutOfHeapMemory;
     }
 
-    // Maps heap block by block
+    std::vector<MemoryPlacement> placements;
     VAddr interval_target = target;
     for (const auto& interval : allocated_fcram) {
         u32 interval_size = interval.upper() - interval.lower();
@@ -351,12 +361,35 @@ Result Process::HeapAllocate(VAddr* out_addr, VAddr target, u32 size, VMAPermiss
                   interval.upper());
         std::fill(kernel.memory.GetFCRAMPointer(interval.lower()),
                   kernel.memory.GetFCRAMPointer(interval.upper()), 0);
-        auto vma = vm_manager.MapBackingMemory(interval_target,
-                                               kernel.memory.GetFCRAMRef(interval.lower()),
-                                               interval_size, memory_state);
+        placements.push_back({interval_target, interval.lower(), interval_size});
+        interval_target += interval_size;
+    }
+    // One block that does not line up with the host's pages: the same FCRAM in another order, so
+    // fastmem reaches it (see PlaceInWholePieces). Only from 256 KiB on: small ones gain little,
+    // and a block freed in parts would leave the free memory in more pieces.
+    if (const u32 piece_size = PieceSizeToLineUp();
+        piece_size != 0 && placements.size() == 1 && size >= 0x40000) {
+        const std::pair<VAddr, u32> range{target, size};
+        auto lined_up =
+            PlaceInWholePieces({&range, 1}, placements.front().offset + size, piece_size);
+        const u32 before = BytesInWholePieces(placements, piece_size);
+        const u32 after = BytesInWholePieces(lined_up, piece_size);
+        if (after > before) {
+            LOG_INFO(Kernel,
+                     "Fastmem: {} KiB of heap at {:08X} are laid out for {} KiB host pages, {} KiB "
+                     "can be reached directly ({} KiB in the usual order)",
+                     size / 1024, target, piece_size / 1024, after / 1024, before / 1024);
+            placements = std::move(lined_up);
+        }
+    }
+
+    // Maps heap block by block
+    for (const MemoryPlacement& placement : placements) {
+        auto vma =
+            vm_manager.MapBackingMemory(placement.addr, kernel.memory.GetFCRAMRef(placement.offset),
+                                        placement.size, memory_state);
         ASSERT(vma.Succeeded());
         vm_manager.Reprotect(vma.Unwrap(), perms);
-        interval_target += interval_size;
     }
 
     holding_memory += allocated_fcram;
@@ -368,8 +401,8 @@ Result Process::HeapAllocate(VAddr* out_addr, VAddr target, u32 size, VMAPermiss
 }
 
 bool Process::MapImage(std::span<const ImagePart> parts) {
-    const u32 piece_size = kernel.memory.FastmemPieceSize();
-    if (piece_size <= Memory::CITRA_PAGE_SIZE || memory_region->free_blocks.empty()) {
+    const u32 piece_size = PieceSizeToLineUp();
+    if (piece_size == 0 || memory_region->free_blocks.empty()) {
         return false;
     }
     std::vector<std::pair<VAddr, u32>> ranges;
