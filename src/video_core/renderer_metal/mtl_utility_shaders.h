@@ -564,10 +564,63 @@ static float made_overlay_mask(texture2d<float> mask_now, texture2d<float> mask_
     return value;
 }
 
+// Whether the picture jumped from the real frame before to this one (a cut to another camera, a
+// door), drawn into one pixel: 1 when it did. Nothing moved from the one to the other then, and
+// the made frame would be a mix of both, on screen for a moment. The game's motion says where each
+// of 336 points was in the frame before. In a scene that goes on nearly all of them look the same
+// there, however fast it moves; after a jump many do not, or most are said to come from out of
+// view. (Two places with the same sky and ground can pass for one: the mix hardly shows then.)
+// area: the part with the game's motion (its corner and size).
+fragment float made_cut_fs(PresentVOut in [[stage_in]], texture2d<float> now [[texture(0)]],
+                           texture2d<float> before [[texture(1)]],
+                           texture2d<float> motion [[texture(2)]],
+                           texture2d<float> mask [[texture(3)]],
+                           constant float4& area [[buffer(2)]]) {
+    constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);
+    constexpr sampler linear_sampler(filter::linear, address::clamp_to_edge);
+    const float2 size = float2(motion.get_width(), motion.get_height());
+    const float2 step = 1.5f / size;
+    float points = 0.0f;
+    float arrived = 0.0f;
+    float changed = 0.0f;
+    for (int y = 0; y < 14; ++y) {
+        for (int x = 0; x < 24; ++x) {
+            const float2 p =
+                area.xy + (float2(float(x), float(y)) + 0.5f) / float2(24.0f, 14.0f) * area.zw;
+            if (mask.sample(nearest_sampler, p).r > 0.1f) {
+                continue; // Text, a menu or a HUD, which has no motion
+            }
+            points += 1.0f;
+            const float2 q = p + motion.sample(nearest_sampler, p).rg / size;
+            const float2 inside = (q - area.xy) / area.zw;
+            if (inside.x < 0.0f || inside.y < 0.0f || inside.x > 1.0f || inside.y > 1.0f) {
+                arrived += 1.0f;
+                continue;
+            }
+            float3 a = float3(0.0f);
+            float3 b = float3(0.0f);
+            for (int i = 0; i < 4; ++i) {
+                const float2 offset =
+                    float2((i & 1) != 0 ? step.x : -step.x, (i & 2) != 0 ? step.y : -step.y);
+                a += 0.25f * now.sample(linear_sampler, p + offset).rgb;
+                b += 0.25f * before.sample(linear_sampler, q + offset).rgb;
+            }
+            const float3 d = abs(a - b);
+            changed += max(d.x, max(d.y, d.z)) > 0.08f ? 1.0f : 0.0f;
+        }
+    }
+    if (points < 40.0f) {
+        return 0.0f;
+    }
+    return max(smoothstep(0.55f, 0.65f, arrived / points),
+               smoothstep(0.4f, 0.5f, changed / max(points - arrived, 1.0f)));
+}
+
 fragment float made_overlay_alpha_fs(PresentVOut in [[stage_in]],
                                      texture2d<float> mask_now [[texture(0)]],
                                      texture2d<float> mask_before [[texture(1)]],
                                      texture2d<float> motion [[texture(2)]],
+                                     texture2d<float> cut [[texture(3)]],
                                      constant PresentUniforms& u [[buffer(1)]]) {
     constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);
     const float2 size = float2(mask_now.get_width(), mask_now.get_height());
@@ -592,6 +645,10 @@ fragment float made_overlay_alpha_fs(PresentVOut in [[stage_in]],
                 alpha = max(alpha, weight * smoothstep(0.0f, 0.5f, near));
             }
         }
+    }
+    // The picture jumped (made_cut_fs, effect: there is one): the real frame everywhere.
+    if (u.effect != 0) {
+        alpha = max(alpha, cut.sample(nearest_sampler, float2(0.5f)).r);
     }
     return alpha;
 }

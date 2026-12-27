@@ -1165,6 +1165,10 @@ private:
     /// 2D masks and the motion (made_overlay_alpha_fs), which made_overlay_pipeline looks up.
     id<MTLRenderPipelineState> made_overlay_alpha_pipeline = nil;
     id<MTLTexture> fx_overlay_alpha = nil;
+    /// Whether the picture jumped between two real frames (made_cut_fs, one pixel, fx_cut): the
+    /// real frame is shown in place of the made one then.
+    id<MTLRenderPipelineState> made_cut_pipeline = nil;
+    id<MTLTexture> fx_cut = nil;
     /// The per-pixel 2D mask (R8, the size of the motion input) of the last two real frames that
     /// made a frame, and which real frame (fx_real_frame) each one is of.
     std::array<id<MTLTexture>, 2> fx_overlay_mask{};
@@ -1393,6 +1397,10 @@ void RendererMetal::CompilePresentPipelines() {
         }
         if (made_overlay_alpha_pipeline == nil) {
             made_overlay_pipeline = nil; // The one cannot work without the other
+        }
+        alpha_desc.fragmentFunction = [library newFunctionWithName:@"made_cut_fs"];
+        if (alpha_desc.fragmentFunction != nil) {
+            made_cut_pipeline = [device newRenderPipelineStateWithDescriptor:alpha_desc error:nil];
         }
         if (made_overlay_pipeline == nil) {
             LOG_WARNING(Render, "Frame generation: no 2D mask pipeline ({}), text boxes skip "
@@ -3959,6 +3967,7 @@ id<MTLTexture> RendererMetal::EncodeVideoToolboxOverlayAlpha() {
     [alpha setFragmentTexture:mask_now atIndex:0];
     [alpha setFragmentTexture:before_valid ? mask_before : mask_now atIndex:1];
     [alpha setFragmentTexture:vt_motion atIndex:2];
+    [alpha setFragmentTexture:mask_now atIndex:3]; // Not looked at (no cuts found, effect is 0)
     [alpha drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
     [alpha endEncoding];
     return alpha_texture;
@@ -5081,6 +5090,55 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                         desc.storageMode = MTLStorageModePrivate;
                         fx_overlay_alpha = [mask_now.device newTextureWithDescriptor:desc];
                     }
+                    if (fx_cut == nil && made_cut_pipeline != nil) {
+                        MTLTextureDescriptor* desc = [MTLTextureDescriptor
+                            texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+                                                         width:1
+                                                        height:1
+                                                     mipmapped:NO];
+                        desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+                        desc.storageMode = MTLStorageModePrivate;
+                        fx_cut = [mask_now.device newTextureWithDescriptor:desc];
+                    }
+                    const bool find_cuts = fx_cut != nil && in_previous != nil;
+                    if (fx_overlay_alpha != nil && find_cuts) {
+                        MTLRenderPassDescriptor* cut_pass =
+                            [MTLRenderPassDescriptor renderPassDescriptor];
+                        cut_pass.colorAttachments[0].texture = fx_cut;
+                        cut_pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                        cut_pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+                        id<MTLRenderCommandEncoder> cut =
+                            [fx_buffer renderCommandEncoderWithDescriptor:cut_pass];
+                        cut.label = @"frame generation cuts";
+                        const std::array<ScreenRectVertex, 4> cut_vertices{{
+                            ScreenRectVertex(0.0f, 0.0f, 0.0f, 0.0f),
+                            ScreenRectVertex(1.0f, 0.0f, 1.0f, 0.0f),
+                            ScreenRectVertex(0.0f, 1.0f, 0.0f, 1.0f),
+                            ScreenRectVertex(1.0f, 1.0f, 1.0f, 1.0f),
+                        }};
+                        const PresentUniforms cut_uniforms = {
+                            .o_resolution = {1.0f, 1.0f, 1.0f, 1.0f},
+                        };
+                        std::array<f32, 4> cut_area = fx_game_motion_area;
+                        if (cut_area[2] <= 0.0f || cut_area[3] <= 0.0f) {
+                            cut_area = {0.0f, 0.0f, 1.0f, 1.0f};
+                        }
+                        [cut setRenderPipelineState:made_cut_pipeline];
+                        [cut setViewport:MTLViewport{0.0, 0.0, 1.0, 1.0, 0.0, 1.0}];
+                        [cut setVertexBytes:cut_vertices.data()
+                                     length:sizeof(ScreenRectVertex) * cut_vertices.size()
+                                    atIndex:0];
+                        [cut setVertexBytes:&cut_uniforms length:sizeof(cut_uniforms) atIndex:1];
+                        [cut setFragmentBytes:cut_area.data() length:sizeof(cut_area) atIndex:2];
+                        [cut setFragmentTexture:in_current atIndex:0];
+                        [cut setFragmentTexture:in_previous atIndex:1];
+                        [cut setFragmentTexture:fx_motion atIndex:2];
+                        [cut setFragmentTexture:mask_now atIndex:3];
+                        [cut drawPrimitives:MTLPrimitiveTypeTriangleStrip
+                                vertexStart:0
+                                vertexCount:4];
+                        [cut endEncoding];
+                    }
                     if (fx_overlay_alpha != nil) {
                         const f32 mask_w = static_cast<f32>(mask_now.width);
                         const f32 mask_h = static_cast<f32>(mask_now.height);
@@ -5101,6 +5159,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                         const PresentUniforms mask_uniforms = {
                             .o_resolution = {mask_w, mask_h, 1.0f / mask_w, 1.0f / mask_h},
                             .use_fill = before_valid ? 1 : 0,
+                            .effect = find_cuts ? 1 : 0,
                         };
                         [alpha setRenderPipelineState:made_overlay_alpha_pipeline];
                         [alpha setViewport:MTLViewport{0.0, 0.0, mask_w, mask_h, 0.0, 1.0}];
@@ -5117,6 +5176,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                         [alpha setFragmentTexture:before_valid ? mask_before : mask_now
                                           atIndex:1];
                         [alpha setFragmentTexture:fx_motion atIndex:2];
+                        [alpha setFragmentTexture:find_cuts ? fx_cut : mask_now atIndex:3];
                         [alpha drawPrimitives:MTLPrimitiveTypeTriangleStrip
                                   vertexStart:0
                                   vertexCount:4];
