@@ -19,6 +19,18 @@
  */
 namespace FileUtil::Preload {
 
+struct Unmap {
+    u64 size = 0;
+    void operator()(u8* pages) const;
+};
+/// The memory of an image: pages straight from the system, which has them back the moment the image
+/// goes. Memory from new[] counted as used for a second or two after that: a game started again
+/// right away found too little left to be preloaded.
+using Memory = std::unique_ptr<u8[], Unmap>;
+
+/// Memory of this size, or null.
+Memory Allocate(u64 size);
+
 struct Image {
     enum class Kind {
         Raw,          ///< The bytes of a file as they are on storage
@@ -30,7 +42,7 @@ struct Image {
     u64 source_size = 0;
     /// The size of `data`: the file size (Raw) or the uncompressed size (Decompressed).
     u64 size = 0;
-    std::unique_ptr<u8[]> data;
+    Memory data;
 };
 
 /// Adds an image, replacing one for the same file.

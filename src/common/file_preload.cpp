@@ -5,6 +5,11 @@
 #include <atomic>
 #include <mutex>
 #include <vector>
+#ifdef _WIN32
+#include <new>
+#else
+#include <sys/mman.h>
+#endif
 #include "common/file_preload.h"
 
 namespace FileUtil::Preload {
@@ -29,6 +34,23 @@ std::shared_ptr<const Image> Find(Image::Kind kind, const std::string& filename,
     return nullptr;
 }
 } // Anonymous namespace
+
+void Unmap::operator()(u8* pages) const {
+#ifdef _WIN32
+    delete[] pages;
+#else
+    munmap(pages, size);
+#endif
+}
+
+Memory Allocate(u64 size) {
+#ifdef _WIN32
+    return {new (std::nothrow) u8[size], Unmap{size}};
+#else
+    void* const pages = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    return {pages == MAP_FAILED ? nullptr : static_cast<u8*>(pages), Unmap{size}};
+#endif
+}
 
 void Add(std::shared_ptr<const Image> image) {
     std::scoped_lock lock{g_mutex};

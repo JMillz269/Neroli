@@ -22,6 +22,7 @@
 #include <thread>
 #include <utility>
 #include <mach/mach.h>
+#include <malloc/malloc.h>
 #include <os/proc.h>
 #include <pthread.h>
 #include <pthread/qos.h>
@@ -112,6 +113,9 @@ NSString* DescribeResult(Core::System::ResultStatus result, const std::string& d
         stringWithFormat:@"Emulation failed with error %u.", static_cast<unsigned>(result)];
 }
 
+/// When the last game was closed.
+std::atomic<std::chrono::steady_clock::time_point> g_game_closed{};
+
 /// What the app may still use before iOS ends it, and what Metal has allocated for it, for the log.
 std::string MemoryNow() {
     static id<MTLDevice> const device = MTLCreateSystemDefaultDevice();
@@ -172,7 +176,27 @@ std::string PreloadGame(const std::string& filepath, bool keep_compressed,
         return {};
     }
 
-    const u64 available = os_proc_available_memory();
+    u64 available = os_proc_available_memory();
+    if (available != 0 && image->size + HEADROOM > available &&
+        std::chrono::steady_clock::now() - g_game_closed.load() < std::chrono::seconds(10)) {
+        // A game was closed a moment ago (Restart): iOS counts part of its memory as used for a
+        // second or two more.
+        const u64 before = available;
+        const auto start = std::chrono::steady_clock::now();
+        while (image->size + HEADROOM > available && !stop.load(std::memory_order_relaxed) &&
+               std::chrono::steady_clock::now() - start < std::chrono::seconds(3)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            available = os_proc_available_memory();
+        }
+        LOG_INFO(Frontend,
+                 "Preload: waited {:.1f} s for the memory of the game before, {} MiB left instead "
+                 "of {}",
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(),
+                 available >> 20, before >> 20);
+        if (stop.load(std::memory_order_relaxed)) {
+            return {};
+        }
+    }
     if (available == 0 || image->size + HEADROOM > available) {
         LOG_WARNING(Frontend,
                     "Preload: the game is {} MiB, iOS leaves the app {} MiB; it is read from "
@@ -191,7 +215,7 @@ std::string PreloadGame(const std::string& filepath, bool keep_compressed,
                                                                  ? available - HEADROOM
                                                                  : 0));
     }
-    image->data.reset(new (std::nothrow) u8[image->size]);
+    image->data = FileUtil::Preload::Allocate(image->size);
     if (!image->data) {
         LOG_WARNING(Frontend, "Preload: could not allocate {} MiB", image->size >> 20);
         return not_preloaded;
@@ -1854,6 +1878,9 @@ private:
         LOG_ERROR(Frontend, "{} MiB of preloaded game are still in memory: some file is still open",
                   still_used >> 20);
     }
+    // What else the game had freed: given back to the system now instead of when it asks.
+    malloc_zone_pressure_relief(nullptr, 0);
+    g_game_closed.store(std::chrono::steady_clock::now());
     LOG_INFO(Frontend, "Closed the game in {:.2f} s: {} (while it ran: {})",
              std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(),
              MemoryNow(), before);
