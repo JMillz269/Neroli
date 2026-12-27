@@ -246,6 +246,16 @@ public:
     /// the 2D drawing over the 3D picture differs from the frame before: a text box, a menu or a
     /// HUD changed, which frame generation must not morph between.
     bool EndOverlayFrame();
+    /// The picture a screen shows from `framebuffer`: a number of its own (each display transfer
+    /// makes a new one; 0 when no transfer known wrote it) and how many of its draws were left out
+    /// (their shader was still being built).
+    struct ShownPicture {
+        u64 number = 0;
+        u32 missing = 0;
+    };
+    ShownPicture FindShownPicture(PAddr framebuffer) const;
+    /// The picture is shown as it is.
+    void ForgetMissingDraws(u64 number);
     /// Nothing of the 3D picture of the frame EndOverlayFrame ended moved since the frame before:
     /// each of its draws with the game's motion vectors had the same vertex data and uniforms (or
     /// positions) as its draw of the frame before. A frame made between the two would be the same
@@ -495,6 +505,16 @@ private:
     std::array<PAddr, 6> top_screen_addresses{};    ///< Left eye, SetScreenAddresses (0: none)
     std::array<PAddr, 6> top_right_addresses{};     ///< SetScreenAddresses (0: none)
     std::array<PAddr, 4> bottom_screen_addresses{}; ///< SetScreenAddresses (0: none)
+    /// The last display transfers and the draws left out of what they copied (FindShownPicture).
+    struct CopiedPicture {
+        PAddr output = 0;
+        u32 bytes = 0;
+        u64 number = 0;
+        u32 missing = 0;
+    };
+    std::array<CopiedPicture, 12> copied_pictures{};
+    u64 copied_count = 0;
+    std::array<u32, 2> missing_draws{}; ///< Since the last copy to the top and the bottom screen
     /// A color buffer (its address) the pictures of a screen were drawn in, and the swap_frames
     /// it was last seen: the top screen's (with temporal anti-aliasing the draws into one get the
     /// jitter) and the bottom screen's (no jitter; temporal anti-aliasing covers the top only).
@@ -639,6 +659,10 @@ private:
     void SnapshotDepth(const Pica::DisplayTransferConfig& config);
     /// Whether depth or motion vectors are saved at the display transfers.
     bool SnapshotsWanted() const;
+    /// A draw into a picture the size of a screen was left out.
+    void NoteMissingDraw();
+    /// A display transfer copies a picture out (FindShownPicture).
+    void NoteCopiedPicture(const Pica::DisplayTransferConfig& config);
     /// Whether the draw's viewport has the bottom screen's proportions (240x320).
     bool BottomScreenViewport() const;
     /// Draws a depth buffer into an R32Float texture of any size (the whole of it).

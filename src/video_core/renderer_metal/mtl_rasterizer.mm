@@ -1022,7 +1022,7 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
         const u32 native_width = framebuffer->Width() / std::max(framebuffer->Scale(), 1u);
         const u32 native_height = framebuffer->Height() / std::max(framebuffer->Scale(), 1u);
         if (has_color && native_width >= 240 && native_height >= 320) {
-            Stats().frame_skipped.fetch_add(1, std::memory_order_relaxed);
+            NoteMissingDraw();
         }
         return true;
     }
@@ -1372,6 +1372,10 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
         const bool pass_motion = active != nullptr && active->motion != nil;
         if (pass_motion != (key.motion != 0)) {
             Stats().skipped.fetch_add(1, std::memory_order_relaxed);
+            if (has_color && framebuffer->Width() / std::max(framebuffer->Scale(), 1u) >= 240 &&
+                framebuffer->Height() / std::max(framebuffer->Scale(), 1u) >= 320) {
+                NoteMissingDraw();
+            }
             return true;
         }
     }
@@ -2365,6 +2369,81 @@ bool RasterizerMetal::BottomScreenViewport() const {
     return width > 0.0f && std::abs(height * 3.0f - width * 4.0f) <= width * 0.08f;
 }
 
+void RasterizerMetal::NoteMissingDraw() {
+    Stats().frame_skipped.fetch_add(1, std::memory_order_relaxed);
+    // Which screen's picture it is missing from: by the viewport (the screens are stored turned,
+    // 240x400 and 240x320, or twice as wide and halved by the copy, as in Majora's Mask 3D), both
+    // when it is neither.
+    const f32 width =
+        Pica::f24::FromRaw(regs.rasterizer.viewport_size_x.Value()).ToFloat32() * 2.0f;
+    const f32 height =
+        Pica::f24::FromRaw(regs.rasterizer.viewport_size_y.Value()).ToFloat32() * 2.0f;
+    const auto shaped = [&](f32 screen_height) {
+        return width > 0.0f && (std::abs(height * 240.0f - width * screen_height) <= width * 8.0f ||
+                                std::abs(height * 480.0f - width * screen_height) <= width * 8.0f);
+    };
+    const bool top = shaped(400.0f);
+    const bool bottom = shaped(320.0f);
+    missing_draws[0] += bottom ? 0 : 1;
+    missing_draws[1] += top ? 0 : 1;
+}
+
+void RasterizerMetal::NoteCopiedPicture(const Pica::DisplayTransferConfig& config) {
+    const PAddr output = config.GetPhysicalOutputAddress();
+    const u32 bytes = TransferOutputBytes(config);
+    const auto written = [&](const auto& addresses) {
+        return std::any_of(addresses.begin(), addresses.end(), [&](PAddr address) {
+            return OffsetInto(output, bytes, address).has_value();
+        });
+    };
+    // The draws since the last copy to the same screen (either eye's) are in this picture. A copy
+    // to somewhere else may be one the game shows later: it counts as missing what is missing so
+    // far, and so does the next copy to a screen.
+    u32 missing = 0;
+    bool to_screen = true;
+    if (written(top_screen_addresses) || written(top_right_addresses)) {
+        missing = std::exchange(missing_draws[0], 0u);
+    } else if (written(bottom_screen_addresses)) {
+        missing = std::exchange(missing_draws[1], 0u);
+    } else {
+        missing = std::max(missing_draws[0], missing_draws[1]);
+        to_screen = false;
+    }
+    CopiedPicture* slot = nullptr;
+    for (auto& picture : copied_pictures) {
+        if (Overlaps(picture.output, picture.bytes, output, bytes)) {
+            picture = {}; // Written over
+        }
+        if (slot == nullptr || picture.number < slot->number) {
+            slot = &picture;
+        }
+    }
+    if (to_screen || missing > 0) {
+        *slot = {output, bytes, ++copied_count, missing};
+    }
+}
+
+void RasterizerMetal::ForgetMissingDraws(u64 number) {
+    for (auto& picture : copied_pictures) {
+        if (picture.number == number) {
+            picture.missing = 0;
+        }
+    }
+}
+
+RasterizerMetal::ShownPicture RasterizerMetal::FindShownPicture(PAddr framebuffer) const {
+    const CopiedPicture* found = nullptr;
+    u32 nearest = std::numeric_limits<u32>::max();
+    for (const auto& picture : copied_pictures) {
+        const auto offset = OffsetInto(picture.output, picture.bytes, framebuffer);
+        if (offset && *offset < nearest) {
+            nearest = *offset;
+            found = &picture;
+        }
+    }
+    return found != nullptr ? ShownPicture{found->number, found->missing} : ShownPicture{};
+}
+
 bool RasterizerMetal::SnapshotsWanted() const {
     return (GetQualityOptions().frame_generation_depth && FrameGenerationDepthInUse()) ||
            GetQualityOptions().game_motion;
@@ -3195,6 +3274,7 @@ void RasterizerMetal::FindScreenDepth(ScreenInfo& screen_info, PAddr framebuffer
 }
 
 bool RasterizerMetal::AccelerateDisplayTransfer(const Pica::DisplayTransferConfig& config) {
+    NoteCopiedPicture(config);
     SnapshotDepth(config);
     const bool accelerated = res_cache.AccelerateDisplayTransfer(config);
     // The first transfers show whether the game's display transfers run on the GPU at all.

@@ -934,7 +934,14 @@ private:
     u32 ahead_frames{};
     u32 ahead_slow_frames{};
     u32 ahead_slow_seconds{};
-    u32 held_frames{};
+    // Pictures with draws left out, kept back (HoldPicture).
+    bool HoldPicture();
+    u32 held_pictures{};               ///< In a row
+    u32 held_refreshes{};              ///< In a row
+    std::array<u64, 2> held_picture{}; ///< The one kept back: the top and the bottom screen's
+    bool held_update{};                ///< It is still to be shown (game_frames_updated)
+    std::array<u32, 3> held_log{};     ///< Kept back, draws missing, shown with draws missing
+    std::chrono::steady_clock::time_point held_logged{};
 
     // Frame generation (see FrameGeneratorHooks). A frame of the game is drawn at full size into
     // a color picture, which is what is shown as the real frame. A smaller copy of the screens'
@@ -6373,6 +6380,73 @@ void RendererMetal::AdaptFramesAhead() {
     ahead_slow_frames = 0;
 }
 
+bool RendererMetal::HoldPicture() {
+    // Three pictures, or six refreshes (100 ms), are the most that is kept back in a row.
+    constexpr u32 MAX_PICTURES = 3;
+    constexpr u32 MAX_REFRESHES = 6;
+    const u32 left_out = Stats().frame_skipped.exchange(0, std::memory_order_relaxed);
+    if (!GetQualityOptions().hold_frames_for_shaders) {
+        return false;
+    }
+    const auto& config = pica.regs.framebuffer_config;
+    std::array<u64, 2> picture{};
+    u32 missing = 0;
+    bool known = false;
+    for (u32 i = 0; i < picture.size(); i++) {
+        const auto shown = rasterizer.FindShownPicture(
+            config[i].active_fb == 0 ? config[i].address_left1 : config[i].address_left2);
+        known |= i == 0 && shown.number != 0;
+        if (shown.missing > 0) {
+            picture[i] = shown.number;
+            missing += shown.missing;
+        }
+    }
+    if (!known) {
+        // The game does not copy its pictures to the screen with display transfers: by the refresh
+        // they were drawn in.
+        missing = left_out;
+        picture = {left_out > 0 ? fg_swaps : 0, 0};
+    }
+    // By the picture that is on the screens now, not by the refresh its draws were left out in:
+    // that is the one before it in most games. The picture with parts missing was then shown at the
+    // next refresh all the same, and at 30 FPS, where no new one comes at that refresh, always
+    // (Majora's Mask 3D: a frame with parts of something else in it).
+    bool hold = missing > 0;
+    if (hold) {
+        const bool another =
+            picture[0] != 0 ? picture[0] != held_picture[0] : picture[1] != held_picture[1];
+        if (held_refreshes >= MAX_REFRESHES || (another && held_pictures >= MAX_PICTURES)) {
+            for (const u64 number : picture) {
+                rasterizer.ForgetMissingDraws(number);
+            }
+            held_log[2]++;
+            hold = false;
+        } else {
+            held_picture = picture;
+            held_refreshes++;
+            if (another) {
+                held_pictures++;
+                held_log[0]++;
+                held_log[1] += missing;
+            }
+        }
+    }
+    if (!hold) {
+        held_pictures = held_refreshes = 0;
+        held_picture = {};
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (held_log[0] + held_log[2] > 0 && !hold && now - held_logged >= std::chrono::seconds{1}) {
+        held_logged = now;
+        LOG_INFO(Render,
+                 "Hold Frame While Shaders Build: {} pictures were not shown because {} of their "
+                 "draws were left out, {} were shown all the same (kept back for long enough)",
+                 held_log[0], held_log[1], held_log[2]);
+        held_log = {};
+    }
+    return hold;
+}
+
 void RendererMetal::SwapBuffers() {
     MICROPROFILE_SCOPE(Metal_RenderFrame);
     system.perf_stats->StartSwap();
@@ -6421,15 +6495,17 @@ void RendererMetal::SwapBuffers() {
     fg_swaps++;
     NoteFrameRhythm();
 
-    // A frame with a draw that was skipped (shader still being built) would show up with parts
-    // missing for a moment: keep the previous frame instead.
-    bool hold_frame = false;
-    if (Stats().frame_skipped.exchange(0, std::memory_order_relaxed) > 0 &&
-        GetQualityOptions().hold_frames_for_shaders && held_frames < 3) {
-        hold_frame = true;
-        ++held_frames;
-    } else {
-        held_frames = 0;
+    // A picture with a draw that was skipped (shader still being built) would show up with parts
+    // missing for a moment: keep the previous one instead.
+    if (std::exchange(held_update, false)) {
+        Core::PerfStats::game_frames_updated = true; // Kept back at the refresh before
+    }
+    const bool hold_frame = HoldPicture();
+    if (hold_frame) {
+        held_update = std::exchange(Core::PerfStats::game_frames_updated, false);
+        // The game's motion goes from the picture kept back to the next one, not from the one on
+        // screen: no frame is made between those two.
+        fg_prev = -1;
     }
 
     // The frame cap and Steady 30 FPS show new frames of the game only (a repeated one would take
