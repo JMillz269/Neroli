@@ -136,6 +136,8 @@ public:
     void ProcessCmdList(PAddr list, u32 size, bool ignore_list);
 
 private:
+    void ClearShaderState();
+
     void InitializeRegs();
 
     void HandleSpecialRegBatch(u32 id, const u32* values, u32 count);

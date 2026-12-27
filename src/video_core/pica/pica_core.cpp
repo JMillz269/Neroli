@@ -2,6 +2,8 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <cstring>
+#include <type_traits>
 #include "common/arch.h"
 #include "common/archives.h"
 #include "common/microprofile.h"
@@ -71,6 +73,7 @@ PicaCore::PicaCore(Memory::MemorySystem& memory_, std::shared_ptr<DebugContext> 
     : memory{memory_}, debug_context{std::move(debug_context_)},
       geometry_pipeline{regs.internal, gs_unit, gs_setup},
       shader_engine{CreateEngine(Settings::values.use_shader_jit.GetValue())} {
+    ClearShaderState();
     InitializeRegs();
     dirty_regs.SetAllDirty();
 
@@ -90,6 +93,34 @@ PicaCore::PicaCore(Memory::MemorySystem& memory_, std::shared_ptr<DebugContext> 
 }
 
 PicaCore::~PicaCore() = default;
+
+void PicaCore::ClearShaderState() {
+    // These have no initial values of their own, so they started with whatever the memory held:
+    // zeros for the first game after the app starts, anything for a later one, such as the shader
+    // constants of the game before. A shader that reads a constant its game never sets then drew
+    // something else than in the first game.
+    u32 left_over = 0;
+    const auto clear = [&left_over](auto& state) {
+        static_assert(std::is_trivially_copyable_v<std::remove_reference_t<decltype(state)>>);
+        const volatile u8* const bytes = reinterpret_cast<const volatile u8*>(&state);
+        for (std::size_t i = 0; i < sizeof(state); i++) {
+            left_over += bytes[i] != 0;
+        }
+        std::memset(static_cast<void*>(&state), 0, sizeof(state));
+    };
+    clear(vs_setup.uniforms);
+    clear(gs_setup.uniforms);
+    clear(gs_unit.emitter.buffer);
+    gs_unit.emitter.output_mask = 0;
+    gs_unit.emitter.emit_state.raw = 0;
+    if (left_over != 0) {
+        LOG_INFO(
+            HW_GPU,
+            "The memory for the shader constants of the emulated GPU had {} bytes of something "
+            "else in it, cleared",
+            left_over);
+    }
+}
 
 void PicaCore::InitializeRegs() {
     // Values initialized by GSP
