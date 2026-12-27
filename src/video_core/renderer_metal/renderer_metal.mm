@@ -54,6 +54,13 @@ MICROPROFILE_DEFINE(Metal_RenderFrame, "Metal", "Render Frame", MP_RGB(128, 128,
 
 namespace Metal {
 
+/// How to call a "new..." method through objc_msgSend: it returns an object that is already
+/// retained for the caller, which ARC knows from the method's name but not from a function
+/// pointer. Without the attribute it retained the object once more and nothing let go of that:
+/// every MetalFX scaler and interpolator stayed in memory with its textures after its game.
+typedef id (*NewWithDevice)(id, SEL, id) __attribute__((ns_returns_retained));
+typedef id (*NewWithDeviceAndCompiler)(id, SEL, id, id) __attribute__((ns_returns_retained));
+
 /// The screens of a frame as DrawScreens draws them, written down (AzaharScreenRecorder) instead
 /// of drawn: the display link draws them straight into the display's texture when the frame is due
 /// (RendererMetal::RenderDisplaySynced). Every draw is a quad with everything it needs.
@@ -1792,7 +1799,7 @@ bool RendererMetal::EnsureUpscaleSlot(UpscaleSlot& slot, const UpscaleJob& job, 
                                    [MTLFXSpatialScalerDescriptor class], supports, device);
         id compiler = metal4 && supports4 ? scheduler.Metal4Compiler() : nil;
         if (compiler != nil && [desc respondsToSelector:make4]) {
-            scaler4 = ((id(*)(id, SEL, id, id))objc_msgSend)(desc, make4, device, compiler);
+            scaler4 = ((NewWithDeviceAndCompiler)objc_msgSend)(desc, make4, device, compiler);
         }
         if (metal4 && scaler4 == nil) {
             LOG_WARNING(Render, "MetalFX refused to scale {}x{} to {}x{} on Metal 4, drawing it "
@@ -3129,7 +3136,7 @@ id NewFX(id descriptor, NSString* selector, id<MTLDevice> device) {
     if (![descriptor respondsToSelector:sel]) {
         return nil;
     }
-    return ((id(*)(id, SEL, id))objc_msgSend)(descriptor, sel, device);
+    return ((NewWithDevice)objc_msgSend)(descriptor, sel, device);
 }
 
 /// A MetalFX Metal 4 effect: `selector` is the classic one ("new...WithDevice:"), with
@@ -3139,7 +3146,7 @@ id NewFX4(id descriptor, NSString* selector, id<MTLDevice> device, id compiler) 
     if (compiler == nil || ![descriptor respondsToSelector:sel]) {
         return nil;
     }
-    return ((id(*)(id, SEL, id, id))objc_msgSend)(descriptor, sel, device, compiler);
+    return ((NewWithDeviceAndCompiler)objc_msgSend)(descriptor, sel, device, compiler);
 }
 
 NSNumber* PixelFormatNumber(MTLPixelFormat format) {
