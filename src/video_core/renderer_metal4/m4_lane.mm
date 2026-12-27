@@ -1173,7 +1173,14 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
 
 namespace Metal4 {
 
+static std::atomic<int> g_lanes{0};
+
+int Lane::Count() {
+    return g_lanes.load(std::memory_order_relaxed);
+}
+
 Lane::Lane(id<MTLDevice> device) : impl{std::make_unique<Impl>()} {
+    g_lanes.fetch_add(1, std::memory_order_relaxed);
     impl->device = device;
     impl->queue = [device newMTL4CommandQueue];
     impl->done_event = [device newSharedEvent];
@@ -1226,6 +1233,7 @@ Lane::~Lane() {
         impl->current = nullptr;
     }
     WaitIdle();
+    g_lanes.fetch_sub(1, std::memory_order_relaxed);
 }
 
 bool Lane::CanRender(MTLRenderPassDescriptor* descriptor) {

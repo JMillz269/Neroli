@@ -20,8 +20,17 @@ final class EmulatorLayerView: UIView {
 
     private weak var activeTouch: UITouch?
 
+    /// How many game views there are, for the log: an old one that stays keeps its pictures in
+    /// memory, and could cover the new one.
+    /// Only touched on the main thread, where views are made and go away.
+    nonisolated(unsafe) private static var count = 0
+
     override init(frame: CGRect) {
         super.init(frame: frame)
+        Self.count += 1
+        if Self.count > 1 {
+            AZEmulator.log("Game view: \(Self.count - 1) of an earlier game still there")
+        }
         isMultipleTouchEnabled = true
         backgroundColor = .black
         metalLayer.isOpaque = true
@@ -29,6 +38,10 @@ final class EmulatorLayerView: UIView {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        Self.count -= 1
     }
 
     private var pixelScale: CGFloat {

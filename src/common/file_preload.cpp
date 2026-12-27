@@ -39,10 +39,18 @@ void Add(std::shared_ptr<const Image> image) {
     g_any.store(true, std::memory_order_relaxed);
 }
 
-void Clear() {
+u64 Clear() {
     std::scoped_lock lock{g_mutex};
+    std::vector<std::weak_ptr<const Image>> held(g_images.begin(), g_images.end());
     g_images.clear();
     g_any.store(false, std::memory_order_relaxed);
+    u64 still_used = 0;
+    for (const auto& weak : held) {
+        if (const auto image = weak.lock()) {
+            still_used += image->size;
+        }
+    }
+    return still_used;
 }
 
 bool Any() {

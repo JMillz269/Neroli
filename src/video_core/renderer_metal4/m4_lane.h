@@ -42,6 +42,9 @@ public:
     Lane(const Lane&) = delete;
     Lane& operator=(const Lane&) = delete;
 
+    /// How many lanes there are: none before a game starts.
+    static int Count();
+
     /// Whether the lane can record this pass: not when an attachment is a drawable (the
     /// presentation stays classic).
     static bool CanRender(MTLRenderPassDescriptor* descriptor);

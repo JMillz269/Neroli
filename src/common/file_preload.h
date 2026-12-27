@@ -36,8 +36,9 @@ struct Image {
 /// Adds an image, replacing one for the same file.
 void Add(std::shared_ptr<const Image> image);
 
-/// Removes every image (the game ended), the memory is released once no file uses it.
-void Clear();
+/// Removes every image (the game ended). The memory is released once no file uses it: returns the
+/// bytes of the images that some file still has.
+u64 Clear();
 
 /// Whether any image is held, a cheap check before a lookup.
 bool Any();

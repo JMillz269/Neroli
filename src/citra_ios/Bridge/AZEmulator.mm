@@ -112,6 +112,13 @@ NSString* DescribeResult(Core::System::ResultStatus result, const std::string& d
         stringWithFormat:@"Emulation failed with error %u.", static_cast<unsigned>(result)];
 }
 
+/// What the app may still use before iOS ends it, and what Metal has allocated for it, for the log.
+std::string MemoryNow() {
+    static id<MTLDevice> const device = MTLCreateSystemDefaultDevice();
+    return fmt::format("{} MiB of memory left, Metal has {} MiB", os_proc_available_memory() >> 20,
+                       static_cast<u64>(device.currentAllocatedSize) >> 20);
+}
+
 /// Paths that make the core stream a title from a real console running the Artic server.
 bool IsArticPath(const std::string& path) {
     return path.starts_with("articbase://") || path.starts_with("articinio://") ||
@@ -1468,6 +1475,8 @@ private:
     Core::System& system = Core::System::GetInstance();
 
     FileUtil::Preload::Clear();
+    // Compare with the first game after the app started: what an earlier game left behind.
+    LOG_INFO(Frontend, "Before the game: {}", MemoryNow());
     if (_preloadGame && !IsArticPath(filepath)) {
         _preloadProgress = 0.0;
         const std::string problem =
@@ -1835,9 +1844,19 @@ private:
     [[AZMultiplayer shared] leave];
     // Saves a recording that is still going.
     Core::System::GetInstance().Movie().Shutdown();
-    Core::System::GetInstance().Shutdown();
+    const auto start = std::chrono::steady_clock::now();
+    const std::string before = MemoryNow();
+    @autoreleasepool {
+        Core::System::GetInstance().Shutdown();
+    }
     // The game's files are closed: the memory of a preloaded game is released now.
-    FileUtil::Preload::Clear();
+    if (const u64 still_used = FileUtil::Preload::Clear(); still_used != 0) {
+        LOG_ERROR(Frontend, "{} MiB of preloaded game are still in memory: some file is still open",
+                  still_used >> 20);
+    }
+    LOG_INFO(Frontend, "Closed the game in {:.2f} s: {} (while it ran: {})",
+             std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(),
+             MemoryNow(), before);
     _speed = 0.0;
     _fps = 0.0;
     _displayFps = 0.0;

@@ -637,6 +637,9 @@ void SetPacingBuffer(int milliseconds) {
 
 Scheduler::Scheduler(const Instance& instance) : queue{instance.GetCommandQueue()} {
     if (Metal4::LaneRequested()) {
+        if (const int left = Metal4::Lane::Count(); left != 0) {
+            LOG_WARNING(Render, "Metal 4: {} queue(s) of an earlier game are still there", left);
+        }
         m4_lane = std::make_unique<Metal4::Lane>(queue.device);
         LOG_INFO(Render, "Metal 4: the renderer records on a Metal 4 queue (passes, copies, "
                          "MetalFX, presentation)");
