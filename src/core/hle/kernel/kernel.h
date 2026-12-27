@@ -180,6 +180,15 @@ public:
                           u32 num_cores, u64 override_init_time = 0);
     ~KernelSystem();
 
+    /**
+     * For the end of a game, before its services and the kernel go away: lets go of the service
+     * requests that threads are asleep in. A sleeping thread holds its request and the request
+     * holds the thread, and often the process and the file it reads from, so none of them would
+     * ever be freed: the console's memory and a game preloaded into memory stayed behind.
+     * @returns how many requests had to be left as they are because they are still being worked on.
+     */
+    std::size_t ReleaseSleepingRequests();
+
     using PortPair = std::pair<std::shared_ptr<ServerPort>, std::shared_ptr<ClientPort>>;
     using SessionPair = std::pair<std::shared_ptr<ServerSession>, std::shared_ptr<ClientSession>>;
 

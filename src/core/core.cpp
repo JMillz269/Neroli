@@ -831,6 +831,16 @@ void System::Shutdown(bool is_deserializing) {
     // Shutdown emulation session
     is_powered_on = false;
 
+    // Before anything these requests use goes away.
+    std::weak_ptr<Kernel::Process> game_process;
+    if (kernel) {
+        game_process = kernel->GetCurrentProcess();
+        if (const std::size_t left = kernel->ReleaseSleepingRequests(); left != 0) {
+            LOG_WARNING(Core, "{} service requests were still being worked on when the game ended",
+                        left);
+        }
+    }
+
     gpu.reset();
     if (!is_deserializing) {
         lle_modules.clear();
@@ -845,6 +855,9 @@ void System::Shutdown(bool is_deserializing) {
     service_manager.reset();
     dsp_core.reset();
     kernel.reset();
+    if (!game_process.expired()) {
+        LOG_ERROR(Core, "The game that ended is still in memory: something holds its process");
+    }
     cpu_cores.clear();
     exclusive_monitor.reset();
     timing.reset();

@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <memory>
 #include <span>
 #include <string>
@@ -74,6 +75,15 @@ public:
                         std::shared_ptr<WaitObject> object) = 0;
 
     virtual bool SupportsSerialization() {
+        return true;
+    }
+
+    /**
+     * Waits until `deadline` for work of this callback on another thread, which uses what the
+     * callback holds.
+     * @returns false when that work is still going on then: the callback has to stay.
+     */
+    virtual bool FinishWork(std::chrono::steady_clock::time_point deadline) {
         return true;
     }
 

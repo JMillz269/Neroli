@@ -2,6 +2,7 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <chrono>
 #include <boost/serialization/shared_ptr.hpp>
 #include <boost/serialization/unordered_map.hpp>
 #include <boost/serialization/vector.hpp>
@@ -44,6 +45,31 @@ KernelSystem::KernelSystem(Memory::MemorySystem& memory, Core::Timing& timing,
     stored_processes.assign(num_cores, nullptr);
 
     next_thread_id = 1;
+}
+
+std::size_t KernelSystem::ReleaseSleepingRequests() {
+    // The work of a request on another thread (a file being opened, a socket) uses the request, so
+    // that has to be over first. It is, within milliseconds, except for a call that waits for
+    // something that may never come, such as a socket without data: such a request stays.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    std::size_t still_working = 0;
+    for (const auto& manager : thread_managers) {
+        // A copy: letting go of a request can close sessions, which wakes up threads.
+        const auto threads = manager->thread_list;
+        for (const auto& thread : threads) {
+            if (thread->wakeup_callback == nullptr) {
+                continue;
+            }
+            if (!thread->wakeup_callback->FinishWork(deadline)) {
+                still_working++;
+                continue;
+            }
+            // Out of the thread first: what it holds may hold the thread.
+            const auto callback = std::move(thread->wakeup_callback);
+            thread->wakeup_callback = nullptr;
+        }
+    }
+    return still_working;
 }
 
 /// Shutdown the kernel

@@ -236,6 +236,10 @@ public:
         virtual bool SupportsSerialization() {
             return true;
         }
+        /// See Kernel::WakeupCallback::FinishWork.
+        virtual bool FinishWork(std::chrono::steady_clock::time_point deadline) {
+            return true;
+        }
 
     private:
         template <class Archive>
@@ -276,6 +280,10 @@ private:
 
         bool SupportsSerialization() override {
             return false;
+        }
+
+        bool FinishWork(std::chrono::steady_clock::time_point deadline) override {
+            return !future.valid() || future.wait_until(deadline) == std::future_status::ready;
         }
 
     private:
