@@ -752,7 +752,7 @@ struct GraphicsSettingsView: View {
                 InfoHeader("Shaders") {
                     HelpList([
                         HelpItem("Async Shader Compilation", "Builds new shaders in the background instead of pausing the game; an object may be missing for a moment instead."),
-                        HelpItem("Hold Frame While Shaders Build", "Keeps showing the previous frame (up to three in a row) while a shader of a screen-sized picture is still building, so nothing flickers; the picture repeats for a moment instead."),
+                        HelpItem("Hold Frame While Shaders Build", "Keeps showing the previous frame (for at most 50 ms) while a shader of a screen-sized picture is still building, so objects that are missing for a moment flicker less. Shaders that take longer than that do not hold the picture up."),
                         HelpItem("Wait for Shaders", "Lets a draw wait a few milliseconds for its shader first (at most four times that per frame), which avoids most missing objects for a tiny hitch."),
                         HelpItem("Disk Shader Cache", "Remembers the shaders of each game and builds them while it boots, so they don't need to be built again during play."),
                         HelpItem("Clear Shader Cache", "Deletes the shader caches (and the code warm-up lists) of all games; they are built up again as you play."),

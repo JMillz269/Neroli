@@ -1055,8 +1055,11 @@ private:
     u32 ahead_slow_seconds{};
     // Pictures with draws left out, kept back (HoldPicture).
     bool HoldPicture();
-    u32 held_pictures{};               ///< In a row
     u32 held_refreshes{};              ///< In a row
+    u32 held_start{};                  ///< Of them, before the one kept back now
+    u32 held_length{};                 ///< How long the one kept back before it lasted
+    u32 hold_again{};                  ///< Not before this refresh (fg_swaps)
+    u32 hold_failed{};                 ///< How often it was not enough lately
     std::array<u64, 2> held_picture{}; ///< The one kept back: the top and the bottom screen's
     bool held_update{};                ///< It is still to be shown (game_frames_updated)
     std::array<u32, 3> held_log{};     ///< Kept back, draws missing, shown with draws missing
@@ -6560,9 +6563,14 @@ void RendererMetal::AdaptFramesAhead() {
 }
 
 bool RendererMetal::HoldPicture() {
-    // Three pictures, or six refreshes (100 ms), are the most that is kept back in a row.
-    constexpr u32 MAX_PICTURES = 3;
-    constexpr u32 MAX_REFRESHES = 6;
+    // Three refreshes (50 ms) are the most: three pictures at 60 FPS, one at 30 FPS. The frames
+    // that wait for the display cover about that much, a longer hold is a stutter. A shader takes
+    // 30 to over 100 ms: with up to 100 ms, a new place in Majora's Mask 3D stood still again and
+    // again, and most of the pictures shown after it missed the same draws.
+    constexpr u32 MAX_REFRESHES = 3;
+    // When it was not enough, the shaders of this game take longer than that and the hold is only a
+    // stutter: none for 4 s, twice as long each time it happens again, up to 64 s.
+    constexpr u32 PAUSE = 240;
     const u32 left_out = Stats().frame_skipped.exchange(0, std::memory_order_relaxed);
     if (!GetQualityOptions().hold_frames_for_shaders) {
         return false;
@@ -6594,7 +6602,17 @@ bool RendererMetal::HoldPicture() {
     if (hold) {
         const bool another =
             picture[0] != 0 ? picture[0] != held_picture[0] : picture[1] != held_picture[1];
-        if (held_refreshes >= MAX_REFRESHES || (another && held_pictures >= MAX_PICTURES)) {
+        if (another) {
+            held_length = held_refreshes - held_start; // How long the one before it lasted
+            held_start = held_refreshes;
+        }
+        const bool too_long = held_refreshes >= MAX_REFRESHES ||
+                              (another && held_refreshes + held_length > MAX_REFRESHES);
+        if (too_long || fg_swaps < hold_again) {
+            if (too_long) {
+                hold_again = fg_swaps + (PAUSE << hold_failed);
+                hold_failed = std::min(hold_failed + 1, 4u);
+            }
             for (const u64 number : picture) {
                 rasterizer.ForgetMissingDraws(number);
             }
@@ -6604,14 +6622,16 @@ bool RendererMetal::HoldPicture() {
             held_picture = picture;
             held_refreshes++;
             if (another) {
-                held_pictures++;
                 held_log[0]++;
                 held_log[1] += missing;
             }
         }
     }
     if (!hold) {
-        held_pictures = held_refreshes = 0;
+        if (held_refreshes > 0 && missing == 0 && hold_failed > 0) {
+            hold_failed--; // It was enough: what is shown now has all its parts
+        }
+        held_refreshes = held_start = 0;
         held_picture = {};
     }
     const auto now = std::chrono::steady_clock::now();
@@ -6619,7 +6639,7 @@ bool RendererMetal::HoldPicture() {
         held_logged = now;
         LOG_INFO(Render,
                  "Hold Frame While Shaders Build: {} pictures were not shown because {} of their "
-                 "draws were left out, {} were shown all the same (kept back for long enough)",
+                 "draws were left out, {} were shown all the same",
                  held_log[0], held_log[1], held_log[2]);
         held_log = {};
     }
