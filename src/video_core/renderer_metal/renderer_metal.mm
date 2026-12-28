@@ -135,6 +135,7 @@ struct SmallFrames {
     FrameWatch watch; ///< With the mutex held, like the rest
     u64 looked_at = 0;
     u32 logged = 0;
+    u32 veils = 0;
     std::atomic<bool> enough{false}; ///< So many logged that no more are drawn
 
     /// One is finished. The GPU finishes them in order, and so do the callbacks but for a rare
@@ -156,7 +157,22 @@ struct SmallFrames {
             for (std::size_t i = 0; i < bytes.size(); i++) {
                 picture.rgb[i] = {bytes[i][2], bytes[i][1], bytes[i][0]}; // Stored as BGRA
             }
-            if (const auto stray = watch.Add(picture)) {
+            const auto stray = watch.Add(picture);
+            // An effect of the game that comes and goes, not a picture from elsewhere.
+            auto veil = stray ? FrameWatch::FindVeil(stray->before, stray->stray) : std::nullopt;
+            if (stray && !veil) {
+                veil = FrameWatch::FindVeil(stray->stray, stray->before);
+            }
+            if (veil) {
+                if (veils++ < 40) {
+                    LOG_INFO(Render,
+                             "The game flashed: {:.0f} ms ago {:.0f}% of one color (RGB {:.0f}, "
+                             "{:.0f}, {:.0f}) over the same picture for {} frames or in between",
+                             (CACurrentMediaTime() - stray->stray.shown) * 1000.0,
+                             veil->amount * 100.0, veil->color[0], veil->color[1], veil->color[2],
+                             stray->frames);
+                }
+            } else if (stray) {
                 enough.store(++logged >= MOST_LOGGED, std::memory_order_relaxed);
                 LOG_INFO(Render,
                          "Stray picture: {:.0f} ms ago {} in a row did not belong, {} (before it "

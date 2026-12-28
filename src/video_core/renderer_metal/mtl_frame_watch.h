@@ -95,6 +95,70 @@ public:
         return static_cast<double>(count) / static_cast<double>(PIXELS);
     }
 
+    /// One color laid over the whole of a screen, the same amount everywhere.
+    struct Veil {
+        double amount = 0.0; ///< 0 to 1
+        std::array<double, 3> color{};
+    };
+
+    /// Whether `veiled` is `plain` under a veil: an effect of the game (Majora's Mask 3D: grey for
+    /// two single frames at the last hit on an enemy), and not a picture that does not belong.
+    static std::optional<Veil> FindVeil(const Picture& plain, const Picture& veiled) {
+        // What changed at all: the other screen and the border have no veil.
+        std::array<bool, PIXELS> changed{};
+        std::size_t count = 0;
+        for (std::size_t i = 0; i < PIXELS; i++) {
+            for (std::size_t c = 0; c < 3; c++) {
+                changed[i] |= std::abs(static_cast<int>(plain.rgb[i][c]) -
+                                       static_cast<int>(veiled.rgb[i][c])) > 12;
+            }
+            count += changed[i] ? 1 : 0;
+        }
+        if (count < PIXELS / 8) {
+            return std::nullopt;
+        }
+        // Each channel: veiled = keep * plain + add.
+        std::array<double, 3> keep{};
+        std::array<double, 3> add{};
+        double error = 0.0;
+        for (std::size_t c = 0; c < 3; c++) {
+            double x = 0.0, y = 0.0, xx = 0.0, xy = 0.0;
+            for (std::size_t i = 0; i < PIXELS; i++) {
+                if (changed[i]) {
+                    const double a = plain.rgb[i][c];
+                    const double b = veiled.rgb[i][c];
+                    x += a;
+                    y += b;
+                    xx += a * a;
+                    xy += a * b;
+                }
+            }
+            const double n = static_cast<double>(count);
+            const double spread = xx - x * x / n;
+            if (spread < n * 25.0) {
+                return std::nullopt; // One flat color: it fits anything
+            }
+            keep[c] = (xy - x * y / n) / spread;
+            add[c] = (y - keep[c] * x) / n;
+            for (std::size_t i = 0; i < PIXELS; i++) {
+                if (changed[i]) {
+                    const double off = keep[c] * plain.rgb[i][c] + add[c] - veiled.rgb[i][c];
+                    error += off * off / (3.0 * n);
+                }
+            }
+        }
+        const auto [least, most] = std::minmax_element(keep.begin(), keep.end());
+        if (*least < 0.2 || *most > 0.95 || *most - *least > 0.15 || error > 14.0 * 14.0) {
+            return std::nullopt;
+        }
+        Veil veil;
+        veil.amount = 1.0 - (keep[0] + keep[1] + keep[2]) / 3.0;
+        for (std::size_t c = 0; c < 3; c++) {
+            veil.color[c] = std::clamp(add[c] / (1.0 - keep[c]), 0.0, 255.0);
+        }
+        return veil;
+    }
+
     /// The picture for the log: a byte per pixel (3 bits red, 3 green, 2 blue), as base64.
     static std::string Text(const Picture& picture) {
         static constexpr char DIGITS[] =
