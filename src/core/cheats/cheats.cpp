@@ -33,7 +33,7 @@ void CheatEngine::Connect(u32 process_id) {
     system.CoreTiming().ScheduleEvent(run_interval_ticks, event);
 }
 
-std::span<const std::shared_ptr<CheatBase>> CheatEngine::GetCheats() const {
+std::vector<std::shared_ptr<CheatBase>> CheatEngine::GetCheats() const {
     std::shared_lock lock{cheats_list_mutex};
     return cheats_list;
 }

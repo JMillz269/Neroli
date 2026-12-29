@@ -555,7 +555,7 @@ void SaveStateThumbnail(const std::string& path) {
     auto pixels = std::make_shared<std::vector<u8>>(static_cast<std::size_t>(width) * height * 4);
     renderer.RequestScreenshot(
         pixels->data(),
-        [pixels, width, height, path](bool) {
+        [pixels, width, height, path](bool /* invert_y, see RequestScreenshot */) {
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
               CGColorSpaceRef color_space = CGColorSpaceCreateDeviceRGB();
               CGDataProviderRef provider =
@@ -698,6 +698,9 @@ void SaveStateThumbnail(const std::string& path) {
         }
         const u32 slot = static_cast<u32>(
             [[name substringWithRange:[match rangeAtIndex:3]] integerValue]);
+        if (slot >= Core::SaveStateSlotCount) {
+            continue; // A file put there by hand: no slot of the app, to load, share or delete
+        }
 
         const std::string state_path = StatePath(program_id, movie_id, slot);
         NSString* state = ToNSString(state_path);
@@ -744,7 +747,7 @@ void SaveStateThumbnail(const std::string& path) {
 }
 
 + (NSString*)saveStatePathForProgram:(uint64_t)programID movie:(uint64_t)movieID slot:(NSInteger)slot {
-    if (slot < 0 || slot > Core::SaveStateSlotCount) {
+    if (slot < 0 || slot >= Core::SaveStateSlotCount) {
         return nil;
     }
     const std::string path = StatePath(programID, movieID, static_cast<u32>(slot));
@@ -947,7 +950,8 @@ void SaveStateThumbnail(const std::string& path) {
     auto finished = std::make_shared<std::atomic<bool>>(false);
     renderer.RequestScreenshot(
         pixels->data(),
-        [pixels, width, height, path, completion, finished](bool) {
+        [pixels, width, height, path, completion,
+         finished](bool /* invert_y, see RequestScreenshot */) {
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
               bool saved = false;
               CGColorSpaceRef color_space = CGColorSpaceCreateDeviceRGB();

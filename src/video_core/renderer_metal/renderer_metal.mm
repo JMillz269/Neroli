@@ -6487,14 +6487,19 @@ void RendererMetal::StopPacer() {
 }
 
 void RendererMetal::RenderScreenshot() {
-    if (!settings.screenshot_requested.exchange(false)) {
+    if (!settings.screenshot_requested) {
         return;
     }
 
+    // Taken out first: from the moment the request counts as taken, the app's thread may make the
+    // next one, also while this one is still being drawn.
+    void* const bits = std::exchange(settings.screenshot_bits, nullptr);
+    const auto callback = std::exchange(settings.screenshot_complete_callback, nullptr);
     const Layout::FramebufferLayout layout{settings.screenshot_framebuffer_layout};
+    settings.screenshot_requested = false;
     const u32 width = layout.width;
     const u32 height = layout.height;
-    if (width == 0 || height == 0 || !settings.screenshot_bits) {
+    if (width == 0 || height == 0 || bits == nullptr) {
         // The callback's argument is "invert Y" for the frontends, so a failure can't be reported
         // through it: the request is dropped.
         LOG_ERROR(Render, "Dropping a screenshot request with an invalid layout or buffer");
@@ -6512,6 +6517,10 @@ void RendererMetal::RenderScreenshot() {
     id<MTLTexture> target = [device newTextureWithDescriptor:tex_desc];
     id<MTLBuffer> readback = [device newBufferWithLength:width * height * 4
                                                  options:MTLResourceStorageModeShared];
+    if (target == nil || readback == nil) {
+        LOG_ERROR(Render, "Dropping a screenshot request, no memory for {}x{}", width, height);
+        return;
+    }
 
     MTLRenderPassDescriptor* desc = [MTLRenderPassDescriptor renderPassDescriptor];
     desc.colorAttachments[0].texture = target;
@@ -6536,10 +6545,10 @@ void RendererMetal::RenderScreenshot() {
     scheduler.Finish();
 
     // QImage::Format_RGB32 and the other frontends expect BGRA byte order.
-    std::memcpy(settings.screenshot_bits, readback.contents, width * height * 4);
-    if (settings.screenshot_complete_callback) {
+    std::memcpy(bits, readback.contents, width * height * 4);
+    if (callback) {
         // The image is already top-down, it does not have to be inverted.
-        settings.screenshot_complete_callback(false);
+        callback(false);
     }
 }
 

@@ -103,7 +103,8 @@ public:
     /// Returns true if a screenshot is being processed
     [[nodiscard]] bool IsScreenshotPending() const;
 
-    /// Request a screenshot of the next frame
+    /// Request a screenshot of the next frame. The callback is given whether the picture is upside
+    /// down (invert_y), not whether it worked: when it did not, the callback is never called.
     void RequestScreenshot(void* data, std::function<void(bool)> callback,
                            const Layout::FramebufferLayout& layout);
 

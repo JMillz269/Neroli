@@ -32,8 +32,9 @@ public:
     /// Registers the cheat execution callback.
     void Connect(u32 process_id);
 
-    /// Returns a span of the currently active cheats.
-    std::span<const std::shared_ptr<CheatBase>> GetCheats() const;
+    /// Returns the cheats of the title, enabled or not. A copy of the list: it may be replaced by
+    /// another thread at any time (a title that starts loads its own).
+    std::vector<std::shared_ptr<CheatBase>> GetCheats() const;
 
     /// Adds a cheat to the cheat engine.
     void AddCheat(std::shared_ptr<CheatBase>&& cheat);

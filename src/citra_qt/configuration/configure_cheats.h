@@ -5,7 +5,7 @@
 #pragma once
 
 #include <memory>
-#include <span>
+#include <vector>
 #include <QWidget>
 #include "common/common_types.h"
 
@@ -61,7 +61,7 @@ private slots:
 private:
     std::unique_ptr<Ui::ConfigureCheats> ui;
     Cheats::CheatEngine& cheat_engine;
-    std::span<const std::shared_ptr<Cheats::CheatBase>> cheats;
+    std::vector<std::shared_ptr<Cheats::CheatBase>> cheats;
     bool edited = false, newly_created = false;
     int last_row = -1, last_col = -1;
     u64 title_id;
