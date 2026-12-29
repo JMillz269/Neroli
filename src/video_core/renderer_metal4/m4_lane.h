@@ -37,6 +37,7 @@ bool LaneRequested();
 class Lane {
 public:
     explicit Lane(id<MTLDevice> device);
+    /// Waits for the GPU. What it is not done with even then is kept until it is.
     ~Lane();
 
     Lane(const Lane&) = delete;
@@ -129,11 +130,12 @@ public:
     /// Whether the submit with this serial is done on the GPU.
     bool IsDone(u64 serial) const;
 
-    /// Waits until the submit with this serial is done on the GPU.
-    void WaitFor(u64 serial);
+    /// Waits until the submit with this serial is done on the GPU. False when it is not, because
+    /// the GPU finished nothing for 20 s: it may still use what was submitted.
+    [[nodiscard]] bool WaitFor(u64 serial);
 
-    /// Waits until everything submitted to the lane is done on the GPU.
-    void WaitIdle();
+    /// Waits until everything submitted to the lane is done on the GPU (false: see WaitFor).
+    [[nodiscard]] bool WaitIdle();
 
     struct Impl;
 

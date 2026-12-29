@@ -1827,8 +1827,15 @@ void Scheduler::Wait(u64 tick) {
         [in_flight.front().second waitUntilCompleted];
         in_flight.pop_front();
     }
+    // The last tick the GPU is done with now.
+    u64 done_tick = tick;
     while (!lane_ticks.empty() && lane_ticks.front().first <= tick) {
-        m4_lane->WaitFor(lane_ticks.front().second);
+        if (!m4_lane->WaitFor(lane_ticks.front().second)) {
+            // The GPU is stuck. The tick stays in flight: nothing takes it for done (IsFree) until
+            // it is, see PruneInFlight.
+            done_tick = lane_ticks.front().first - 1;
+            break;
+        }
         lane_ticks.pop_front();
     }
     const auto waited = std::chrono::steady_clock::now() - wait_start;
@@ -1846,7 +1853,7 @@ void Scheduler::Wait(u64 tick) {
     // Completion handlers may run slightly after waitUntilCompleted returns, make sure the known
     // tick reflects the wait.
     u64 known = gpu_tick.load(std::memory_order_relaxed);
-    while (known < tick && !gpu_tick.compare_exchange_weak(known, tick)) {
+    while (known < done_tick && !gpu_tick.compare_exchange_weak(known, done_tick)) {
     }
 }
 

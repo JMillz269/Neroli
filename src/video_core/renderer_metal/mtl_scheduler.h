@@ -356,7 +356,8 @@ public:
     /// Commits the current command buffer and waits for all GPU work to complete.
     void Finish();
 
-    /// Waits until the command buffer with the provided tick has completed.
+    /// Waits until the command buffer with the provided tick has completed. On Metal 4 it gives up
+    /// when the GPU is stuck (Metal4::Lane::WaitFor), then IsFree(tick) stays false.
     void Wait(u64 tick);
 
     /// Returns true when the command buffer with the provided tick has completed.

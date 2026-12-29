@@ -12,6 +12,7 @@
 #include <array>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -42,7 +43,14 @@ constexpr NSUInteger kUploadAlign = 256;
 /// Command buffers recorded but not done on the GPU yet. A lane command buffer may wait on the
 /// GPU for classic work that is only submitted at the end of the frame, so the lane must never
 /// wait for its own slots while recording one frame: this is far above the hand-offs of a frame.
+/// From there on it waits for the oldest, and only goes above it when that one never finishes.
 constexpr std::size_t kMaxSlots = 64;
+
+/// How long a wait for the GPU goes on without any command buffer finishing, before it is given
+/// up on. In two halves: the time the app is suspended may count, and must not use up all of it.
+constexpr u64 kStuckHalfMs = 10000;
+/// The waits after that, as long as still nothing has finished.
+constexpr u64 kStuckAgainMs = 1000;
 
 /// A resource unused for this many submits leaves the residency set (once the GPU is done with it).
 constexpr u64 kResidencyKeep = 64;
@@ -79,7 +87,8 @@ struct Lane::Impl {
         std::vector<id<MTLBuffer>> uploads;
         std::size_t upload_index = 0;
         NSUInteger upload_offset = 0;
-        /// Free once done_event reaches it (0: never submitted).
+        /// Free once done_event reaches it (0: never submitted). Never before: the GPU reads the
+        /// allocator's memory and everything retained until then.
         u64 serial = 0;
         bool frame_generation = false; ///< Lane::MarkFrameGeneration
     };
@@ -90,6 +99,8 @@ struct Lane::Impl {
     id<MTLSharedEvent> to_classic = nil;
     id<MTLSharedEvent> to_lane = nil;
     u64 done_value = 0;
+    /// What done_event was at when a wait was given up on: while it stays there the GPU is stuck.
+    std::optional<u64> stuck_at;
     u64 to_classic_value = 0;
     u64 to_lane_value = 0;
     /// The next submit waits for this value of to_lane first (0: nothing to wait for).
@@ -210,6 +221,9 @@ struct Lane::Impl {
     }
 
     Slot& Begin();
+    /// Waits until done_event reaches `serial`. False when the GPU is stuck before it: what the
+    /// command buffers up to there use may still be read and written, whenever it goes on.
+    bool WaitUntilDone(u64 serial);
     /// Runs the pending completion handlers once done_event reaches `serial`.
     void RunHandlersAt(u64 serial);
     /// A pass that waits for all earlier work and then updates effect_fence (see
@@ -224,6 +238,29 @@ struct Lane::Impl {
     MTLResourceID SamplerID(id<MTLSamplerState> sampler);
     MTLGPUAddress Upload(const void* bytes, NSUInteger length);
 };
+
+bool Lane::Impl::WaitUntilDone(u64 serial) {
+    u64 reached = done_event.signaledValue;
+    if (reached >= serial) {
+        return true;
+    }
+    if (stuck_at == reached) {
+        return [done_event waitUntilSignaledValue:serial timeoutMS:kStuckAgainMs];
+    }
+    for (int without_progress = 0; without_progress < 2;) {
+        if ([done_event waitUntilSignaledValue:serial timeoutMS:kStuckHalfMs]) {
+            return true;
+        }
+        const u64 now = done_event.signaledValue;
+        without_progress = now == reached ? without_progress + 1 : 0;
+        reached = now;
+        LOG_ERROR(Render, "Metal 4: command buffer {} did not finish in {} s (the GPU is done up "
+                          "to {})",
+                  serial, kStuckHalfMs / 1000, reached);
+    }
+    stuck_at = reached;
+    return false;
+}
 
 Lane::Impl::Slot& Lane::Impl::Begin() {
     if (current != nullptr) {
@@ -241,11 +278,13 @@ Lane::Impl::Slot& Lane::Impl::Begin() {
         const auto oldest = std::min_element(
             slots.begin(), slots.end(),
             [](const auto& a, const auto& b) { return a->serial < b->serial; });
-        slot = oldest->get();
         LOG_WARNING(Render, "Metal 4: {} command buffers in flight, waiting for the oldest",
                     slots.size());
-        if (![done_event waitUntilSignaledValue:slot->serial timeoutMS:10000]) {
-            LOG_ERROR(Render, "Metal 4: a command buffer did not finish in 10 s");
+        if (WaitUntilDone((*oldest)->serial)) {
+            slot = oldest->get();
+        } else {
+            // Still the GPU's: resetting its allocator would take the commands away under it.
+            LOG_ERROR(Render, "Metal 4: the GPU is stuck, adding a command buffer");
         }
     }
     if (slot == nullptr) {
@@ -1232,8 +1271,24 @@ Lane::~Lane() {
         [impl->current->command_buffer endCommandBuffer];
         impl->current = nullptr;
     }
-    WaitIdle();
-    g_lanes.fetch_sub(1, std::memory_order_relaxed);
+    if (WaitIdle()) {
+        g_lanes.fetch_sub(1, std::memory_order_relaxed);
+        return;
+    }
+    // The GPU may still go on with it, and Metal 4 keeps nothing alive by itself: the queue, the
+    // commands and all they use stay until it is done, for good if it never is.
+    LOG_ERROR(Render, "Metal 4: the GPU is not done with a closed queue, keeping what it uses");
+    const std::shared_ptr<Impl> rest{std::move(impl)};
+    [rest->done_event notifyListener:rest->listener
+                             atValue:rest->done_value
+                               block:^(id<MTLSharedEvent>, uint64_t) {
+                                 // The block holds on to all of it (`rest`) until it has run.
+                                 const std::size_t count = rest->slots.size();
+                                 LOG_INFO(Render, "Metal 4: the GPU is done with a closed queue "
+                                                  "after all ({} command buffers)",
+                                          count);
+                                 g_lanes.fetch_sub(1, std::memory_order_relaxed);
+                               }];
 }
 
 bool Lane::CanRender(MTLRenderPassDescriptor* descriptor) {
@@ -1663,17 +1718,12 @@ bool Lane::IsDone(u64 serial) const {
     return impl->done_event.signaledValue >= serial;
 }
 
-void Lane::WaitFor(u64 serial) {
-    if (serial != 0 && ![impl->done_event waitUntilSignaledValue:serial timeoutMS:10000]) {
-        LOG_ERROR(Render, "Metal 4: command buffer {} did not finish in 10 s", serial);
-    }
+bool Lane::WaitFor(u64 serial) {
+    return impl->WaitUntilDone(serial);
 }
 
-void Lane::WaitIdle() {
-    if (impl->done_value != 0 &&
-        ![impl->done_event waitUntilSignaledValue:impl->done_value timeoutMS:10000]) {
-        LOG_ERROR(Render, "Metal 4: the lane did not finish in 10 s");
-    }
+bool Lane::WaitIdle() {
+    return impl->WaitUntilDone(impl->done_value);
 }
 
 } // namespace Metal4
