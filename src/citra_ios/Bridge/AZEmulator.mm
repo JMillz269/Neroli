@@ -641,6 +641,8 @@ private:
     std::unique_ptr<EmuWindow_iOS> _secondaryWindow;
     CAMetalLayer* _secondaryLayer;
     CGSize _secondarySize;
+    // What a configuration sets besides Settings::values (see useConfiguration). Like those,
+    // they belong to the emulation thread while a game runs.
     bool _externalDisplayEnabled;
     Settings::LayoutOption _userLayoutOption;
     bool _userSwapScreens;
@@ -652,6 +654,8 @@ private:
     BOOL _preloadGameCompressed;
     /// CPU JIT was asked for but JIT is not enabled: the game runs with the interpreter.
     BOOL _jitFallback;
+    BOOL _gameHacksEnabled;
+    NSDictionary<NSString*, NSNumber*>* _gameHackOverrides;
     // Fractions of the custom layouts, see AZConfiguration (guarded by _surfaceMutex).
     std::array<float, 8> _customLandscape;
     std::array<float, 8> _customPortrait;
@@ -661,12 +665,18 @@ private:
     CGSize _drawableSize;
     BOOL _portrait;
     std::atomic<bool> _surfaceDirty;
-    // Settings changed while a game runs, applied to the core on the emulation thread.
-    std::atomic<bool> _settingsDirty;
+
+    /// The last configuration set while a game runs, until the emulation thread takes it (guarded
+    /// by _configurationMutex, as is the change to AZEmulationStateStopped).
+    std::mutex _configurationMutex;
+    AZConfiguration* _pendingConfiguration;
+    BOOL _pendingJITAvailable;
+    std::atomic<bool> _configurationPending;
+    /// Fast forward as the app wants it, and as the emulation thread last set it.
+    std::atomic<bool> _fastForward;
+    bool _fastForwardInUse;
 
     NSString* _userDirectory;
-    BOOL _gameHacksEnabled;
-    NSDictionary<NSString*, NSNumber*>* _gameHackOverrides;
 }
 
 + (void)logMessage:(NSString*)message {
@@ -767,7 +777,8 @@ private:
         _drawsPerFrame = 0.0;
         _paceJitterMs = 0.0;
         _surfaceDirty = false;
-        _settingsDirty = false;
+        _configurationPending = false;
+        _fastForward = false;
         _drawableSize = CGSizeZero;
         _userDirectory = @"";
     }
@@ -893,7 +904,88 @@ private:
 }
 
 - (void)applyConfiguration:(AZConfiguration*)configuration {
-    const bool jit = AZEmulator.isJITAvailable;
+    // Asked on the app's thread: it may set up the memory for the JIT.
+    const BOOL jit = AZEmulator.isJITAvailable;
+    {
+        // Taken at once, in the order of the calls: setCustomLayout changes them as well.
+        std::scoped_lock lock{_surfaceMutex};
+        const auto read = [](NSArray<NSNumber*>* source, std::array<float, 8>& target) {
+            if (source.count != 8) {
+                return false;
+            }
+            for (NSUInteger i = 0; i < 8; i++) {
+                target[i] = source[i].floatValue;
+            }
+            return true;
+        };
+        _hasCustomLandscape = read(configuration.customLayoutLandscape, _customLandscape);
+        _hasCustomPortrait = read(configuration.customLayoutPortrait, _customPortrait);
+    }
+    {
+        std::scoped_lock lock{_configurationMutex};
+        if (_state.load() != AZEmulationStateStopped) {
+            // The core and the renderer read the settings everywhere, without locks: changed
+            // from here, a draw could be made with some of the old and some of the new ones. The
+            // emulation thread changes them itself. Only the last configuration counts, each one
+            // holds everything.
+            _pendingConfiguration = configuration;
+            _pendingJITAvailable = jit;
+            _configurationPending = true;
+            return;
+        }
+    }
+    [self useConfiguration:configuration jitAvailable:jit];
+}
+
+/// Emulation thread: takes the configuration the app set while the game runs, if there is a new
+/// one. Called between two steps of the emulation, never while it draws. Returns whether there
+/// was one: the core has to be told then (System::ApplySettings).
+- (BOOL)usePendingConfiguration {
+    if (!_configurationPending.load()) {
+        return NO;
+    }
+    @autoreleasepool {
+        AZConfiguration* configuration;
+        BOOL jit;
+        {
+            std::scoped_lock lock{_configurationMutex};
+            configuration = _pendingConfiguration;
+            jit = _pendingJITAvailable;
+            _pendingConfiguration = nil;
+            _configurationPending = false;
+        }
+        [self useConfiguration:configuration jitAvailable:jit];
+    }
+    if (_fastForwardInUse) {
+        Settings::temporary_frame_limit = Settings::values.turbo_limit.GetValue();
+    }
+    // The layout is made from the settings (and from those of the external display).
+    _surfaceDirty = true;
+    return YES;
+}
+
+- (void)setFastForward:(BOOL)enabled {
+    _fastForward = enabled;
+}
+
+/// Emulation thread: the frame limiter reads the limit there, once per frame.
+- (void)applyFastForward {
+    const bool wanted = _fastForward.load();
+    if (wanted == _fastForwardInUse) {
+        return;
+    }
+    _fastForwardInUse = wanted;
+    if (wanted) {
+        // The limit first: 0 stands for no limit at all.
+        Settings::temporary_frame_limit = Settings::values.turbo_limit.GetValue();
+        Settings::is_temporary_frame_limit = true;
+    } else {
+        Settings::ResetTemporaryFrameLimit();
+    }
+}
+
+/// Sets everything a configuration holds. Only while no game runs, or on the emulation thread.
+- (void)useConfiguration:(AZConfiguration*)configuration jitAvailable:(BOOL)jit {
     auto& values = Settings::values;
 
     // Without a debugger attached, iOS does not allow mapping executable memory.
@@ -1118,20 +1210,6 @@ private:
         static_cast<Settings::SmallScreenPosition>(configuration.smallScreenPosition);
     values.custom_second_layer_opacity =
         static_cast<u16>(std::clamp<NSInteger>(configuration.customSecondLayerOpacity, 0, 100));
-    {
-        std::scoped_lock lock{_surfaceMutex};
-        const auto read = [](NSArray<NSNumber*>* source, std::array<float, 8>& target) {
-            if (source.count != 8) {
-                return false;
-            }
-            for (NSUInteger i = 0; i < 8; i++) {
-                target[i] = source[i].floatValue;
-            }
-            return true;
-        };
-        _hasCustomLandscape = read(configuration.customLayoutLandscape, _customLandscape);
-        _hasCustomPortrait = read(configuration.customLayoutPortrait, _customPortrait);
-    }
     values.custom_textures = configuration.customTextures;
     values.async_custom_loading = configuration.asyncCustomTextures;
     // Only while no one sees the right eye: the core skips it whatever the 3D mode is, and the
@@ -1194,15 +1272,6 @@ private:
     // Fast math in the vertex shaders assumes no NaN or infinity, which the accurate
     // multiplication needs, so it is off then.
     values.shaders_accurate_mul = configuration.accurateMultiplication && !configuration.vertexFastMath;
-
-    if (_state.load() != AZEmulationStateStopped) {
-        // ApplySettings rebuilds the input devices, the audio sink and the cameras and redoes
-        // the screen layout. It must run on the emulation thread, between frames: from this
-        // (main) thread it tore those down while the game was using them, which crashed now and
-        // then (for example when the swap screens button changed the layout).
-        _settingsDirty = true;
-        _surfaceDirty = true;
-    }
 }
 
 /// With an external display the screens go to separate windows: the external display shows the
@@ -1415,6 +1484,8 @@ private:
     _surfaceDirty = true;
     _stopRequested = false;
     _pauseRequested = false;
+    _fastForward = false;
+    _fastForwardInUse = false;
     _state = AZEmulationStateRunning;
 
     const std::string filepath{path.UTF8String};
@@ -1667,10 +1738,19 @@ private:
     power.Restart();
     bool fastmem_reported = false;
     int fastmem_log_countdown = -1; ///< Seconds to the next coverage line (fastmem on)
+    bool settings_changed = false;  ///< The core has not been told yet
     while (!_stopRequested) {
-        if (_settingsDirty.exchange(false)) {
+        if ([self usePendingConfiguration]) {
+            settings_changed = true;
+        }
+        if (std::exchange(settings_changed, false)) {
+            // Rebuilds the input devices, the audio sink and the cameras and redoes the screen
+            // layout. From the app's thread it tore those down while the game was using them,
+            // which crashed now and then (for example when the swap screens button changed the
+            // layout).
             system.ApplySettings();
         }
+        [self applyFastForward];
         [self applyPendingSurfaceChanges];
 
         if (_stateOperation && !system.IsSaveStateOperationPending()) {
@@ -1678,7 +1758,7 @@ private:
         }
         if (_pauseRequested) {
             _state = AZEmulationStatePaused;
-            const float volume = Settings::values.volume.GetValue();
+            float volume = Settings::values.volume.GetValue();
             Settings::values.volume = 0;
             for (;;) {
                 // The audio output stops while paused, so iOS's audio session can idle (the
@@ -1693,6 +1773,12 @@ private:
                 system.DSP().SetOutputPaused(false);
                 if (_stopRequested || !_pauseRequested) {
                     break;
+                }
+                // Loading a state builds the console anew, with the settings of now. Still muted.
+                if ([self usePendingConfiguration]) {
+                    settings_changed = true;
+                    volume = Settings::values.volume.GetValue();
+                    Settings::values.volume = 0;
                 }
                 // A save or load state asked for while paused: the game runs (muted) just long
                 // enough for it to be carried out, then stays paused. Doing it while the game
@@ -1738,6 +1824,7 @@ private:
             [[maybe_unused]] const auto discarded = system.GetAndResetPerfStats();
             last_stats_time = StatsClock::now();
             power.Restart();
+            continue; // What was set while paused comes before the next frame
         }
 
         const auto result = system.RunLoop();
@@ -1896,7 +1983,15 @@ private:
     _speed = 0.0;
     _fps = 0.0;
     _displayFps = 0.0;
-    _state = AZEmulationStateStopped;
+    for (;;) {
+        // One that came too late for this game. Afterwards the settings are the app's again.
+        [self usePendingConfiguration];
+        std::scoped_lock lock{_configurationMutex};
+        if (!_configurationPending) {
+            _state = AZEmulationStateStopped;
+            break;
+        }
+    }
 
     if (_stopRequested.load()) {
         return; // stop does the rest, and the next game may have its window already

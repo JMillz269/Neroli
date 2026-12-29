@@ -96,8 +96,8 @@ Settings::StereoRenderOption EmuWindow::get3DMode() const {
 
 std::tuple<unsigned, unsigned> EmuWindow::ClipToTouchScreen(
     const Layout::FramebufferLayout& framebuffer_layout, unsigned new_x, unsigned new_y) const {
-
-    Settings::StereoRenderOption render_3d_mode = get3DMode();
+    // As the picture under the finger was made, not as the settings are by now.
+    const Settings::StereoRenderOption render_3d_mode = framebuffer_layout.render_3d_mode;
 
     if (new_x >= framebuffer_layout.width / 2) {
         if (render_3d_mode == Settings::StereoRenderOption::SideBySide ||
@@ -141,7 +141,7 @@ bool EmuWindow::PressTouchScreen(const Layout::FramebufferLayout& framebuffer_la
                                  unsigned framebuffer_x, unsigned framebuffer_y) {
     if (!framebuffer_layout.IsWithinTouchscreen(framebuffer_x, framebuffer_y))
         return false;
-    Settings::StereoRenderOption render_3d_mode = get3DMode();
+    const Settings::StereoRenderOption render_3d_mode = framebuffer_layout.render_3d_mode;
 
     if (framebuffer_x >= framebuffer_layout.width / 2) {
         if (render_3d_mode == Settings::StereoRenderOption::SideBySide ||

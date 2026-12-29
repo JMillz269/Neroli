@@ -6794,7 +6794,14 @@ void RendererMetal::SwapBuffers() {
 
 } // Anonymous namespace
 
-QualityOptions g_quality_options;
+namespace {
+// The options in use. They are replaced as a whole and what was replaced is kept: the threads that
+// build shaders and the display link read them too, whenever they like.
+const QualityOptions g_quality_options_default{};
+std::mutex g_quality_options_mutex;
+std::deque<QualityOptions> g_quality_options_made;
+std::atomic<const QualityOptions*> g_quality_options{&g_quality_options_default};
+} // namespace
 
 void SetFrameGeneratorHooks(FrameGeneratorHooks hooks) {
     g_fg_hooks = std::move(hooks);
@@ -6870,13 +6877,19 @@ bool FrameGenerationDepthInUse() {
 }
 
 void SetQualityOptions(const QualityOptions& options) {
-    g_quality_options = options;
+    {
+        std::scoped_lock lock{g_quality_options_mutex};
+        if (options != *g_quality_options.load(std::memory_order_relaxed)) {
+            g_quality_options.store(&g_quality_options_made.emplace_back(options),
+                                    std::memory_order_release);
+        }
+    }
     // Frame pacing locks to the refreshes of this display (60 Hz, or 120 on a ProMotion one).
     SetPacingDisplayHz(options.display_hz >= 100 ? 120 : 60);
 }
 
 const QualityOptions& GetQualityOptions() {
-    return g_quality_options;
+    return *g_quality_options.load(std::memory_order_acquire);
 }
 
 FrameStats TakeFrameStats() {

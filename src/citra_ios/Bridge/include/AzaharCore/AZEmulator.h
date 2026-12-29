@@ -273,7 +273,9 @@ typedef NS_ENUM(NSInteger, AZCompressStatus) {
 - (void)setCustomLayout:(NSArray<NSNumber*>*)fractions
                portrait:(BOOL)portrait NS_SWIFT_NAME(setCustomLayout(_:portrait:));
 
-/// Applies a configuration. Settings that can't change while running take effect on next boot.
+/// Applies a configuration. While a game runs the emulation thread takes it between two steps of
+/// the emulation, so it must not be changed afterwards: make a new one for each call. Settings
+/// that can't change while running take effect on next boot.
 - (void)applyConfiguration:(AZConfiguration*)configuration NS_SWIFT_NAME(apply(configuration:));
 
 /// Sets the Metal layer emulation is presented to and its drawable size in pixels.

@@ -915,7 +915,7 @@ void SaveStateThumbnail(const std::string& path) {
     nfc->RemoveAmiibo();
 }
 
-// MARK: Screenshot and speed
+// MARK: Screenshot
 
 - (void)takeScreenshotToDirectory:(NSString*)directory
                        completion:(void (^)(NSString* _Nullable))completion {
@@ -984,11 +984,6 @@ void SaveStateThumbnail(const std::string& path) {
           completion(nil);
       }
     });
-}
-
-- (void)setFastForward:(BOOL)enabled {
-    Settings::is_temporary_frame_limit = enabled;
-    Settings::temporary_frame_limit = enabled ? Settings::values.turbo_limit.GetValue() : 0.0;
 }
 
 // MARK: Console profile

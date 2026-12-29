@@ -268,6 +268,8 @@ struct QualityOptions {
     int display_hz = 60;
     /// How long (microseconds) a draw waits for its shader to build before it is skipped.
     u32 shader_wait_us = 0;
+
+    bool operator==(const QualityOptions&) const = default;
 };
 void SetQualityOptions(const QualityOptions& options);
 const QualityOptions& GetQualityOptions();
