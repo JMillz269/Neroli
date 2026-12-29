@@ -1558,6 +1558,18 @@ bool Scheduler::NoteWritten(id<MTLTexture> texture, const char* reason) {
     return true;
 }
 
+void Scheduler::NoteShaderWrite(id<MTLTexture> texture) {
+    if (m4_lane != nullptr) {
+        m4_lane->NoteShaderWrite(texture);
+    }
+}
+
+void Scheduler::NoteVertexWrites() {
+    if (m4_lane != nullptr) {
+        m4_lane->NoteVertexWrites();
+    }
+}
+
 void Scheduler::SweepMsaaTextures() {
     std::erase_if(msaa_textures, [](const auto& pair) { return pair.second.owner == nil; });
 }

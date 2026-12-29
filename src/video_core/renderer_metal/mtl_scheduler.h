@@ -244,6 +244,12 @@ public:
     /// counted when the copy is refreshed, for the log.
     bool NoteWritten(id<MTLTexture> texture, const char* reason);
 
+    /// Metal 4 tracks nothing by itself and its encoders see bindings, not what a shader does with
+    /// them. To be called for every texture a fragment shader writes, and once vertex shaders have
+    /// written a buffer that those of later passes read (see Metal4::Lane).
+    void NoteShaderWrite(id<MTLTexture> texture);
+    void NoteVertexWrites();
+
     /// Drops the multisampled copies of textures that no longer exist. Once a frame.
     void SweepMsaaTextures();
 

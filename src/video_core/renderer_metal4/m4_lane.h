@@ -61,6 +61,14 @@ public:
     /// Opens a compute encoder in the lane (dispatches wait for everything before them).
     id<MTLComputeCommandEncoder> OpenComputeEncoder();
 
+    /// A fragment shader of the pass being recorded writes `texture` (bound as a texture, not as
+    /// an attachment): a later copy of it has to wait. Encoders only see that it is bound.
+    void NoteShaderWrite(id<MTLTexture> texture);
+
+    /// Vertex shaders wrote a buffer that those of later passes read: the vertex work of the next
+    /// render pass waits for the vertex work before it (otherwise only its fragment work waits).
+    void NoteVertexWrites();
+
     // Presentation on Metal 4: everything the renderer records into Scheduler::CommandBuffer()
     // goes into the lane too, through CommandBufferAdapter().
 

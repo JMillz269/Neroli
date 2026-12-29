@@ -23,7 +23,8 @@ records everything on its Metal 4 queue:
 - **Presentation:** the pass into a drawable waits for the display to be done with it
   (`waitForDrawable:`, set up by `Scheduler::UseDrawable`). After the submit the queue signals
   the drawable, and it is presented directly (`present`, `presentAtTime:` for pacing). The
-  layer's residency set goes to the queue.
+  layer's residency set goes to the queue, and leaves it when the layer is gone or no longer used
+  (a queue takes 32 at most).
 
 Every tick ends on the lane, so waits and readbacks wait on its completion event. Frame
 generation (`fx_queue`, the frame interpolator) and the display pacer still commit to classic
@@ -43,6 +44,12 @@ classic encoder calls and record them the Metal 4 way:
   conflicts with earlier work: it reads what that work wrote, or writes what it read or wrote.
   Views count as their parent texture and buffer textures as their buffer, so a missed conflict
   can't come from aliasing; an unneeded wait only costs a barrier.
+  - A barrier holds back only the stages it names. That of a render pass does not hold back copies,
+    so it must not empty `read_since` / `written_since`: a copy of what was drawn two passes ago
+    would no longer wait for it.
+  - The encoders see what is bound, not what a shader writes. A texture written by a fragment
+    shader needs `NoteShaderWrite`, a buffer written by vertex shaders for later ones
+    `NoteVertexWrites`.
 
 A call the adapters do not implement is logged as `Metal 4: the render pass adapter has no <selector>`
 before the app stops. Add that call to the adapter.

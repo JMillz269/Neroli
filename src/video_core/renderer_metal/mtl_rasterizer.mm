@@ -1527,6 +1527,7 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
         id<MTLTexture> shadow_buffer = framebuffer->ShadowBuffer();
         // Written by the shader, not through a multisampled pass (MSAA).
         scheduler.NoteWritten(shadow_buffer, "shadow rendering");
+        scheduler.NoteShaderWrite(shadow_buffer);
         if (shadow_buffer != cache.shadow_buffer) {
             [encoder setFragmentTexture:shadow_buffer atIndex:MSL::FS_TEXTURE_SHADOW_BUFFER];
             cache.shadow_buffer = shadow_buffer;
@@ -2742,6 +2743,10 @@ void RasterizerMetal::EndMotionFrame() {
     std::swap(hw_uniforms_before, hw_uniforms_now);
     hw_uniforms_now.clear();
     hw_motion_now.clear();
+    if (hw_motion_used != 0) {
+        // The next frame's vertex shaders read the positions this frame's wrote.
+        scheduler.NoteVertexWrites();
+    }
     hw_motion_used = 0;
     if (hw_motion_full) {
         // A bigger buffer for the next frames (the positions kept so far are lost with it).

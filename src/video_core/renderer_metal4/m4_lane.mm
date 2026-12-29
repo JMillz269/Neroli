@@ -56,6 +56,9 @@ constexpr u64 kStuckAgainMs = 1000;
 
 /// A resource unused for this many submits leaves the residency set (once the GPU is done with it).
 constexpr u64 kResidencyKeep = 64;
+/// The same for a layer not drawn into while it still exists. Longer: a still picture is not
+/// presented again and again.
+constexpr u64 kLayerKeep = 1024;
 
 constexpr MTLStages kAllWork = MTLStageVertex | MTLStageFragment | MTLStageDispatch | MTLStageBlit;
 /// What a render pass waits for the earlier work in. Only the fragment stage: the renderer reads
@@ -127,8 +130,15 @@ struct Lane::Impl {
     MTLSharedEventListener* listener = nil;
     /// Drawables given to UseDrawable that no pass drew into yet.
     std::vector<id<MTLDrawable>> drawables_to_wait;
-    /// Layers whose residency set (their drawables' textures) the queue has.
-    NSHashTable* resident_layers = nil;
+    /// A layer that was drawn into: the queue has its residency set (its drawables' textures)
+    /// until the layer is gone or no longer used, and the GPU is done with it. A queue takes 32
+    /// sets at most, and what is in one stays resident.
+    struct LayerResidency {
+        __weak CAMetalLayer* layer = nil;
+        id<MTLResidencySet> set = nil;
+        u64 last_serial = 0;
+    };
+    std::vector<LayerResidency> layer_sets;
     id command_buffer_adapter = nil;
     std::vector<std::unique_ptr<Slot>> slots;
     Slot* current = nullptr;
@@ -192,11 +202,15 @@ struct Lane::Impl {
     /// as its parent, a buffer texture as its buffer). A copy that conflicts with it waits for
     /// all earlier work (a queue barrier); one that does not runs alongside it. A conflict seen
     /// where there is none only costs a barrier, so these err toward more entries, never fewer.
+    /// Only a barrier that holds back copies empties them, not that of a render pass.
     std::unordered_set<const void*> read_since;
     std::unordered_set<const void*> written_since;
     /// A copy wrote a buffer since the last render pass that waited before its vertex stage:
     /// the next render pass also waits before vertex work (its vertex shaders read buffers).
     bool buffer_copied = false;
+    /// Vertex shaders wrote a buffer later ones read (Lane::NoteVertexWrites): the next render
+    /// pass's vertex work waits for the vertex work before it.
+    bool vertex_wrote = false;
     struct KeyEntry {
         const void* key = nullptr;
         u64 generation = 0;
@@ -265,6 +279,10 @@ struct Lane::Impl {
     void UseObject(id object);
     void UseBuffer(id<MTLBuffer> buffer);
     void UseTexture(id<MTLTexture> texture);
+    /// The command buffer being recorded draws into a drawable of `layer`.
+    void UseLayer(CAMetalLayer* layer);
+    /// Takes the residency sets of layers not used any more from the queue.
+    void PruneLayers(u64 serial, u64 completed);
     MTLResourceID TextureID(id<MTLTexture> texture);
     MTLResourceID SamplerID(id<MTLSamplerState> sampler);
     MTLGPUAddress Upload(const void* bytes, NSUInteger length);
@@ -387,6 +405,37 @@ void Lane::Impl::UseTexture(id<MTLTexture> texture) {
             current->allocations.push_back((id<MTLAllocation>)heap);
         }
         texture = texture.parentTexture;
+    }
+}
+
+void Lane::Impl::UseLayer(CAMetalLayer* layer) {
+    SEL residency_set = NSSelectorFromString(@"residencySet");
+    if (layer == nil || ![layer respondsToSelector:residency_set]) {
+        return;
+    }
+    id<MTLResidencySet> set = ((id(*)(id, SEL))objc_msgSend)(layer, residency_set);
+    if (set == nil) {
+        return;
+    }
+    auto it = std::find_if(layer_sets.begin(), layer_sets.end(),
+                           [&](const LayerResidency& entry) { return entry.set == set; });
+    if (it == layer_sets.end()) {
+        [queue addResidencySet:set];
+        it = layer_sets.insert(layer_sets.end(), LayerResidency{layer, set, 0});
+    }
+    it->last_serial = done_value + 1; // That of the command buffer being recorded
+}
+
+void Lane::Impl::PruneLayers(u64 serial, u64 completed) {
+    for (auto it = layer_sets.begin(); it != layer_sets.end();) {
+        const bool unused = it->layer == nil || it->last_serial + kLayerKeep <= serial;
+        if (!unused || it->last_serial > completed) {
+            ++it;
+            continue;
+        }
+        LOG_INFO(Render, "Metal 4: the drawables of a layer not shown any more leave the queue");
+        [queue removeResidencySet:it->set];
+        it = layer_sets.erase(it);
     }
 }
 
@@ -1347,7 +1396,6 @@ Lane::Lane(id<MTLDevice> device) : impl{std::make_unique<Impl>()} {
     impl->effect_fence.label = @"Metal 4 effect inputs ready";
     impl->listener = [[MTLSharedEventListener alloc] init];
     impl->pending_handlers = [NSMutableArray array];
-    impl->resident_layers = [NSHashTable weakObjectsHashTable];
     // One command buffer already, so that it is known to work before anything relies on it.
     impl->AddSlot();
 }
@@ -1438,28 +1486,27 @@ id<MTLRenderCommandEncoder> Lane::OpenRenderEncoder(MTLRenderPassDescriptor* des
             continue;
         }
         slot.drawable_waits.push_back(*it);
-        CAMetalLayer* layer = drawable.layer;
-        SEL residency_set = NSSelectorFromString(@"residencySet");
-        if (layer != nil && ![impl->resident_layers containsObject:layer] &&
-            [layer respondsToSelector:residency_set]) {
-            id set = ((id(*)(id, SEL))objc_msgSend)(layer, residency_set);
-            if (set != nil) {
-                [impl->queue addResidencySet:(id<MTLResidencySet>)set];
-                [impl->resident_layers addObject:layer];
-            }
-        }
+        impl->UseLayer(drawable.layer);
         it = impl->drawables_to_wait.erase(it);
     }
 
     id<MTL4RenderCommandEncoder> encoder =
         [slot.command_buffer renderCommandEncoderWithDescriptor:pass];
     // Nothing is tracked in Metal 4: the pass's fragment work waits for everything before it.
+    // read_since and written_since stay as they are: this holds back the stages named here and
+    // no copies, so a copy of something drawn before this pass still has to wait by itself.
     const MTLStages before =
         impl->buffer_copied ? (MTLStageVertex | MTLStageFragment) : kRenderWork;
     impl->buffer_copied = false;
     [encoder barrierAfterQueueStages:kAllWork
                         beforeStages:before
                    visibilityOptions:MTL4VisibilityOptionDevice];
+    if (impl->vertex_wrote && (before & MTLStageVertex) == 0) {
+        [encoder barrierAfterQueueStages:MTLStageVertex
+                            beforeStages:MTLStageVertex
+                       visibilityOptions:MTL4VisibilityOptionDevice];
+    }
+    impl->vertex_wrote = false;
     Impl::EmptyTable(impl->vertex_table, impl->vertex_bound.used);
     Impl::EmptyTable(impl->fragment_table, impl->fragment_bound.used);
     impl->vertex_bound = {};
@@ -1552,6 +1599,14 @@ void Lane::AddCompletedHandler(MTLCommandBufferHandler handler) {
 
 bool Lane::HasPendingHandlers() const {
     return impl->pending_handlers.count != 0;
+}
+
+void Lane::NoteShaderWrite(id<MTLTexture> texture) {
+    impl->NoteWrite(impl->TextureKey(texture));
+}
+
+void Lane::NoteVertexWrites() {
+    impl->vertex_wrote = true;
 }
 
 void Lane::UseDrawable(id<MTLDrawable> drawable) {
@@ -1700,6 +1755,7 @@ u64 Lane::Submit(bool presentation) {
                 ++it;
             }
         }
+        impl->PruneLayers(serial, completed);
     }
     if (residency_changed) {
         [impl->residency commit];
