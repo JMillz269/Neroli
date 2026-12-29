@@ -5,6 +5,7 @@
 #pragma once
 
 #include <functional>
+#include <mutex>
 #include <span>
 #include <boost/serialization/vector.hpp>
 #include "common/common_types.h"
@@ -87,6 +88,7 @@ public:
 
     /// Get the current movie's unique ID. Used to provide separate savestate slots for movies.
     u64 GetCurrentMovieID() const {
+        std::scoped_lock lock{mutex};
         return id;
     }
 
@@ -166,6 +168,10 @@ private:
 
 private:
     const Core::System& system;
+
+    /// For all below: the app stops, saves and looks at a movie from its own thread while the
+    /// emulation records into it or plays from it. Recursive: stopping saves a recording.
+    mutable std::recursive_mutex mutex;
     PlayMode play_mode;
 
     std::string record_movie_file;

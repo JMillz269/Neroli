@@ -5,6 +5,9 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#define SHUT_RDWR SD_BOTH
+#else
+#include <sys/socket.h>
 #endif
 
 #include "socket_manager.h"
@@ -26,6 +29,16 @@ void SocketManager::DisableSockets() {
 #ifdef _WIN32
         WSACleanup();
 #endif
+    }
+}
+
+void SocketManager::EndConnection(Socket socket) {
+    if (::shutdown(socket, SHUT_RDWR) == 0) {
+        return;
+    }
+    // Not connected, and not connecting yet either. A socket that listens cannot connect anymore.
+    if (::listen(socket, 0) != 0) {
+        ::shutdown(socket, SHUT_RDWR); // It started to connect in between
     }
 }
 } // namespace Network

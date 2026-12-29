@@ -337,6 +337,17 @@ public:
     bool transfer_finished = false;
     bool cancelled = false;
 
+#ifndef _WIN32
+    /// The connection of the request, for Cancel: a server that does not answer keeps the request
+    /// thread waiting for minutes. A descriptor of its own, the client closes its one at any time.
+    int connection = -1;
+#endif
+    /// Called on the request thread for every connection the client is about to open.
+    void OnConnection(socket_t socket);
+
+    /// Waits until the request thread is done, after which destroying the context does not block.
+    void WaitForRequest();
+
     /// How much data a pending ReceiveData is waiting for.
     /// NOTE: The receive buffer is allowed to grow past MaxBufferedBodySize when an application
     /// asks for more than that in a single call.
@@ -408,6 +419,9 @@ class HTTP_C final : public ServiceFramework<HTTP_C, SessionData> {
 public:
     HTTP_C();
     ~HTTP_C();
+
+    /// See SessionRequestHandler::StopWaiting.
+    void StopWaiting() override;
 
     const ClCertAData& GetClCertA() const {
         return ClCertA;

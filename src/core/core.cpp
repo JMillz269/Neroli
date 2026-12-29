@@ -2,6 +2,8 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <optional>
+#include <shared_mutex>
 #include <stdexcept>
 #include <utility>
 #include <boost/serialization/array.hpp>
@@ -375,8 +377,38 @@ System::ResultStatus System::SingleStep() {
     return RunLoop(false);
 }
 
+/// While it exists, no other thread uses the console, see KeepConsole.
+struct System::ConsoleChange {
+    explicit ConsoleChange(System& system_) : system{system_}, outermost{!system.console_changing} {
+        if (outermost) {
+            system.console_mutex.lock();
+            system.console_changing = true;
+        }
+    }
+    ~ConsoleChange() {
+        if (outermost) {
+            system.console_changing = false;
+            system.console_mutex.unlock();
+        }
+    }
+    ConsoleChange(const ConsoleChange&) = delete;
+    ConsoleChange& operator=(const ConsoleChange&) = delete;
+
+    System& system;
+    const bool outermost; ///< Loading a state shuts the old console down inside of its own
+};
+
+std::shared_lock<std::shared_mutex> System::KeepConsole() {
+    std::shared_lock lock{console_mutex, std::try_to_lock};
+    if (lock && !is_powered_on) {
+        lock.unlock();
+    }
+    return lock;
+}
+
 System::ResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::string& filepath,
                                   Frontend::EmuWindow* secondary_window) {
+    const ConsoleChange change{*this};
     Settings::ResetTemporaryFrameLimit();
     FileUtil::SetCurrentRomPath(filepath);
     if (early_app_loader) {
@@ -829,17 +861,33 @@ void System::Shutdown(bool is_deserializing) {
 #endif
 
     // Shutdown emulation session
+    const ConsoleChange change{*this};
     is_powered_on = false;
 
     // Before anything these requests use goes away.
+    bool in_use = false;
     std::weak_ptr<Kernel::Process> game_process;
     if (kernel) {
         game_process = kernel->GetCurrentProcess();
+        if (service_manager) {
+            service_manager->StopWaiting();
+        }
         if (const std::size_t left = kernel->ReleaseSleepingRequests(); left != 0) {
-            LOG_WARNING(Core, "{} service requests were still being worked on when the game ended",
-                        left);
+            in_use = true;
+            LOG_ERROR(Core,
+                      "{} service requests are still being worked on, the console of this game stays "
+                      "in memory",
+                      left);
         }
     }
+    // A thread that is still at work on a request uses these parts whenever it gets further. They
+    // stay for good then: memory that is lost is better than memory used after it was freed.
+    const auto let_go = [in_use](auto& part) {
+        if (in_use) {
+            [[maybe_unused]] auto* const kept = part.release();
+        }
+        part.reset();
+    };
 
     gpu.reset();
     if (!is_deserializing) {
@@ -851,16 +899,16 @@ void System::Shutdown(bool is_deserializing) {
         app_loader.reset();
     }
     custom_tex_manager.reset();
-    archive_manager.reset();
-    service_manager.reset();
+    let_go(archive_manager);
+    let_go(service_manager);
     dsp_core.reset();
-    kernel.reset();
-    if (!game_process.expired()) {
+    let_go(kernel);
+    if (!in_use && !game_process.expired()) {
         LOG_ERROR(Core, "The game that ended is still in memory: something holds its process");
     }
     cpu_cores.clear();
     exclusive_monitor.reset();
-    timing.reset();
+    let_go(timing);
 
     if (video_dumper && video_dumper->IsDumping()) {
         video_dumper->StopDumping();
@@ -871,7 +919,7 @@ void System::Shutdown(bool is_deserializing) {
         room_member->SendGameInfo(game_info);
     }
 
-    memory.reset();
+    let_go(memory);
 
     SetInfoLEDColor({});
 
@@ -1005,7 +1053,10 @@ void System::DebugUnscheduleAllThreadsFromFrontend(bool unschedule) {
 template <class Archive>
 void System::serialize(Archive& ar, const unsigned int file_version) {
 
+    // Until all of it is loaded: the services and their objects are replaced as well.
+    std::optional<ConsoleChange> change;
     if (Archive::is_loading::value) {
+        change.emplace(*this);
         save_state_status = SaveStateStatus::LOADING;
     } else {
         save_state_status = SaveStateStatus::SAVING;

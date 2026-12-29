@@ -60,6 +60,9 @@ public:
     // For IPC Recorder
     std::string GetServiceNameByPortId(u32 port) const;
 
+    /// Tells all services that the game is over, see SessionRequestHandler::StopWaiting.
+    void StopWaiting();
+
     template <typename T>
     std::shared_ptr<T> GetService(const std::string& service_name) const {
         static_assert(std::is_base_of_v<Kernel::SessionRequestHandler, T>,

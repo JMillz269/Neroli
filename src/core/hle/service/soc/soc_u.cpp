@@ -3,6 +3,7 @@
 // Refer to the LICENSE.txt file included.
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <type_traits>
 #include <unordered_map>
@@ -469,6 +470,7 @@ std::optional<std::reference_wrapper<SocketHolder>> SOC_U::GetSocketHolder(u32 c
 void SOC_U::CloseAndDeleteAllSockets(s32 process_id) {
     std::erase_if(created_sockets, [process_id](const auto& entry) {
         if (process_id == -1 || entry.second.ownerProcess == static_cast<u32>(process_id)) {
+            entry.second.changes->closed = true; // First, see SocketHolder::Changes
             if (!entry.second.IsLost()) {
                 closesocket(entry.second.socket_fd);
             }
@@ -476,6 +478,16 @@ void SOC_U::CloseAndDeleteAllSockets(s32 process_id) {
         }
         return false;
     });
+}
+
+void SOC_U::StopWaiting() {
+    for (auto& [handle, holder] : created_sockets) {
+        holder.changes->closed = true;
+        if (!holder.IsLost()) {
+            // A connect that waits for an answer looks at nothing else.
+            Network::SocketManager::EndConnection(holder.socket_fd);
+        }
+    }
 }
 
 static u32 SendRecvFlagsToPlatform(u32 flags) {
@@ -847,7 +859,6 @@ void SOC_U::Socket(Kernel::HLERequestContext& ctx) {
             .socket_fd = static_cast<decltype(SocketHolder::socket_fd)>(ret),
             .blocking = true,
             .isGlobal = false,
-            .shutdown_rd = false,
             .ownerProcess = pid,
         };
 #if _WIN32
@@ -977,7 +988,9 @@ void SOC_U::Accept(Kernel::HLERequestContext& ctx) {
     struct AsyncData {
         // Input
         u32 max_addr_len{};
-        SocketHolder* fd_info;
+        SocketHolder::SOCKET socket_fd;
+        std::shared_ptr<SocketHolder::Changes> changes;
+        bool blocking;
         u32 pid;
         u32 socket_handle;
 
@@ -989,16 +1002,24 @@ void SOC_U::Accept(Kernel::HLERequestContext& ctx) {
 
     auto async_data = std::make_shared<AsyncData>();
     async_data->max_addr_len = max_addr_len;
-    async_data->fd_info = &holder;
+    async_data->socket_fd = holder.socket_fd;
+    async_data->changes = holder.changes;
+    async_data->blocking = GetSocketBlocking(holder);
     async_data->pid = pid;
     async_data->socket_handle = socket_handle;
 
     ctx.RunAsync(
         [async_data](Kernel::HLERequestContext& ctx) {
+            if (async_data->blocking &&
+                !WaitToRead(async_data->socket_fd, *async_data->changes, false)) {
+                async_data->ret = SOCKET_ERROR_VALUE;
+                async_data->accept_error = ERRNO(EBADF);
+                return 0;
+            }
             socklen_t addr_len = sizeof(async_data->addr);
             async_data->ret = static_cast<u32>(
-                ::accept(async_data->fd_info->socket_fd,
-                         reinterpret_cast<sockaddr*>(&async_data->addr), &addr_len));
+                ::accept(async_data->socket_fd, reinterpret_cast<sockaddr*>(&async_data->addr),
+                         &addr_len));
             async_data->accept_error = (async_data->ret == SOCKET_ERROR_VALUE) ? GET_ERRNO : 0;
             return 0;
         },
@@ -1009,7 +1030,6 @@ void SOC_U::Accept(Kernel::HLERequestContext& ctx) {
                     .socket_fd = static_cast<decltype(SocketHolder::socket_fd)>(async_data->ret),
                     .blocking = true,
                     .isGlobal = false,
-                    .shutdown_rd = false,
                     .ownerProcess = async_data->pid,
                 };
                 async_data->ret = socketID;
@@ -1107,6 +1127,7 @@ void SOC_U::Close(Kernel::HLERequestContext& ctx) {
     SocketHolder& holder = socket_holder_optional->get();
 
     s32 ret = 0;
+    holder.changes->closed = true; // First, see SocketHolder::Changes
     if (!holder.IsLost()) {
         ret = closesocket(holder.socket_fd);
     }
@@ -1264,19 +1285,19 @@ void SOC_U::SendToSingle(Kernel::HLERequestContext& ctx) {
 // A poll busy loop has to be used when recieving from a blocking socket
 // because calling shutdown on a socket that's currently in a blocking
 // recv call does not make it return, which causes some games to hang.
-void SOC_U::RecvBusyWaitForEvent(SocketHolder& holder) {
-    constexpr int timeout_ms = 100;
-
-    while (true) {
+bool SOC_U::WaitToRead(SocketHolder::SOCKET socket_fd, const SocketHolder::Changes& changes,
+                       bool until_shutdown) {
+    while (!changes.closed) {
         pollfd poll_fd{};
-        poll_fd.fd = holder.socket_fd;
+        poll_fd.fd = socket_fd;
         poll_fd.events = POLLIN; // Check for available data.
-        int res = ::poll(&poll_fd, 1, timeout_ms);
-        // Break if there is any event, error or socket RD shutdown.
-        if (res != 0 || holder.shutdown_rd) {
-            break;
+        const int res = ::poll(&poll_fd, 1, WaitSliceMs);
+        // Any event, error or socket RD shutdown ends the wait.
+        if (res != 0 || (until_shutdown && changes.shutdown_rd)) {
+            return !changes.closed;
         }
     }
+    return false;
 }
 
 void SOC_U::RecvFromOther(Kernel::HLERequestContext& ctx) {
@@ -1313,9 +1334,11 @@ void SOC_U::RecvFromOther(Kernel::HLERequestContext& ctx) {
         u32 len{};
         u32 flags{};
         u32 addr_len{};
-        SocketHolder* fd_info;
+        SocketHolder::SOCKET socket_fd;
+        std::shared_ptr<SocketHolder::Changes> changes;
         u32 socket_handle;
 #ifdef _WIN32
+        SocketHolder* fd_info;
         bool dont_wait;
         bool was_blocking;
 #endif
@@ -1337,9 +1360,11 @@ void SOC_U::RecvFromOther(Kernel::HLERequestContext& ctx) {
     async_data->addr_len = addr_len;
     async_data->output_buff.resize(len);
     async_data->addr_buff.resize(addr_len);
-    async_data->fd_info = &holder;
+    async_data->socket_fd = holder.socket_fd;
+    async_data->changes = holder.changes;
     async_data->socket_handle = socket_handle;
 #ifdef _WIN32
+    async_data->fd_info = &holder;
     async_data->dont_wait = dont_wait;
     async_data->was_blocking = was_blocking;
 #endif
@@ -1351,12 +1376,15 @@ void SOC_U::RecvFromOther(Kernel::HLERequestContext& ctx) {
             socklen_t src_addr_len = sizeof(src_addr);
             CTRSockAddr ctr_src_addr;
             // Windows, why do you have to be so special...
-            if (async_data->is_blocking) {
-                RecvBusyWaitForEvent(*async_data->fd_info);
+            if (async_data->is_blocking &&
+                !WaitToRead(async_data->socket_fd, *async_data->changes, true)) {
+                async_data->ret = SOCKET_ERROR_VALUE;
+                async_data->recv_error = ERRNO(EBADF);
+                return 0;
             }
             if (async_data->addr_len > 0) {
                 async_data->ret = static_cast<s32>(::recvfrom(
-                    async_data->fd_info->socket_fd,
+                    async_data->socket_fd,
                     reinterpret_cast<char*>(async_data->output_buff.data()), async_data->len,
                     async_data->flags, reinterpret_cast<sockaddr*>(&src_addr), &src_addr_len));
                 if (async_data->ret >= 0 && src_addr_len > 0) {
@@ -1366,7 +1394,7 @@ void SOC_U::RecvFromOther(Kernel::HLERequestContext& ctx) {
                 }
             } else {
                 async_data->ret = static_cast<s32>(
-                    ::recvfrom(async_data->fd_info->socket_fd,
+                    ::recvfrom(async_data->socket_fd,
                                reinterpret_cast<char*>(async_data->output_buff.data()),
                                async_data->len, async_data->flags, NULL, 0));
                 async_data->addr_buff.resize(0);
@@ -1432,9 +1460,11 @@ void SOC_U::RecvFrom(Kernel::HLERequestContext& ctx) {
         u32 len{};
         u32 flags{};
         u32 addr_len{};
-        SocketHolder* fd_info;
+        SocketHolder::SOCKET socket_fd;
+        std::shared_ptr<SocketHolder::Changes> changes;
         u32 socket_handle;
 #ifdef _WIN32
+        SocketHolder* fd_info;
         bool dont_wait;
         bool was_blocking;
 #endif
@@ -1454,9 +1484,11 @@ void SOC_U::RecvFrom(Kernel::HLERequestContext& ctx) {
     async_data->addr_len = addr_len;
     async_data->output_buff.resize(len);
     async_data->addr_buff.resize(addr_len);
-    async_data->fd_info = &holder;
+    async_data->socket_fd = holder.socket_fd;
+    async_data->changes = holder.changes;
     async_data->socket_handle = socket_handle;
 #ifdef _WIN32
+    async_data->fd_info = &holder;
     async_data->dont_wait = dont_wait;
     async_data->was_blocking = was_blocking;
 #endif
@@ -1467,13 +1499,16 @@ void SOC_U::RecvFrom(Kernel::HLERequestContext& ctx) {
             sockaddr_storage src_addr;
             socklen_t src_addr_len = sizeof(src_addr);
             CTRSockAddr ctr_src_addr;
-            if (async_data->is_blocking) {
-                RecvBusyWaitForEvent(*async_data->fd_info);
+            if (async_data->is_blocking &&
+                !WaitToRead(async_data->socket_fd, *async_data->changes, true)) {
+                async_data->ret = SOCKET_ERROR_VALUE;
+                async_data->recv_error = ERRNO(EBADF);
+                return 0;
             }
             if (async_data->addr_len > 0) {
                 // Only get src adr if input adr available
                 async_data->ret = static_cast<s32>(::recvfrom(
-                    async_data->fd_info->socket_fd,
+                    async_data->socket_fd,
                     reinterpret_cast<char*>(async_data->output_buff.data()), async_data->len,
                     async_data->flags, reinterpret_cast<sockaddr*>(&src_addr), &src_addr_len));
                 if (async_data->ret >= 0 && src_addr_len > 0) {
@@ -1483,7 +1518,7 @@ void SOC_U::RecvFrom(Kernel::HLERequestContext& ctx) {
                 }
             } else {
                 async_data->ret = static_cast<s32>(
-                    ::recvfrom(async_data->fd_info->socket_fd,
+                    ::recvfrom(async_data->socket_fd,
                                reinterpret_cast<char*>(async_data->output_buff.data()),
                                async_data->len, async_data->flags, NULL, 0));
                 async_data->addr_buff.resize(0);
@@ -1533,6 +1568,7 @@ void SOC_U::Poll(Kernel::HLERequestContext& ctx) {
         // Input
         s32 timeout;
         u32 nfds;
+        std::vector<std::shared_ptr<SocketHolder::Changes>> changes;
 
         // Input/Output
         std::vector<pollfd> platform_pollfd;
@@ -1564,6 +1600,7 @@ void SOC_U::Poll(Kernel::HLERequestContext& ctx) {
         if (holder->get().IsLost()) {
             lost_sockets++;
         }
+        async_data->changes.push_back(holder->get().changes);
         async_data->platform_pollfd[i] =
             CTRPollFD::ToPlatform(*this, async_data->ctr_fds[i], async_data->has_libctru_bug[i]);
     }
@@ -1585,12 +1622,40 @@ void SOC_U::Poll(Kernel::HLERequestContext& ctx) {
 
     ctx.RunAsync(
         [async_data](Kernel::HLERequestContext& ctx) {
-            async_data->ret =
-                ::poll(async_data->platform_pollfd.data(), async_data->nfds, async_data->timeout);
-            if (async_data->ret == SOCKET_ERROR_VALUE) {
-                async_data->poll_error = GET_ERRNO;
+            // In slices, to hear of sockets that are closed meanwhile: from then on their
+            // descriptors may be the ones of other sockets.
+            const auto start = std::chrono::steady_clock::now();
+            while (true) {
+                s32 slice = WaitSliceMs;
+                if (async_data->timeout >= 0) {
+                    const auto passed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - start);
+                    slice = static_cast<s32>(std::clamp<s64>(
+                        async_data->timeout - static_cast<s64>(passed.count()), 0, WaitSliceMs));
+                }
+                async_data->ret =
+                    ::poll(async_data->platform_pollfd.data(), async_data->nfds, slice);
+                if (async_data->ret == SOCKET_ERROR_VALUE) {
+                    async_data->poll_error = GET_ERRNO;
+                }
+
+                s32 closed = 0;
+                for (u32 i = 0; i < async_data->nfds; i++) {
+                    if (async_data->changes[i]->closed) {
+                        async_data->platform_pollfd[i].revents = POLLNVAL;
+                        closed++;
+                    }
+                }
+                if (closed != 0) {
+                    async_data->ret = static_cast<s32>(std::count_if(
+                        async_data->platform_pollfd.begin(), async_data->platform_pollfd.end(),
+                        [](const pollfd& fd) { return fd.revents != 0; }));
+                    return 0;
+                }
+                if (async_data->ret != 0 || (async_data->timeout >= 0 && slice < WaitSliceMs)) {
+                    return 0;
+                }
             }
-            return 0;
         },
         [async_data](Kernel::HLERequestContext& ctx) {
             // Now update the output 3ds_pollfd structure
@@ -1675,7 +1740,7 @@ void SOC_U::Shutdown(Kernel::HLERequestContext& ctx) {
         ret = TranslateError(GET_ERRNO);
     } else {
         if (how == SHUT_RD || how == SHUT_RDWR) {
-            holder.shutdown_rd = true;
+            holder.changes->shutdown_rd = true;
         }
     }
 
@@ -1817,7 +1882,7 @@ void SOC_U::Connect(Kernel::HLERequestContext& ctx) {
 
     struct AsyncData {
         // Input
-        SocketHolder* fd_info;
+        SocketHolder::SOCKET socket_fd;
         std::pair<sockaddr_storage, socklen_t> input_addr;
         u32 socket_handle;
         u32 pid;
@@ -1828,7 +1893,7 @@ void SOC_U::Connect(Kernel::HLERequestContext& ctx) {
     };
 
     auto async_data = std::make_shared<AsyncData>();
-    async_data->fd_info = &holder;
+    async_data->socket_fd = holder.socket_fd;
     async_data->pid = pid;
 
     CTRSockAddr ctr_input_addr;
@@ -1840,7 +1905,7 @@ void SOC_U::Connect(Kernel::HLERequestContext& ctx) {
 
     ctx.RunAsync(
         [async_data](Kernel::HLERequestContext& ctx) {
-            async_data->ret = ::connect(async_data->fd_info->socket_fd,
+            async_data->ret = ::connect(async_data->socket_fd,
                                         reinterpret_cast<sockaddr*>(&async_data->input_addr.first),
                                         async_data->input_addr.second);
             async_data->connect_error = (async_data->ret == SOCKET_ERROR_VALUE) ? GET_ERRNO : 0;

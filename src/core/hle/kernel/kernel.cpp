@@ -47,29 +47,41 @@ KernelSystem::KernelSystem(Memory::MemorySystem& memory, Core::Timing& timing,
     next_thread_id = 1;
 }
 
+void AsyncWork::Begin() {
+    std::scoped_lock lock{mutex};
+    running++;
+}
+
+void AsyncWork::End() {
+    std::scoped_lock lock{mutex};
+    if (--running == 0) {
+        done.notify_all(); // Under the lock: the one that waits may free this afterwards
+    }
+}
+
+std::size_t AsyncWork::WaitUntilDone(std::chrono::steady_clock::time_point deadline) {
+    std::unique_lock lock{mutex};
+    done.wait_until(lock, deadline, [this] { return running == 0; });
+    return running;
+}
+
 std::size_t KernelSystem::ReleaseSleepingRequests() {
-    // The work of a request on another thread (a file being opened, a socket) uses the request, so
-    // that has to be over first. It is, within milliseconds, except for a call that waits for
-    // something that may never come, such as a socket without data: such a request stays.
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-    std::size_t still_working = 0;
+    // Reading a file takes milliseconds, installing a title or writing much to slow storage longer.
+    if (const std::size_t left = async_work->WaitUntilDone(std::chrono::steady_clock::now() +
+                                                           std::chrono::seconds(5));
+        left != 0) {
+        return left;
+    }
     for (const auto& manager : thread_managers) {
         // A copy: letting go of a request can close sessions, which wakes up threads.
         const auto threads = manager->thread_list;
         for (const auto& thread : threads) {
-            if (thread->wakeup_callback == nullptr) {
-                continue;
-            }
-            if (!thread->wakeup_callback->FinishWork(deadline)) {
-                still_working++;
-                continue;
-            }
             // Out of the thread first: what it holds may hold the thread.
             const auto callback = std::move(thread->wakeup_callback);
             thread->wakeup_callback = nullptr;
         }
     }
-    return still_working;
+    return 0;
 }
 
 /// Shutdown the kernel

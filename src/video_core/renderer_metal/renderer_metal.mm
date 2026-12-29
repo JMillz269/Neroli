@@ -6490,9 +6490,11 @@ void RendererMetal::StopPacer() {
     fg_pacer.reset();
     // Wait until the link is invalidated: a new link or a drawable taken from the layer while the
     // old link still holds it could hang (seen when the screens were swapped, which stops and
-    // restarts the pacing). It is woken up for it; the wait is bounded all the same.
-    if (done != nil) {
-        dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC));
+    // restarts the pacing). It is woken up for it; the wait is bounded all the same. What a link
+    // that is late still uses is its own (the DisplayPacer), and `waiting` is empty for it.
+    if (done != nil &&
+        dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC)) != 0) {
+        LOG_WARNING(Render, "Frame generation: the display link did not end within half a second");
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
 }

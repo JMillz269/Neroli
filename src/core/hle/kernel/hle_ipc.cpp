@@ -60,10 +60,6 @@ public:
         return !callback.get() || callback->SupportsSerialization();
     }
 
-    bool FinishWork(std::chrono::steady_clock::time_point deadline) override {
-        return !callback || callback->FinishWork(deadline);
-    }
-
 private:
     ThreadCallback() = default;
     std::shared_ptr<HLERequestContext::WakeupCallback> callback{};

@@ -215,7 +215,8 @@ const char* ValidationMessage(Frontend::ValidationError error) {
 
 /// The software keyboard applet. The prompt is shown by the app on its UI thread, which hands the
 /// result back with Submit.
-class IOSKeyboard final : public Frontend::SoftwareKeyboard {
+class IOSKeyboard final : public Frontend::SoftwareKeyboard,
+                          public std::enable_shared_from_this<IOSKeyboard> {
 public:
     using RequestHandler = std::function<void(const Frontend::KeyboardConfig&, const std::string&)>;
     using NoticeHandler = std::function<void(const std::string&)>;
@@ -244,18 +245,25 @@ public:
         }
         // Usually the applet asks for the input again right away and the message is shown with
         // that prompt. Otherwise (the input was refused for good) show it on its own.
+        // The next game has a keyboard of its own, this one may be gone by then.
+        const std::weak_ptr<IOSKeyboard> weak = weak_from_this();
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC),
                        dispatch_get_main_queue(), ^{
+                         const auto keyboard = weak.lock();
+                         if (keyboard == nullptr) {
+                             return;
+                         }
                          std::string message;
                          {
-                             std::scoped_lock lock{mutex};
-                             if (error_generation != generation || pending_error.empty()) {
+                             std::scoped_lock lock{keyboard->mutex};
+                             if (keyboard->error_generation != generation ||
+                                 keyboard->pending_error.empty()) {
                                  return;
                              }
-                             message = std::move(pending_error);
-                             pending_error.clear();
+                             message = std::move(keyboard->pending_error);
+                             keyboard->pending_error.clear();
                          }
-                         on_notice(message);
+                         keyboard->on_notice(message);
                        });
     }
 
@@ -306,6 +314,11 @@ public:
         }
         {
             std::scoped_lock lock{mutex};
+            if (ended) {
+                // The app's thread waits for the emulation to end already, it could never answer.
+                Finalize(1, Mii::MiiData{});
+                return;
+            }
             selected = -1;
             done = false;
         }
@@ -336,15 +349,32 @@ public:
         condition.notify_all();
     }
 
+    /// The game is being closed: cancels what is being asked, and whatever it still asks for.
+    void End() {
+        {
+            std::scoped_lock lock{mutex};
+            ended = true;
+            if (!done) {
+                selected = -1;
+                done = true;
+            }
+        }
+        condition.notify_all();
+    }
+
 private:
     RequestHandler on_request;
     std::mutex mutex;
     std::condition_variable condition;
     int selected{-1};
     bool done{true};
+    bool ended{false};
 };
 
+/// The one of the current run: each has its own. Made by the emulation thread, which may use it
+/// without the lock.
 std::shared_ptr<IOSMiiSelector> g_mii_selector;
+std::mutex g_mii_selector_mutex;
 
 /// The keyboard of the current run. Replaced for every title that starts.
 std::shared_ptr<IOSKeyboard> g_keyboard;
@@ -372,8 +402,9 @@ AZInstallStatus ToInstallStatus(Service::AM::InstallStatus status) {
 /// Program ID of the running title, 0 when nothing runs.
 u64 RunningProgramId() {
     Core::System& system = Core::System::GetInstance();
+    const auto console = system.KeepConsole();
     u64 program_id{};
-    if (!system.IsPoweredOn() ||
+    if (!console ||
         system.GetAppLoader().ReadProgramId(program_id) != Loader::ResultStatus::Success) {
         return 0;
     }
@@ -405,8 +436,9 @@ std::shared_ptr<Cheats::CheatBase> MakeCheat(AZCheat* cheat) {
 // MARK: Software keyboard
 
 - (void)cancelPendingApplets {
+    std::scoped_lock lock{g_mii_selector_mutex};
     if (g_mii_selector) {
-        g_mii_selector->Select(-1);
+        g_mii_selector->End();
     }
 }
 
@@ -448,7 +480,10 @@ std::shared_ptr<Cheats::CheatBase> MakeCheat(AZCheat* cheat) {
               }
             });
         });
-    g_mii_selector = selector;
+    {
+        std::scoped_lock lock{g_mii_selector_mutex};
+        g_mii_selector = selector;
+    }
     Core::System::GetInstance().RegisterMiiSelector(selector);
 }
 
@@ -545,6 +580,10 @@ std::string StatePath(u64 program_id, u64 movie_id, u32 slot) {
 /// Takes a picture of the screens as they are now and writes it, small, as a JPEG.
 void SaveStateThumbnail(const std::string& path) {
     Core::System& system = Core::System::GetInstance();
+    const auto console = system.KeepConsole();
+    if (!console) {
+        return;
+    }
     auto& renderer = system.GPU().Renderer();
     const auto layout = Layout::FrameLayoutFromResolutionScale(renderer.GetResolutionScaleFactor());
     const u32 width = layout.width;
@@ -636,16 +675,17 @@ void SaveStateThumbnail(const std::string& path) {
 }
 
 - (BOOL)saveStateToSlot:(NSInteger)slot {
-    if (RunningProgramId() == 0 || slot < 0 || slot >= Core::SaveStateSlotCount) {
+    const u64 program_id = RunningProgramId();
+    if (program_id == 0 || slot < 0 || slot >= Core::SaveStateSlotCount) {
         return NO;
     }
     const bool requested = Core::System::GetInstance().SendSignal(Core::System::Signal::Save,
                                                                   static_cast<u32>(slot));
     if (requested) {
         [self beginStateOperation];
-        SaveStateThumbnail(StateThumbnailPath(
-            RunningProgramId(), Core::System::GetInstance().Movie().GetCurrentMovieID(),
-            static_cast<u32>(slot)));
+        SaveStateThumbnail(
+            StateThumbnailPath(program_id, Core::System::GetInstance().Movie().GetCurrentMovieID(),
+                               static_cast<u32>(slot)));
     }
     return requested;
 }
@@ -886,7 +926,8 @@ void SaveStateThumbnail(const std::string& path) {
 
 - (AZAmiiboStatus)loadAmiiboAtPath:(NSString*)path {
     Core::System& system = Core::System::GetInstance();
-    if (!system.IsPoweredOn()) {
+    const auto console = system.KeepConsole();
+    if (!console) {
         return AZAmiiboStatusNotRunning;
     }
     auto nfc = system.ServiceManager().GetService<Service::NFC::Module::Interface>("nfc:u");
@@ -907,7 +948,8 @@ void SaveStateThumbnail(const std::string& path) {
 
 - (void)removeAmiibo {
     Core::System& system = Core::System::GetInstance();
-    if (!system.IsPoweredOn()) {
+    const auto console = system.KeepConsole();
+    if (!console) {
         return;
     }
     auto nfc = system.ServiceManager().GetService<Service::NFC::Module::Interface>("nfc:u");
@@ -924,7 +966,8 @@ void SaveStateThumbnail(const std::string& path) {
                        completion:(void (^)(NSString* _Nullable))completion {
     Core::System& system = Core::System::GetInstance();
     const u64 program_id = RunningProgramId();
-    if (program_id == 0) {
+    const auto console = system.KeepConsole();
+    if (program_id == 0 || !console) {
         completion(nil);
         return;
     }
@@ -995,7 +1038,10 @@ void SaveStateThumbnail(const std::string& path) {
 + (AZConsoleProfile*)readConsoleProfile {
     AZConsoleProfile* profile = [[AZConsoleProfile alloc] init];
     auto& system = Core::System::GetInstance();
-    auto cfg = Service::CFG::GetModule(system);
+    const auto console = system.KeepConsole();
+    // The one of the running game, or one just to read the console's settings.
+    auto cfg = console ? Service::CFG::GetModule(system)
+                       : std::make_shared<Service::CFG::Module>(system);
     profile.username = [NSString stringWithUTF8String:Common::UTF16ToUTF8(cfg->GetUsername()).c_str()] ?: @"";
     const auto [month, day] = cfg->GetBirthday();
     profile.birthMonth = month;
@@ -1009,7 +1055,8 @@ void SaveStateThumbnail(const std::string& path) {
 
 + (BOOL)writeConsoleProfile:(AZConsoleProfile*)profile {
     auto& system = Core::System::GetInstance();
-    if (system.IsPoweredOn()) {
+    // Not while a game starts or ends either: it reads and writes the same file.
+    if ([AZEmulator shared].state != AZEmulationStateStopped) {
         return NO;
     }
     auto cfg = Service::CFG::GetModule(system);

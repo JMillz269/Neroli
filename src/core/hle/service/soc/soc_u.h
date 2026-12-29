@@ -5,6 +5,8 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
+#include <memory>
 #include <unordered_map>
 #include <utility>
 #include <boost/serialization/set.hpp>
@@ -33,9 +35,17 @@ struct SocketHolder {
     SOCKET socket_fd;     ///< The socket descriptor
     bool blocking = true; ///< Whether the socket is blocking or not.
     bool isGlobal = false;
-    bool shutdown_rd = false;
 
     u32 ownerProcess = 0;
+
+    /// What a call that waits on another thread has to hear about. Shared with it: the holder is
+    /// gone as soon as the game closes the socket, also while one of its threads waits for data.
+    struct Changes {
+        std::atomic_bool shutdown_rd{false};
+        /// Closed, or the game is over. The descriptor may belong to another socket already.
+        std::atomic_bool closed{false};
+    };
+    std::shared_ptr<Changes> changes = std::make_shared<Changes>();
 
     /// Descriptor of a socket whose host socket was lost in a savestate load. Every host call on
     /// it fails, which the guest sees as an error on that socket.
@@ -107,10 +117,22 @@ private:
     // specified process ID.
     void CloseAndDeleteAllSockets(s32 process_id = -1);
 
+    /// See SessionRequestHandler::StopWaiting.
+    void StopWaiting() override;
+
     s32 SendToImpl(SocketHolder& holder, u32 len, u32 flags, u32 addr_len,
                    const std::vector<u8>& input_buff, const u8* dest_addr_buff);
 
-    static void RecvBusyWaitForEvent(SocketHolder& holder);
+    /// How long a call waits before it looks whether its socket was closed.
+    static constexpr int WaitSliceMs = 100;
+
+    /**
+     * Waits on the thread of a call until its socket has something to read (or an error).
+     * @param until_shutdown Whether the game shutting down the reading end ends the wait as well.
+     * @returns false when the socket was closed: its descriptor must not be used anymore.
+     */
+    static bool WaitToRead(SocketHolder::SOCKET socket_fd, const SocketHolder::Changes& changes,
+                           bool until_shutdown);
 
     // From
     // https://github.com/devkitPro/libctru/blob/1de86ea38aec419744149daf692556e187d4678a/libctru/include/3ds/services/soc.h#L15

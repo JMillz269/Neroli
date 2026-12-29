@@ -77,6 +77,13 @@ NSString* StatusText(const Network::StatusMessageEntry& entry) {
 
 constexpr NSUInteger kMaxMessages = 200;
 
+/// What tells this console from others in a room, empty when the game ends right now.
+std::string ConsoleIdHash() {
+    auto& system = Core::System::GetInstance();
+    const auto console = system.KeepConsole();
+    return console ? Service::CFG::GetConsoleIdHash(system) : std::string{};
+}
+
 } // namespace
 
 @implementation AZMultiplayer {
@@ -185,7 +192,8 @@ constexpr NSUInteger kMaxMessages = 200;
 
 - (NSString*)suggestedNickname {
     auto& system = Core::System::GetInstance();
-    if (!system.IsPoweredOn()) {
+    const auto console = system.KeepConsole();
+    if (!console) {
         return @"";
     }
     return [NSString stringWithUTF8String:Service::CFG::GetUsername(system).c_str()] ?: @"";
@@ -368,8 +376,7 @@ constexpr NSUInteger kMaxMessages = 200;
     NSString* host = [address copy];
     NSString* name = [nickname copy];
     NSString* secret = [password copy];
-    // Asked now, while the game certainly runs.
-    const std::string console = Service::CFG::GetConsoleIdHash(Core::System::GetInstance());
+    const std::string console = ConsoleIdHash();
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
       [self closeRoom]; // One of its own that lost its connection is still open
       auto& system = Core::System::GetInstance();
@@ -413,7 +420,7 @@ constexpr NSUInteger kMaxMessages = 200;
     NSString* host = [nickname copy];
     NSString* secret = [password copy];
     const NSInteger slots = MIN(MAX(maxMembers, 2), 16);
-    const std::string console = Service::CFG::GetConsoleIdHash(Core::System::GetInstance());
+    const std::string console = ConsoleIdHash();
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
       auto& system = Core::System::GetInstance();
       auto room = Network::GetRoom().lock();

@@ -78,15 +78,6 @@ public:
         return true;
     }
 
-    /**
-     * Waits until `deadline` for work of this callback on another thread, which uses what the
-     * callback holds.
-     * @returns false when that work is still going on then: the callback has to stay.
-     */
-    virtual bool FinishWork(std::chrono::steady_clock::time_point deadline) {
-        return true;
-    }
-
 private:
     template <class Archive>
     void serialize(Archive& ar, const unsigned int);

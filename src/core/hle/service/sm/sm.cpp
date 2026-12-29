@@ -67,4 +67,13 @@ std::string ServiceManager::GetServiceNameByPortId(u32 port) const {
     return "";
 }
 
+void ServiceManager::StopWaiting() {
+    for (const auto& [name, client_port] : registered_services) {
+        const auto port = client_port->GetServerPort();
+        if (port != nullptr && port->hle_handler != nullptr) {
+            port->hle_handler->StopWaiting();
+        }
+    }
+}
+
 } // namespace Service::SM

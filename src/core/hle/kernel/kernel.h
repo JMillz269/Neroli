@@ -10,6 +10,8 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -173,6 +175,23 @@ inline constexpr Core1CpuTime Core1CpuTime::PREEMPTION_DISABLED{0};
 inline constexpr Core1CpuTime Core1CpuTime::PREEMPTION_SYSMODULE{1000};
 inline constexpr Core1CpuTime Core1CpuTime::PREEMPTION_EXCEMPTED{10000};
 
+/// Service requests that another thread works on right now (HLERequestContext::RunAsync). They use
+/// the kernel, the services and the memory, which have to stay until none is left. Shared with
+/// those threads, so that the last thing they do does not need the kernel anymore.
+class AsyncWork {
+public:
+    void Begin();
+    void End();
+
+    /// Returns how much is still being worked on at `deadline`, at once with 0 when nothing is.
+    [[nodiscard]] std::size_t WaitUntilDone(std::chrono::steady_clock::time_point deadline);
+
+private:
+    std::mutex mutex;
+    std::condition_variable done;
+    std::size_t running = 0;
+};
+
 class KernelSystem {
 public:
     explicit KernelSystem(Memory::MemorySystem& memory, Core::Timing& timing,
@@ -185,9 +204,21 @@ public:
      * requests that threads are asleep in. A sleeping thread holds its request and the request
      * holds the thread, and often the process and the file it reads from, so none of them would
      * ever be freed: the console's memory and a game preloaded into memory stayed behind.
-     * @returns how many requests had to be left as they are because they are still being worked on.
+     *
+     * Work on other threads has to be over for it, and is waited for: what may wait for something
+     * that never comes was told to give up before (SessionRequestHandler::StopWaiting).
+     * @returns how many requests are still being worked on after a long time. When there are any,
+     * nothing was let go, and their threads go on using the kernel, the services and the memory:
+     * none of these may be freed.
      */
-    std::size_t ReleaseSleepingRequests();
+    [[nodiscard]] std::size_t ReleaseSleepingRequests();
+
+    /// Counts work that starts on another thread, which has to call End on the result when the
+    /// kernel and everything of the console is not needed anymore.
+    [[nodiscard]] std::shared_ptr<AsyncWork> BeginAsyncWork() {
+        async_work->Begin();
+        return async_work;
+    }
 
     using PortPair = std::pair<std::shared_ptr<ServerPort>, std::shared_ptr<ClientPort>>;
     using SessionPair = std::pair<std::shared_ptr<ServerSession>, std::shared_ptr<ClientSession>>;
@@ -431,6 +462,8 @@ public:
     void UpdateCore1AppCpuLimit();
 
 private:
+    std::shared_ptr<AsyncWork> async_work = std::make_shared<AsyncWork>();
+
     void MemoryInit(MemoryMode memory_mode, u64 override_init_time);
 
     void UpdateReportedMemory(MemoryMode memory_mode, New3dsMemoryMode n3ds_mode);

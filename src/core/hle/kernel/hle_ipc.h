@@ -69,6 +69,13 @@ public:
      */
     virtual void ClientDisconnected(std::shared_ptr<ServerSession> server_session);
 
+    /**
+     * The game is over: work of this handler on other threads (see HLERequestContext::RunAsync)
+     * that waits for something, such as data from the network, has to give up. The handler goes
+     * away once it did, and is not called again.
+     */
+    virtual void StopWaiting() {}
+
     /// Empty placeholder structure for services with no per-session data. The session data classes
     /// in each service must inherit from this.
     struct SessionDataBase {
@@ -236,10 +243,6 @@ public:
         virtual bool SupportsSerialization() {
             return true;
         }
-        /// See Kernel::WakeupCallback::FinishWork.
-        virtual bool FinishWork(std::chrono::steady_clock::time_point deadline) {
-            return true;
-        }
 
     private:
         template <class Archive>
@@ -282,10 +285,6 @@ private:
             return false;
         }
 
-        bool FinishWork(std::chrono::steady_clock::time_point deadline) override {
-            return !future.valid() || future.wait_until(deadline) == std::future_status::ready;
-        }
-
     private:
         KernelSystem& kernel;
         ResultFunctor functor;
@@ -317,10 +316,12 @@ public:
                 "RunAsync", std::chrono::nanoseconds(-1),
                 std::make_shared<AsyncWakeUpCallback<ResultFunctor>>(
                     kernel, result_function,
-                    std::move(std::async(std::launch::async, [this, async_section] {
-                        s64 sleep_for = async_section(*this);
-                        this->thread->WakeAfterDelay(sleep_for, true);
-                    }))));
+                    std::move(std::async(
+                        std::launch::async, [this, async_section, work = kernel.BeginAsyncWork()] {
+                            s64 sleep_for = async_section(*this);
+                            this->thread->WakeAfterDelay(sleep_for, true);
+                            work->End(); // Last: from here on the console may go away
+                        }))));
 
         } else {
             s64 sleep_for = async_section(*this);
@@ -364,7 +365,11 @@ public:
 
             auto future = task->get_future();
 
-            worker.QueueWork([task]() { (*task)(); });
+            worker.QueueWork([task, work = kernel.BeginAsyncWork()]() mutable {
+                (*task)();
+                task.reset(); // With what it holds of the console
+                work->End();  // Last: from here on the console may go away
+            });
 
             this->SleepClientThread("RunOnThread", std::chrono::nanoseconds(-1),
                                     std::make_shared<AsyncWakeUpCallback<ResultFunctor>>(

@@ -150,6 +150,7 @@ Movie::~Movie() = default;
 
 template <class Archive>
 void Movie::serialize(Archive& ar, const unsigned int file_version) {
+    std::scoped_lock lock{mutex};
     // Only serialize what's needed to make savestates useful for TAS:
     u64 _current_byte = static_cast<u64>(current_byte);
     ar & _current_byte;
@@ -216,13 +217,16 @@ void Movie::serialize(Archive& ar, const unsigned int file_version) {
 SERIALIZE_IMPL(Movie)
 
 Movie::PlayMode Movie::GetPlayMode() const {
+    std::scoped_lock lock{mutex};
     return play_mode;
 }
 
 u64 Movie::GetCurrentInputIndex() const {
+    std::scoped_lock lock{mutex};
     return static_cast<u64>(std::nearbyint(current_input / 234.0 * SCREEN_REFRESH_RATE));
 }
 u64 Movie::GetTotalInputCount() const {
+    std::scoped_lock lock{mutex};
     return static_cast<u64>(std::nearbyint(total_input / 234.0 * SCREEN_REFRESH_RATE));
 }
 
@@ -483,6 +487,7 @@ Movie::ValidationResult Movie::ValidateInput(std::span<const u8> input, u64 expe
 }
 
 void Movie::SaveMovie() {
+    std::scoped_lock lock{mutex};
     LOG_INFO(Movie, "Saving recorded movie to '{}'", record_movie_file);
     FileUtil::IOFile save_record(record_movie_file, "wb");
 
@@ -518,10 +523,12 @@ void Movie::SaveMovie() {
 }
 
 void Movie::SetPlaybackCompletionCallback(std::function<void()> completion_callback) {
+    std::scoped_lock lock{mutex};
     playback_completion_callback = completion_callback;
 }
 
 void Movie::StartPlayback(const std::string& movie_file) {
+    std::scoped_lock lock{mutex};
     LOG_INFO(Movie, "Loading Movie for playback");
     FileUtil::IOFile save_record(movie_file, "rb");
     const u64 size = save_record.GetSize();
@@ -556,6 +563,7 @@ void Movie::StartPlayback(const std::string& movie_file) {
 }
 
 void Movie::StartRecording(const std::string& movie_file, const std::string& author) {
+    std::scoped_lock lock{mutex};
     play_mode = PlayMode::Recording;
     record_movie_file = movie_file;
     record_movie_author = author;
@@ -573,6 +581,7 @@ void Movie::StartRecording(const std::string& movie_file, const std::string& aut
 }
 
 void Movie::SetReadOnly(bool read_only_) {
+    std::scoped_lock lock{mutex};
     read_only = read_only_;
 }
 
@@ -595,6 +604,7 @@ static boost::optional<CTMHeader> ReadHeader(const std::string& movie_file) {
 }
 
 void Movie::PrepareForPlayback(const std::string& movie_file) {
+    std::scoped_lock lock{mutex};
     auto header = ReadHeader(movie_file);
     if (header == boost::none)
         return;
@@ -604,6 +614,7 @@ void Movie::PrepareForPlayback(const std::string& movie_file) {
 }
 
 void Movie::PrepareForRecording() {
+    std::scoped_lock lock{mutex};
     if (Settings::values.init_clock.GetValue() == Settings::InitClock::SystemTime) {
         long long init_time_offset = Settings::values.init_time_offset.GetValue();
         long long days_offset = init_time_offset / 86400;
@@ -663,6 +674,7 @@ Movie::MovieMetadata Movie::GetMovieMetadata(const std::string& movie_file) cons
 }
 
 void Movie::Shutdown() {
+    std::scoped_lock lock{mutex};
     if (play_mode == PlayMode::Recording) {
         SaveMovie();
     }
@@ -679,6 +691,7 @@ void Movie::Shutdown() {
 
 template <typename... Targs>
 void Movie::Handle(Targs&... Fargs) {
+    std::scoped_lock lock{mutex};
     if (play_mode == PlayMode::Playing) {
         ASSERT(current_byte + sizeof(ControllerState) <= recorded_input.size());
         Play(Fargs...);

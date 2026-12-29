@@ -1969,6 +1969,8 @@ private:
     @autoreleasepool {
         Core::System::GetInstance().Shutdown();
     }
+    // A join that was just about to start when the room was left above.
+    [[AZMultiplayer shared] leave];
     // The game's files are closed: the memory of a preloaded game is released now.
     if (const u64 still_used = FileUtil::Preload::Clear(); still_used != 0) {
         LOG_ERROR(Frontend, "{} MiB of preloaded game are still in memory: some file is still open",

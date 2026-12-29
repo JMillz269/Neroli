@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 #include <boost/optional.hpp>
@@ -222,6 +223,18 @@ public:
     [[nodiscard]] bool IsPoweredOn() const {
         return is_powered_on;
     }
+
+    /**
+     * For every thread but the emulation thread, before it uses the kernel, the services, the GPU
+     * or the loader: as long as it holds the lock that this returns, none of them goes away.
+     * IsPoweredOn alone says nothing about the next moment, in which the game may be closed or a
+     * state loaded, which builds the console anew.
+     *
+     * The lock is not held (it converts to false) when no game runs or its console is being built
+     * or taken apart; it never waits for that. Those wait for the lock, so hold it only briefly,
+     * never while waiting for the emulation thread, and not twice on one thread.
+     */
+    [[nodiscard]] std::shared_lock<std::shared_mutex> KeepConsole();
 
     /// Prepare the core emulation for a reschedule
     void PrepareReschedule();
@@ -599,6 +612,11 @@ private:
     Common::Event pending_work_event;
 
     std::atomic_bool is_powered_on{};
+
+    /// See KeepConsole. Taken exclusively by ConsoleChange.
+    std::shared_mutex console_mutex;
+    bool console_changing{}; ///< Only used on the emulation thread
+    struct ConsoleChange;
 
     SaveStateStatus save_state_status = SaveStateStatus::NONE;
     SaveStateStatus save_state_request_status = SaveStateStatus::NONE;

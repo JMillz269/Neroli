@@ -28,6 +28,7 @@
 #include "core/hle/service/fs/archive.h"
 #include "core/hle/service/http/http_c.h"
 #include "core/hw/aes/key.h"
+#include "network/socket_manager.h"
 
 SERIALIZE_EXPORT_IMPL(Service::HTTP::HTTP_C)
 SERIALIZE_EXPORT_IMPL(Service::HTTP::SessionData)
@@ -239,11 +240,33 @@ std::string Context::ParseMultipartFormData() {
 
 Context::~Context() {
     Cancel();
+    WaitForRequest();
+}
 
-    // Wait for the request thread to exit.
+void Context::WaitForRequest() {
     if (request_future.valid()) {
         request_future.wait();
     }
+}
+
+void Context::OnConnection(socket_t socket) {
+    httplib::default_socket_options(socket);
+#ifdef __APPLE__
+    // Cancel shuts the connection down while the client may be sending on it.
+    const int no_signal = 1;
+    ::setsockopt(socket, SOL_SOCKET, SO_NOSIGPIPE, &no_signal, sizeof(no_signal));
+#endif
+#ifndef _WIN32
+    std::scoped_lock lock(body_mutex);
+    if (cancelled) {
+        Network::SocketManager::EndConnection(socket);
+        return;
+    }
+    if (connection != -1) {
+        ::close(connection);
+    }
+    connection = ::dup(socket);
+#endif
 }
 
 void Context::Cancel() {
@@ -256,6 +279,14 @@ void Context::Cancel() {
         body_buffer.clear();
         body_buffer.shrink_to_fit();
         body_buffer_pos = 0;
+
+#ifndef _WIN32
+        if (connection != -1) {
+            Network::SocketManager::EndConnection(connection);
+            ::close(connection);
+            connection = -1;
+        }
+#endif
     }
     body_cv.notify_all();
     finish_post_data.Set();
@@ -304,6 +335,13 @@ void Context::FinishTransfer() {
         std::scoped_lock lock(body_mutex);
         headers_received = true;
         transfer_finished = true;
+#ifndef _WIN32
+        // Nothing to cancel anymore, and the connection would stay open for the server.
+        if (connection != -1) {
+            ::close(connection);
+            connection = -1;
+        }
+#endif
     }
     body_cv.notify_all();
 }
@@ -482,6 +520,7 @@ void Context::MakeRequestNonSSL(httplib::Request& request, const Common::URLInfo
     std::unique_ptr<httplib::Client> client =
         std::make_unique<httplib::Client>(url_info.host, url_info.port);
 
+    client->set_socket_options([this](socket_t socket) { OnConnection(socket); });
     client->set_header_writer(
         [this, &pending_headers](httplib::Stream& strm, httplib::Headers& httplib_headers) {
             return HandleHeaderWrite(pending_headers, strm, httplib_headers);
@@ -542,6 +581,7 @@ void Context::MakeRequestSSL(httplib::Request& request, const Common::URLInfo& u
     // Hack: Since for now RootCerts are not implemented we set the VerifyMode to None.
     client->enable_server_certificate_verification(false);
 
+    client->set_socket_options([this](socket_t socket) { OnConnection(socket); });
     client->set_header_writer(
         [this, &pending_headers](httplib::Stream& strm, httplib::Headers& httplib_headers) {
             return HandleHeaderWrite(pending_headers, strm, httplib_headers);
@@ -757,6 +797,7 @@ void HTTP_C::ReceiveDataImpl(Kernel::HLERequestContext& ctx, bool timeout) {
         u64 timeout_nanos = 0;
         bool timeout;
         Context::Handle context_handle;
+        std::shared_ptr<Context> context; ///< The game may close it meanwhile
         u32 buffer_size;
         Kernel::MappedBuffer* buffer;
         // Output
@@ -780,10 +821,11 @@ void HTTP_C::ReceiveDataImpl(Kernel::HLERequestContext& ctx, bool timeout) {
     if (!PerformStateChecks(ctx, rp, async_data->context_handle)) {
         return;
     }
+    async_data->context = contexts.at(async_data->context_handle);
 
     ctx.RunAsync(
-        [this, async_data](Kernel::HLERequestContext& ctx) {
-            Context& http_context = GetContext(async_data->context_handle);
+        [async_data](Kernel::HLERequestContext& ctx) {
+            Context& http_context = *async_data->context;
 
             const auto res = http_context.ReceiveBody(
                 async_data->buffer_size,
@@ -800,7 +842,7 @@ void HTTP_C::ReceiveDataImpl(Kernel::HLERequestContext& ctx, bool timeout) {
 
             return 0;
         },
-        [this, async_data](Kernel::HLERequestContext& ctx) {
+        [async_data](Kernel::HLERequestContext& ctx) {
             IPC::RequestBuilder rb(ctx, static_cast<u16>(ctx.CommandHeader().command_id.Value()), 1,
                                    0);
             if (async_data->async_res != ResultSuccess) {
@@ -808,7 +850,7 @@ void HTTP_C::ReceiveDataImpl(Kernel::HLERequestContext& ctx, bool timeout) {
                 return;
             }
 
-            Context& http_context = GetContext(async_data->context_handle);
+            Context& http_context = *async_data->context;
 
             if (!async_data->received_data.empty()) {
                 async_data->buffer->Write(async_data->received_data.data(), 0,
@@ -948,8 +990,9 @@ void HTTP_C::CloseContext(Kernel::HLERequestContext& ctx) {
 
     ctx.RunAsync(
         [async_data](Kernel::HLERequestContext& ctx) {
-            // Destroying the Context may block due to the wait in the
-            // Context destructor.
+            // This may take a moment. Not left to the destructor: another thread of the game may
+            // still be in a call with the context, which then is the one that destroys it.
+            async_data->context->WaitForRequest();
             async_data->context.reset();
             return 0;
         },
@@ -1572,6 +1615,7 @@ void HTTP_C::GetResponseDataImpl(Kernel::HLERequestContext& ctx, bool timeout) {
     struct AsyncData {
         // Input
         u32 context_handle;
+        std::shared_ptr<Context> context; ///< The game may close it meanwhile
         bool timeout;
         u64 timeout_nanos;
         u32 data_max_len;
@@ -1592,10 +1636,11 @@ void HTTP_C::GetResponseDataImpl(Kernel::HLERequestContext& ctx, bool timeout) {
     if (!PerformStateChecks(ctx, rp, async_data->context_handle)) {
         return;
     }
+    async_data->context = contexts.at(async_data->context_handle);
 
     ctx.RunAsync(
-        [this, async_data](Kernel::HLERequestContext& ctx) {
-            Context& http_context = GetContext(async_data->context_handle);
+        [async_data](Kernel::HLERequestContext& ctx) {
+            Context& http_context = *async_data->context;
 
             if (!http_context.WaitForResponseHeaders(
                     async_data->timeout
@@ -1606,14 +1651,14 @@ void HTTP_C::GetResponseDataImpl(Kernel::HLERequestContext& ctx, bool timeout) {
 
             return 0;
         },
-        [this, async_data](Kernel::HLERequestContext& ctx) {
+        [async_data](Kernel::HLERequestContext& ctx) {
             IPC::RequestBuilder rb(ctx, 2, 0);
             if (async_data->async_res != ResultSuccess) {
                 rb.Push(async_data->async_res);
                 return;
             }
 
-            Context& http_context = GetContext(async_data->context_handle);
+            Context& http_context = *async_data->context;
             auto& headers = http_context.response.headers;
             std::vector<u8> out;
 
@@ -1660,6 +1705,7 @@ void HTTP_C::GetResponseHeaderImpl(Kernel::HLERequestContext& ctx, bool timeout)
     struct AsyncData {
         // Input
         u32 context_handle;
+        std::shared_ptr<Context> context; ///< The game may close it meanwhile
         u32 name_len;
         u32 value_max_len;
         bool timeout;
@@ -1684,10 +1730,11 @@ void HTTP_C::GetResponseHeaderImpl(Kernel::HLERequestContext& ctx, bool timeout)
     if (!PerformStateChecks(ctx, rp, async_data->context_handle)) {
         return;
     }
+    async_data->context = contexts.at(async_data->context_handle);
 
     ctx.RunAsync(
-        [this, async_data](Kernel::HLERequestContext& ctx) {
-            Context& http_context = GetContext(async_data->context_handle);
+        [async_data](Kernel::HLERequestContext& ctx) {
+            Context& http_context = *async_data->context;
 
             if (!http_context.WaitForResponseHeaders(
                     async_data->timeout
@@ -1698,7 +1745,7 @@ void HTTP_C::GetResponseHeaderImpl(Kernel::HLERequestContext& ctx, bool timeout)
 
             return 0;
         },
-        [this, async_data](Kernel::HLERequestContext& ctx) {
+        [async_data](Kernel::HLERequestContext& ctx) {
             IPC::RequestBuilder rb(ctx, static_cast<u16>(ctx.CommandHeader().command_id.Value()), 2,
                                    2);
             if (async_data->async_res != ResultSuccess) {
@@ -1711,7 +1758,7 @@ void HTTP_C::GetResponseHeaderImpl(Kernel::HLERequestContext& ctx, bool timeout)
                 async_data->name_len);
             Common::TruncateString(header_name_str);
 
-            Context& http_context = GetContext(async_data->context_handle);
+            Context& http_context = *async_data->context;
 
             auto& headers = http_context.response.headers;
             u32 copied_size = 0;
@@ -1761,6 +1808,7 @@ void HTTP_C::GetResponseStatusCodeImpl(Kernel::HLERequestContext& ctx, bool time
     struct AsyncData {
         // Input
         Context::Handle context_handle;
+        std::shared_ptr<Context> context; ///< The game may close it meanwhile
         bool timeout;
         u64 timeout_nanos = 0;
         // Output
@@ -1781,10 +1829,11 @@ void HTTP_C::GetResponseStatusCodeImpl(Kernel::HLERequestContext& ctx, bool time
     if (!PerformStateChecks(ctx, rp, async_data->context_handle)) {
         return;
     }
+    async_data->context = contexts.at(async_data->context_handle);
 
     ctx.RunAsync(
-        [this, async_data](Kernel::HLERequestContext& ctx) {
-            Context& http_context = GetContext(async_data->context_handle);
+        [async_data](Kernel::HLERequestContext& ctx) {
+            Context& http_context = *async_data->context;
 
             if (!http_context.WaitForResponseHeaders(
                     async_data->timeout
@@ -1795,7 +1844,7 @@ void HTTP_C::GetResponseStatusCodeImpl(Kernel::HLERequestContext& ctx, bool time
             }
             return 0;
         },
-        [this, async_data](Kernel::HLERequestContext& ctx) {
+        [async_data](Kernel::HLERequestContext& ctx) {
             if (async_data->async_res != ResultSuccess) {
                 IPC::RequestBuilder rb(
                     ctx, static_cast<u16>(ctx.CommandHeader().command_id.Value()), 1, 0);
@@ -1803,7 +1852,7 @@ void HTTP_C::GetResponseStatusCodeImpl(Kernel::HLERequestContext& ctx, bool time
                 return;
             }
 
-            Context& http_context = GetContext(async_data->context_handle);
+            Context& http_context = *async_data->context;
 
             const u32 response_code = http_context.response.status;
             LOG_DEBUG(Service_HTTP, "Status code: {}, response_code={}", "good", response_code);
@@ -2538,10 +2587,14 @@ HTTP_C::HTTP_C() : ServiceFramework("http:C", 32) {
 }
 
 HTTP_C::~HTTP_C() {
+    StopWaiting();
+    contexts.clear();
+}
+
+void HTTP_C::StopWaiting() {
     for (auto& [_, context] : contexts) {
         context->Cancel();
     }
-    contexts.clear();
 }
 
 std::shared_ptr<HTTP_C> GetService(Core::System& system) {

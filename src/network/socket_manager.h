@@ -9,8 +9,18 @@
 namespace Network {
 class SocketManager {
 public:
+#ifdef _WIN32
+    using Socket = unsigned long long;
+#else
+    using Socket = int;
+#endif
+
     static void EnableSockets();
     static void DisableSockets();
+
+    /// Ends what a TCP socket is used for on another thread at the moment: reading, writing or
+    /// connecting, also a connect that is only about to start. The socket still has to be closed.
+    static void EndConnection(Socket socket);
 
 private:
     SocketManager();
