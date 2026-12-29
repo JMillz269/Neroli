@@ -101,17 +101,25 @@ enum class TextureCompression : int {
 /// Hooks of the frame generator, which the app provides (see AZFrameGenerating). Textures and
 /// command buffers are passed as the Objective-C objects behind the pointers.
 struct FrameGeneratorHooks {
-    /// Gets ready for frames of this size (the device is an id<MTLDevice>).
-    std::function<bool(void* device, u32 width, u32 height)> prepare;
+    /// Gets ready for frames of this size (the device is an id<MTLDevice>). Returns the
+    /// generation of the slots, a number that is not used again, or 0 when it is not possible.
+    /// Frames still being made keep the slots (and the session) they were started with.
+    std::function<u64(void* device, u32 width, u32 height)> prepare;
     /// A plane of a slot (id<MTLTexture>): 0 luma (R8), 1 chroma (RG8, half size). The frames are
     /// 4:2:0 YCbCr, the only format the interpolation takes. nullptr when there is none.
     std::function<void*(u32 slot, u32 plane)> texture;
+    /// After frames were given up on: the slots become a new generation, with new textures when a
+    /// frame is still being made in the old ones. Returns it, or 0 when that failed.
+    std::function<u64()> renew;
+    /// Lets go of the slots of this generation and of the session, if they are still in use.
+    std::function<void(u64 generation)> finish;
     /// Starts making the frame between `previous` and `current` into `destination` (the planes
     /// must be written already). `frame` numbers the real frame in `current`: the one in
     /// `previous` is `frame` - 1 (two can be on their way at once, and may start in either
-    /// order). `done` is called on another thread when it is finished, with whether it worked.
-    /// Returns false when it could not start (`done` is not called then).
-    std::function<bool(u32 previous, u32 current, u32 destination, u64 frame,
+    /// order). `generation` is that of the slots when the frame was drawn into them. `done` is
+    /// called on another thread when it is finished, with whether it worked. Returns false when it
+    /// could not start, or the slots are of another generation by now (`done` is not called then).
+    std::function<bool(u32 previous, u32 current, u32 destination, u64 frame, u64 generation,
                        std::function<void(bool made)> done)>
         interpolate;
 };

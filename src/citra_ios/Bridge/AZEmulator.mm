@@ -680,19 +680,24 @@ private:
     }
     Metal::FrameGeneratorHooks hooks;
     hooks.prepare = [generator](void* device, u32 width, u32 height) {
-        return [generator prepareWithDevice:(__bridge id<MTLDevice>)device
-                                      width:width
-                                     height:height];
+        return static_cast<u64>([generator prepareWithDevice:(__bridge id<MTLDevice>)device
+                                                       width:width
+                                                      height:height]);
     };
     hooks.texture = [generator](u32 slot, u32 plane) -> void* {
         return (__bridge void*)[generator textureForSlot:slot plane:plane];
     };
+    hooks.renew = [generator] { return static_cast<u64>([generator renewSlots]); };
+    hooks.finish = [generator](u64 generation) {
+        [generator finishGeneration:static_cast<int64_t>(generation)];
+    };
     hooks.interpolate = [generator](u32 previous, u32 current, u32 destination, u64 frame,
-                                    std::function<void(bool)> done) {
+                                    u64 generation, std::function<void(bool)> done) {
         return [generator interpolateFromSlot:previous
                                        toSlot:current
                                      intoSlot:destination
                                         frame:static_cast<int64_t>(frame)
+                                   generation:static_cast<int64_t>(generation)
                                    completion:^(BOOL made) {
                                      done(made);
                                    }] == YES;

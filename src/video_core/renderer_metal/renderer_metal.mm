@@ -899,9 +899,18 @@ public:
     ~RendererMetal() override {
         StopPacer();
         scheduler.Finish();
-        // A made frame may still be on its way to the screen, its callbacks use this renderer.
-        for (int i = 0; i < 200 && fg_busy.load(std::memory_order_acquire); i++) {
+        // A made frame may still be on its way to the screen. One that takes too long is given up
+        // on: its callbacks only use what they share with this renderer (FrameGenerationOrder).
+        for (int i = 0; i < 200 && fg_order->busy.load(std::memory_order_acquire); i++) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        if (fg_order->busy.load(std::memory_order_acquire)) {
+            LOG_WARNING(Render, "Frame generation: a frame is still being made while the game "
+                                "closes, giving it up");
+            GiveUpOnFrames(false);
+        }
+        if (fg_generation != 0 && g_fg_hooks.finish) {
+            g_fg_hooks.finish(fg_generation);
         }
     }
 
@@ -1114,10 +1123,11 @@ private:
     /// the GPU's clock, a game frame and its made frame together take longer than a frame of the
     /// game from start to finish, while still fitting in one frame's time of the GPU. With only one,
     /// every frame that came during that time was dropped (half of them in Majora's Mask 3D).
-    std::atomic<int> fg_busy{0};
     static constexpr int FG_IN_FLIGHT = 2;
     /// Shows the frames in the order they were started, whichever callback comes first (the
-    /// interpolation's queue, the game's queue, VideoToolbox), one at a time.
+    /// interpolation's queue, the game's queue, VideoToolbox), one at a time. The callbacks share
+    /// it with the renderer and use nothing else of it: the callback of a frame that was given up
+    /// on can come at any time, also after the game was closed and the renderer is gone.
     struct FrameGenerationOrder {
         std::mutex mutex;
         u64 issued = 0;    ///< Frames started
@@ -1125,6 +1135,17 @@ private:
         bool draining = false;
         std::map<u64, std::function<void()>> ready;
         std::deque<double> starts; ///< When the frames not yet shown were started
+        std::atomic<int> busy{0};  ///< Frames being made, or being shown
+        /// When the oldest of them was started (steady clock seconds), 0 without any.
+        std::atomic<double> busy_since{0.0};
+        /// Goes up when frames are given up on: the callbacks of older ones do nothing then.
+        std::atomic<u32> epoch{0};
+        /// Made frames that failed in a row: when the interpolation rejects every frame, stop.
+        std::atomic<u32> failures{0};
+        /// When the last real frame is set to reach the screen (CACurrentMediaTime), which spaces
+        /// the frames after it evenly.
+        std::atomic<double> last_real_time{0.0};
+        std::atomic<u64> event_value{0}; ///< The last value of fg_event
     };
     std::shared_ptr<FrameGenerationOrder> fg_order = std::make_shared<FrameGenerationOrder>();
     /// A frame's place in that order.
@@ -1137,17 +1158,12 @@ private:
         std::function<void(std::function<void()> show)> deliver;
     };
     Turn TakeTurn();
-    /// Frames being made whose callbacks have not come for too long: they are left out.
-    void GiveUpOnFrames();
-    /// When the frame in progress was started (steady clock seconds), and a counter that makes
-    /// the callbacks of a frame given up on (see RenderGenerated) do nothing.
-    std::atomic<double> fg_busy_since{0.0};
-    std::atomic<u32> fg_epoch{0};
-    /// Made frames that failed in a row: when the interpolation rejects every frame, stop.
-    std::atomic<u32> fg_failures{0};
-    /// When the last real frame is set to reach the screen (CACurrentMediaTime), which spaces the
-    /// frames after it evenly. Used by the callbacks that show the frames.
-    std::atomic<double> fg_last_real_time{0.0};
+    /// Frames being made whose callbacks have not come for too long: they are left out. They may
+    /// still be written, so the frames after them get slots of their own (`renew_slots`, not
+    /// needed when the slots are replaced or let go of anyway).
+    void GiveUpOnFrames(bool renew_slots);
+    /// The slots in use (FrameGeneratorHooks::prepare), 0 without any.
+    u64 fg_generation{};
     u32 fg_swaps{};      ///< SwapBuffers calls (60 per second of emulation)
     u32 fg_last_swaps{}; ///< fg_swaps at the previous new frame
     u32 plain_last_swaps{}; ///< fg_swaps at the previous frame shown without frame generation
@@ -1179,7 +1195,6 @@ private:
     /// The same for the made and real frames of frame generation, which are handed over from the
     /// callbacks of the interpolation (one frame at a time, so the values stay in order).
     id<MTLEvent> fg_event = nil;
-    std::atomic<u64> fg_event_value{0};
     u32 fg_swaps_before{0}; ///< Refreshes the game's frame before lasted (UseFrameGeneration)
     f32 fg_cadence{1.0f}; ///< Swaps per new frame of the game, smoothed: 2 for a 30 FPS game
     bool fg_hz_warned{};  ///< Logged that a 60 FPS game needs a 120 Hz display
@@ -2324,7 +2339,7 @@ void RendererMetal::RenderToLayer(CAMetalLayer* target, const Layout::Framebuffe
                      "ready {}, busy {})",
                      describe(0), describe(2), layout.width, layout.height,
                      GetQualityOptions().frame_generation, fg_pacer_link != nil ? "on" : "off",
-                     fg_ready, fg_busy.load(std::memory_order_relaxed));
+                     fg_ready, fg_order->busy.load(std::memory_order_relaxed));
         }
     }
 
@@ -2570,7 +2585,8 @@ void RendererMetal::AdaptFrameGeneration() {
 
 bool RendererMetal::UseFrameGeneration(const Layout::FramebufferLayout& layout) {
     const int mode = GetQualityOptions().frame_generation;
-    if (mode <= 0 || !g_fg_hooks.prepare || !g_fg_hooks.texture || !g_fg_hooks.interpolate) {
+    if (mode <= 0 || !g_fg_hooks.prepare || !g_fg_hooks.texture || !g_fg_hooks.renew ||
+        !g_fg_hooks.interpolate) {
         fg_prev = -1;
         return false;
     }
@@ -2650,12 +2666,15 @@ bool RendererMetal::UseFrameGeneration(const Layout::FramebufferLayout& layout) 
         // replacing all of it under that frame showed half a picture of unset planes (purple)
         // and froze the game. Stop the pacing and wait (bounded) for the last frame first.
         StopPacer();
-        for (int i = 0; i < 250 && fg_busy.load(std::memory_order_acquire); i++) {
+        for (int i = 0; i < 250 && fg_order->busy.load(std::memory_order_acquire); i++) {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
-        if (fg_busy.load(std::memory_order_acquire)) {
-            LOG_WARNING(Render, "Frame generation: the last frame is still being made, changing "
-                                "the size anyway");
+        if (fg_order->busy.load(std::memory_order_acquire)) {
+            // It keeps the session and the slots it was started with (they go once it is done),
+            // and must not be shown in the new arrangement.
+            LOG_WARNING(Render, "Frame generation: the last frame is still being made, giving it "
+                                "up and changing the size anyway");
+            GiveUpOnFrames(false);
         }
         fg_size = size;
         fg_metalfx = GetQualityOptions().frame_generation_metalfx;
@@ -2667,7 +2686,7 @@ bool RendererMetal::UseFrameGeneration(const Layout::FramebufferLayout& layout) 
         fg_screens = screens;
         fg_prev = -1;
         fg_ready = false;
-        fg_failures.store(0, std::memory_order_relaxed);
+        fg_order->failures.store(0, std::memory_order_relaxed);
         // The interpolation works on a copy of the chosen size (half the size is about a quarter
         // of the work), and the made frame is scaled back up. Only the chosen size: when the
         // interpolation refuses it, frame generation stays off rather than picking another size.
@@ -2693,8 +2712,9 @@ bool RendererMetal::UseFrameGeneration(const Layout::FramebufferLayout& layout) 
                 round_up(static_cast<u32>(std::ceil(screens.GetWidth() * sx))), 64u, width);
             const u32 slot_height = std::clamp(
                 round_up(static_cast<u32>(std::ceil(screens.GetHeight() * sy))), 64u, height);
-            if (g_fg_hooks.prepare((__bridge void*)instance.GetDevice(), slot_width,
-                                   slot_height)) {
+            fg_generation = g_fg_hooks.prepare((__bridge void*)instance.GetDevice(), slot_width,
+                                               slot_height);
+            if (fg_generation != 0) {
                 fg_slot_width = slot_width;
                 fg_slot_height = slot_height;
                 // The slot covers a little more than the screens (the rounding up).
@@ -2734,7 +2754,7 @@ bool RendererMetal::UseFrameGeneration(const Layout::FramebufferLayout& layout) 
             LOG_WARNING(Render, "Frame generation is not available for this screen size");
         }
     }
-    if (fg_ready && fg_failures.load(std::memory_order_relaxed) >= 120) {
+    if (fg_ready && fg_order->failures.load(std::memory_order_relaxed) >= 120) {
         LOG_WARNING(Render, "Frame generation stopped: the interpolation rejected 120 frames in a "
                             "row");
         fg_ready = false;
@@ -4920,18 +4940,17 @@ bool RendererMetal::EncodeMetalFX(__strong id<MTLCommandBuffer>& buffer, id<MTLT
 
 RendererMetal::Turn RendererMetal::TakeTurn() {
     const std::shared_ptr<FrameGenerationOrder> order = fg_order;
-    std::atomic<int>* busy = &fg_busy;
-    std::atomic<double>* busy_since = &fg_busy_since;
     u64 sequence;
     {
         std::scoped_lock lock{order->mutex};
         sequence = order->issued++;
         order->starts.push_back(CACurrentMediaTime());
-        busy_since->store(order->starts.front(), std::memory_order_relaxed);
-        busy->store(static_cast<int>(order->issued - order->next) + (order->draining ? 1 : 0),
-                    std::memory_order_release);
+        order->busy_since.store(order->starts.front(), std::memory_order_relaxed);
+        order->busy.store(static_cast<int>(order->issued - order->next) +
+                              (order->draining ? 1 : 0),
+                          std::memory_order_release);
     }
-    return {sequence, [order, busy, busy_since, sequence](std::function<void()> fn) {
+    return {sequence, [order, sequence](std::function<void()> fn) {
                 std::unique_lock lock{order->mutex};
                 if (sequence < order->next) {
                     return; // Given up on
@@ -4952,32 +4971,40 @@ RendererMetal::Turn RendererMetal::TakeTurn() {
                     if (!order->starts.empty()) {
                         order->starts.pop_front();
                     }
-                    busy_since->store(order->starts.empty() ? 0.0 : order->starts.front(),
-                                      std::memory_order_relaxed);
+                    order->busy_since.store(order->starts.empty() ? 0.0 : order->starts.front(),
+                                            std::memory_order_relaxed);
                     lock.unlock();
                     show_now();
                     lock.lock();
                 }
                 order->draining = false;
-                busy->store(static_cast<int>(order->issued - order->next),
-                            std::memory_order_release);
+                order->busy.store(static_cast<int>(order->issued - order->next),
+                                  std::memory_order_release);
             }};
 }
 
-void RendererMetal::GiveUpOnFrames() {
-    fg_epoch.fetch_add(1, std::memory_order_acq_rel);
+void RendererMetal::GiveUpOnFrames(bool renew_slots) {
+    fg_order->epoch.fetch_add(1, std::memory_order_acq_rel);
     {
         // Every frame still on its way is given up on: their callbacks do nothing.
         std::scoped_lock lock{fg_order->mutex};
         fg_order->next = fg_order->issued;
         fg_order->ready.clear();
         fg_order->starts.clear();
-        fg_busy_since.store(0.0, std::memory_order_relaxed);
-        fg_busy.store(fg_order->draining ? 1 : 0, std::memory_order_release);
+        fg_order->busy_since.store(0.0, std::memory_order_relaxed);
+        fg_order->busy.store(fg_order->draining ? 1 : 0, std::memory_order_release);
     }
     if (fg_pacer) {
         std::scoped_lock lock{fg_pacer->mutex};
         fg_pacer->behind.clear();
+    }
+    if (renew_slots && fg_generation != 0) {
+        // VideoToolbox may still write the frames given up on, and the ring comes back to their
+        // slots a few frames later. The frames from here on get new ones, without a frame before
+        // them, and one that was only waiting for the GPU is not started any more. (Without new
+        // ones, frame generation stops: RenderGenerated finds no slots.)
+        fg_generation = g_fg_hooks.renew();
+        fg_prev = -1;
     }
 }
 
@@ -4995,18 +5022,18 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
         std::scoped_lock lock{fg_pacer->mutex};
         in_flight_limit += static_cast<int>(fg_pacer->behind.size());
     }
-    if (fg_busy.load(std::memory_order_acquire) >= in_flight_limit) {
+    if (fg_order->busy.load(std::memory_order_acquire) >= in_flight_limit) {
         // A frame whose interpolation never reports back (seen as both screens staying black
         // while the game runs on) must not hold every later frame back forever: after a while
         // it is given up on, and its callbacks, should they ever come, do nothing.
-        const double since = fg_busy_since.load(std::memory_order_relaxed);
+        const double since = fg_order->busy_since.load(std::memory_order_relaxed);
         const double now_s = CACurrentMediaTime();
         if (since > 0.0 && now_s - since > 0.5) {
             LOG_WARNING(Render, "Frame generation: a frame did not finish in {:.0f} ms, "
                                 "giving it up",
                         (now_s - since) * 1000.0);
-            GiveUpOnFrames();
-            fg_failures.fetch_add(30, std::memory_order_relaxed);
+            GiveUpOnFrames(true);
+            fg_order->failures.fetch_add(30, std::memory_order_relaxed);
         } else {
             Stats().fg_skipped.fetch_add(1, std::memory_order_relaxed);
             Stats().adapt_fg_skipped.fetch_add(1, std::memory_order_relaxed);
@@ -5500,10 +5527,9 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
     const Turn turn = TakeTurn();
     const u64 sequence = turn.sequence;
     const auto deliver = turn.deliver;
-    const u32 epoch = fg_epoch.load(std::memory_order_acquire);
-    std::atomic<u32>* epoch_now = &fg_epoch;
-    std::atomic<u32>* failures = &fg_failures;
-    std::atomic<double>* last_real_time = &fg_last_real_time;
+    const std::shared_ptr<FrameGenerationOrder> order = fg_order;
+    const u32 epoch = order->epoch.load(std::memory_order_acquire);
+    const u64 generation = fg_generation;
     id<MTLCommandQueue> queue = instance.GetCommandQueue();
     // With the Metal 4 renderer the frames are written on the Metal 4 queue, and show runs once
     // that work is done (from its completion handlers). What show itself draws (a VideoToolbox
@@ -5517,7 +5543,6 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
         fg_event = [instance.GetDevice() newEvent];
     }
     id<MTLEvent> present_event = fg_event;
-    std::atomic<u64>* present_value = &fg_event_value;
     // Display-driven pacing: the frames go to the display link instead of being presented here.
     const bool paced = GetQualityOptions().frame_generation_display_paced && StartPacer(target);
     const std::shared_ptr<DisplayPacer> pacer = paced ? fg_pacer : nullptr;
@@ -5546,7 +5571,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
     // Shows the made frame (when there is one) and the real one. Runs on a callback thread, which
     // is where the waits for drawables happen, not on the emulation thread.
     const auto show = std::make_shared<std::function<void(bool)>>([=](bool made) {
-        if (epoch_now->load(std::memory_order_acquire) != epoch) {
+        if (order->epoch.load(std::memory_order_acquire) != epoch) {
             return; // Given up on: a newer frame owns the screen now
         }
         made = made && (use_fx || (between_luma != nil && between_chroma != nil));
@@ -5719,7 +5744,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             // before the frames are handed over, so it is done before the display link draws them.
             // The display link draws them on a queue of its own once this event says they are
             // finished, instead of behind the next frames of the game on this queue.
-            const u64 value = present_value->fetch_add(1, std::memory_order_relaxed) + 1;
+            const u64 value = order->event_value.fetch_add(1, std::memory_order_relaxed) + 1;
             [buffer encodeSignalEvent:present_event value:value];
             commit();
             const DisplayPacer::Frame between{made_texture, width, height, present_event, value};
@@ -5747,7 +5772,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
         const double now = CACurrentMediaTime();
         // A little ahead, the GPU still has to draw the frames.
         const double soonest = now + 0.004;
-        double previous_real = last_real_time->load(std::memory_order_relaxed);
+        double previous_real = order->last_real_time.load(std::memory_order_relaxed);
         if (previous_real < now - 0.1) {
             previous_real = 0.0; // After a pause or a stretch without frame generation
         }
@@ -5774,7 +5799,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
               RecordPresentedTime(presented.presentedTime);
             }];
             queue_present(drawable_current, real_time > now ? real_time : 0.0);
-            last_real_time->store(real_time, std::memory_order_relaxed);
+            order->last_real_time.store(real_time, std::memory_order_relaxed);
         }
         commit();
     });
@@ -5840,7 +5865,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
           }
           Stats().fg_made.fetch_add(1, std::memory_order_relaxed);
           Stats().adapt_fg_made.fetch_add(1, std::memory_order_relaxed);
-          failures->store(0, std::memory_order_relaxed);
+          order->failures.store(0, std::memory_order_relaxed);
           deliver([show] { (*show)(true); });
         }];
         // The game's next frame starts on the GPU once the made frame is done. On two queues the
@@ -5870,9 +5895,13 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
       }
       const auto start = std::chrono::steady_clock::now();
       // The frames' numbers (their place in the order shown), so the interpolation's times stay
-      // right when two frames' callbacks come in the other order.
-      const bool started = interpolate(previous, source, destination, sequence,
-                                       [show, start, failures, deliver](bool ok) {
+      // right when two frames' callbacks come in the other order. The slots' generation: a frame
+      // given up on in the meantime does not start in the slots of the frames after it.
+      const bool started = interpolate(previous, source, destination, sequence, generation,
+                                       [show, start, order, epoch, deliver](bool ok) {
+          if (order->epoch.load(std::memory_order_acquire) != epoch) {
+              return; // Given up on: neither shown nor counted
+          }
           if (ok) {
               const auto took = std::chrono::steady_clock::now() - start;
               const u64 took_ns = static_cast<u64>(
@@ -5882,9 +5911,9 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
               Stats().fg_made.fetch_add(1, std::memory_order_relaxed);
               Stats().fg_made_vt.fetch_add(1, std::memory_order_relaxed);
               Stats().adapt_fg_made.fetch_add(1, std::memory_order_relaxed);
-              failures->store(0, std::memory_order_relaxed);
+              order->failures.store(0, std::memory_order_relaxed);
           } else {
-              failures->fetch_add(1, std::memory_order_relaxed);
+              order->failures.fetch_add(1, std::memory_order_relaxed);
           }
           deliver([show, ok] { (*show)(ok); });
       });
@@ -6102,13 +6131,14 @@ bool RendererMetal::RenderDisplaySynced(CAMetalLayer* target,
             pacer->waiting.pop_front();
         }
     };
-    if (fg_busy.load(std::memory_order_acquire) != 0) {
+    if (fg_order->busy.load(std::memory_order_acquire) != 0) {
         // Frame generation is still making the frames before this one (the game drew faster than
         // 30 FPS for a moment, after a hitch for example). Handed over now it got ahead of them,
         // and an older picture came on screen after it: a flash of a frame that did not belong
         // there. It takes its turn after them, unless one of them never seems to come.
-        const double since = fg_busy_since.load(std::memory_order_relaxed);
-        if (since <= 0.0 || CACurrentMediaTime() - since < 0.2) {
+        const double since = fg_order->busy_since.load(std::memory_order_relaxed);
+        const double waited = since > 0.0 ? CACurrentMediaTime() - since : 0.0;
+        if (waited < 0.2) {
             const u64 value = shown.value;
             {
                 std::scoped_lock lock{fg_pacer->mutex};
@@ -6129,7 +6159,10 @@ bool RendererMetal::RenderDisplaySynced(CAMetalLayer* target,
             });
             return true;
         }
-        GiveUpOnFrames();
+        LOG_WARNING(Render, "Frame generation: a frame did not finish in {:.0f} ms and held back "
+                            "the frames after it, giving it up",
+                    waited * 1000.0);
+        GiveUpOnFrames(true);
     }
     std::scoped_lock lock{fg_pacer->mutex};
     hand_over(std::move(shown));
@@ -6279,7 +6312,7 @@ bool RendererMetal::RenderPacedPlain(const Layout::FramebufferLayout& layout) {
         layout.height != fg_layout_height) {
         return false;
     }
-    if (fg_busy.load(std::memory_order_acquire)) {
+    if (fg_order->busy.load(std::memory_order_acquire)) {
         // A pair is still being made: this frame would get ahead of it.
         return true;
     }
