@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -108,6 +109,8 @@ struct Lane::Impl {
     u64 pending_wait = 0;
     /// One table per render stage, shared by every pass: the encoder takes a copy of the
     /// bindings at each draw, so a table can be changed between draws like classic bindings.
+    /// A classic pass starts with nothing bound, a table keeps what the pass before left in it:
+    /// it is emptied when a pass is opened (EmptyTable).
     id<MTL4ArgumentTable> vertex_table = nil;
     id<MTL4ArgumentTable> fragment_table = nil;
     id<MTL4ArgumentTable> compute_table = nil;
@@ -152,13 +155,38 @@ struct Lane::Impl {
         MTLGPUAddress base = 0;       ///< For buffers: the buffer's address (set*BufferOffset)
         u64 generation = 0;           ///< The command buffer it was noted for
     };
+    /// The indices of a table set since it was last emptied, a bit each.
+    struct TableUse {
+        u32 buffers = 0;
+        u32 textures = 0;
+        u32 samplers = 0;
+    };
+    static_assert(kBufferBinds <= 32 && kTextureBinds <= 32 && kSamplerBinds <= 32);
     struct TableState {
         std::array<Bound, kBufferBinds> buffers{};
         std::array<Bound, kTextureBinds> textures{};
         std::array<Bound, kSamplerBinds> samplers{};
+        TableUse used;
     };
     TableState vertex_bound;
     TableState fragment_bound;
+    TableUse compute_used;
+
+    /// Takes everything out of a table that was set. A shader reading an index its pass did not
+    /// set gets nothing, as on classic Metal, not what another pass had there (by now perhaps
+    /// something freed, or not resident).
+    static void EmptyTable(id<MTL4ArgumentTable> table, TableUse& used) {
+        for (u32 left = used.buffers; left != 0; left &= left - 1) {
+            [table setAddress:0 atIndex:std::countr_zero(left)];
+        }
+        for (u32 left = used.textures; left != 0; left &= left - 1) {
+            [table setTexture:MTLResourceID{} atIndex:std::countr_zero(left)];
+        }
+        for (u32 left = used.samplers; left != 0; left &= left - 1) {
+            [table setSamplerState:MTLResourceID{} atIndex:std::countr_zero(left)];
+        }
+        used = {};
+    }
 
     /// What lane work since the last copy queue barrier read and wrote (by memory: a view counts
     /// as its parent, a buffer texture as its buffer). A copy that conflicts with it waits for
@@ -532,6 +560,7 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
     }
     _lane->UseBuffer(buffer);
     _lane->vertex_bound.buffers[index].base = buffer != nil ? buffer.gpuAddress : 0;
+    _lane->vertex_bound.used.buffers |= 1u << index;
     [_lane->vertex_table setAddress:buffer != nil ? buffer.gpuAddress + offset : 0 atIndex:index];
 }
 
@@ -552,6 +581,7 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
         return;
     }
     _lane->vertex_bound.buffers[index] = {};
+    _lane->vertex_bound.used.buffers |= 1u << index;
     [_lane->vertex_table setAddress:_lane->Upload(bytes, length) atIndex:index];
 }
 
@@ -559,6 +589,7 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
     _lane->NoteRead(_lane->TextureKey(texture));
     if (index < kTextureBinds &&
         !_lane->AlreadyBound(_lane->vertex_bound.textures[index], texture)) {
+        _lane->vertex_bound.used.textures |= 1u << index;
         [_lane->vertex_table setTexture:_lane->TextureID(texture) atIndex:index];
     }
 }
@@ -566,6 +597,7 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
 - (void)setVertexSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
     if (index < kSamplerBinds &&
         !_lane->AlreadyBound(_lane->vertex_bound.samplers[index], sampler)) {
+        _lane->vertex_bound.used.samplers |= 1u << index;
         [_lane->vertex_table setSamplerState:_lane->SamplerID(sampler) atIndex:index];
     }
 }
@@ -584,6 +616,7 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
     }
     _lane->UseBuffer(buffer);
     _lane->fragment_bound.buffers[index].base = buffer != nil ? buffer.gpuAddress : 0;
+    _lane->fragment_bound.used.buffers |= 1u << index;
     [_lane->fragment_table setAddress:buffer != nil ? buffer.gpuAddress + offset : 0
                               atIndex:index];
 }
@@ -605,6 +638,7 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
         return;
     }
     _lane->fragment_bound.buffers[index] = {};
+    _lane->fragment_bound.used.buffers |= 1u << index;
     [_lane->fragment_table setAddress:_lane->Upload(bytes, length) atIndex:index];
 }
 
@@ -612,6 +646,7 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
     _lane->NoteRead(_lane->TextureKey(texture));
     if (index < kTextureBinds &&
         !_lane->AlreadyBound(_lane->fragment_bound.textures[index], texture)) {
+        _lane->fragment_bound.used.textures |= 1u << index;
         [_lane->fragment_table setTexture:_lane->TextureID(texture) atIndex:index];
     }
 }
@@ -619,6 +654,7 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
     if (index < kSamplerBinds &&
         !_lane->AlreadyBound(_lane->fragment_bound.samplers[index], sampler)) {
+        _lane->fragment_bound.used.samplers |= 1u << index;
         [_lane->fragment_table setSamplerState:_lane->SamplerID(sampler) atIndex:index];
     }
 }
@@ -1055,11 +1091,13 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
         return;
     }
     _lane->NoteWrite(_lane->TextureKey(texture));
+    _lane->compute_used.textures |= 1u << index;
     [_lane->compute_table setTexture:_lane->TextureID(texture) atIndex:index];
 }
 
 - (void)setSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
     if (index < kSamplerBinds) {
+        _lane->compute_used.samplers |= 1u << index;
         [_lane->compute_table setSamplerState:_lane->SamplerID(sampler) atIndex:index];
     }
 }
@@ -1074,6 +1112,7 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
         _lane->buffer_copied = true; // A shader may write it; vertex work after waits for it
     }
     _bufferBase[index] = buffer != nil ? buffer.gpuAddress : 0;
+    _lane->compute_used.buffers |= 1u << index;
     [_lane->compute_table setAddress:buffer != nil ? buffer.gpuAddress + offset : 0
                              atIndex:index];
 }
@@ -1089,6 +1128,7 @@ MTLGPUAddress Lane::Impl::Upload(const void* bytes, NSUInteger length) {
         return;
     }
     _bufferBase[index] = 0;
+    _lane->compute_used.buffers |= 1u << index;
     [_lane->compute_table setAddress:_lane->Upload(bytes, length) atIndex:index];
 }
 
@@ -1420,6 +1460,10 @@ id<MTLRenderCommandEncoder> Lane::OpenRenderEncoder(MTLRenderPassDescriptor* des
     [encoder barrierAfterQueueStages:kAllWork
                         beforeStages:before
                    visibilityOptions:MTL4VisibilityOptionDevice];
+    Impl::EmptyTable(impl->vertex_table, impl->vertex_bound.used);
+    Impl::EmptyTable(impl->fragment_table, impl->fragment_bound.used);
+    impl->vertex_bound = {};
+    impl->fragment_bound = {};
     [encoder setArgumentTable:impl->vertex_table atStages:MTLRenderStageVertex];
     [encoder setArgumentTable:impl->fragment_table atStages:MTLRenderStageFragment];
     AZM4RenderEncoder* adapter = [[AZM4RenderEncoder alloc] initWithLane:impl.get()
@@ -1472,6 +1516,7 @@ id<MTLComputeCommandEncoder> Lane::OpenComputeEncoder() {
     [encoder barrierAfterQueueStages:kAllWork
                         beforeStages:kCopyWork
                    visibilityOptions:MTL4VisibilityOptionDevice];
+    Impl::EmptyTable(impl->compute_table, impl->compute_used);
     [encoder setArgumentTable:impl->compute_table];
     // As after a copy's queue barrier: what came before is done for later dispatches and copies.
     impl->read_since.clear();
