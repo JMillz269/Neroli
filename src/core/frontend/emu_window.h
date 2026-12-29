@@ -5,6 +5,7 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
 #include <tuple>
 #include <utility>
 
@@ -241,9 +242,19 @@ public:
 
     /**
      * Gets the framebuffer layout (width, height, and screen regions)
-     * @note This method is thread-safe
+     * @note Only for the thread that updates the layout. Other threads could see one that is half
+     * replaced, they use GetFramebufferLayoutCopy.
      */
     const Layout::FramebufferLayout& GetFramebufferLayout() const {
+        return framebuffer_layout;
+    }
+
+    /**
+     * Gets a copy of the framebuffer layout, never of one that is just being replaced
+     * @note This method is thread-safe
+     */
+    Layout::FramebufferLayout GetFramebufferLayoutCopy() const {
+        std::scoped_lock lock{framebuffer_layout_mutex};
         return framebuffer_layout;
     }
 
@@ -315,6 +326,7 @@ protected:
      * @note EmuWindow implementations will usually use this in window resize event handlers.
      */
     void NotifyFramebufferLayoutChanged(const Layout::FramebufferLayout& layout) {
+        std::scoped_lock lock{framebuffer_layout_mutex};
         framebuffer_layout = layout;
     }
 
@@ -336,6 +348,8 @@ private:
     void CreateTouchState();
 
     Layout::FramebufferLayout framebuffer_layout; ///< Current framebuffer layout
+    /// Held to write the layout, and to read it on another thread than the one that writes it.
+    mutable std::mutex framebuffer_layout_mutex;
 
     WindowConfig config{};        ///< Internal configuration (changes pending for being applied in
                                   /// ProcessConfigurationChanges)
@@ -346,7 +360,12 @@ private:
     /**
      * Clip the provided coordinates to be inside the touchscreen area.
      */
-    std::tuple<unsigned, unsigned> ClipToTouchScreen(unsigned new_x, unsigned new_y) const;
+    std::tuple<unsigned, unsigned> ClipToTouchScreen(const Layout::FramebufferLayout& layout,
+                                                     unsigned new_x, unsigned new_y) const;
+
+    /// TouchPressed with the layout the coordinates are for.
+    bool PressTouchScreen(const Layout::FramebufferLayout& layout, unsigned framebuffer_x,
+                          unsigned framebuffer_y);
 
     void UpdateMinimumWindowSize(std::pair<unsigned, unsigned> min_size);
 };

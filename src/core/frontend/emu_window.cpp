@@ -94,7 +94,8 @@ Settings::StereoRenderOption EmuWindow::get3DMode() const {
     return render_3d_mode;
 }
 
-std::tuple<unsigned, unsigned> EmuWindow::ClipToTouchScreen(unsigned new_x, unsigned new_y) const {
+std::tuple<unsigned, unsigned> EmuWindow::ClipToTouchScreen(
+    const Layout::FramebufferLayout& framebuffer_layout, unsigned new_x, unsigned new_y) const {
 
     Settings::StereoRenderOption render_3d_mode = get3DMode();
 
@@ -132,6 +133,12 @@ void EmuWindow::CreateTouchState() {
 }
 
 bool EmuWindow::TouchPressed(unsigned framebuffer_x, unsigned framebuffer_y) {
+    // Touches come from the frontend's thread, the layout may be replaced on another one.
+    return PressTouchScreen(GetFramebufferLayoutCopy(), framebuffer_x, framebuffer_y);
+}
+
+bool EmuWindow::PressTouchScreen(const Layout::FramebufferLayout& framebuffer_layout,
+                                 unsigned framebuffer_x, unsigned framebuffer_y) {
     if (!framebuffer_layout.IsWithinTouchscreen(framebuffer_x, framebuffer_y))
         return false;
     Settings::StereoRenderOption render_3d_mode = get3DMode();
@@ -188,10 +195,12 @@ void EmuWindow::TouchMoved(unsigned framebuffer_x, unsigned framebuffer_y) {
     if (!touch_state->touch_pressed)
         return;
 
-    if (!framebuffer_layout.IsWithinTouchscreen(framebuffer_x, framebuffer_y))
-        std::tie(framebuffer_x, framebuffer_y) = ClipToTouchScreen(framebuffer_x, framebuffer_y);
+    const Layout::FramebufferLayout layout = GetFramebufferLayoutCopy();
+    if (!layout.IsWithinTouchscreen(framebuffer_x, framebuffer_y))
+        std::tie(framebuffer_x, framebuffer_y) =
+            ClipToTouchScreen(layout, framebuffer_x, framebuffer_y);
 
-    TouchPressed(framebuffer_x, framebuffer_y);
+    PressTouchScreen(layout, framebuffer_x, framebuffer_y);
 }
 
 void EmuWindow::UpdateCurrentFramebufferLayout(u32 width, u32 height, bool is_portrait_mode) {

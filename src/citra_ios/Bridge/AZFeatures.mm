@@ -1154,15 +1154,8 @@ static void (^g_movie_finished)(void) = nil;
               });
           },
           info.default_metadata);
-      NSFileManager* files = [NSFileManager defaultManager];
-      if (!ok) {
-          FileUtil::Delete(partial_path);
-          finish(AZCompressStatusFailed, nil);
-          return;
-      }
-      [files removeItemAtPath:output error:nil];
-      NSError* error = nil;
-      if (![files moveItemAtPath:partial toPath:output error:&error]) {
+      // It takes the place of an older one in one step, which stays when something goes wrong.
+      if (!ok || rename(partial_path.c_str(), output.fileSystemRepresentation) != 0) {
           FileUtil::Delete(partial_path);
           finish(AZCompressStatusFailed, nil);
           return;

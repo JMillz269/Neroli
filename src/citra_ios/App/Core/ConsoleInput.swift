@@ -6,6 +6,7 @@ import AzaharCore
 import CoreMotion
 import GameController
 import UIKit
+import os
 
 /// 3DS buttons, raw values match AZButton / Settings::NativeButton.
 enum ConsoleButton: Int, CaseIterable {
@@ -490,7 +491,12 @@ final class GameControllerInput {
 /// Feeds the device accelerometer and gyroscope to the emulated 3DS motion sensors.
 final class MotionInput {
     private let manager = CMMotionManager()
-    private let queue = OperationQueue()
+    private let queue: OperationQueue = {
+        let queue = OperationQueue()
+        // One after the other, or an older reading could come after a newer one.
+        queue.maxConcurrentOperationCount = 1
+        return queue
+    }()
 
     func start() {
         guard manager.isDeviceMotionAvailable, !manager.isDeviceMotionActive else { return }
@@ -532,6 +538,12 @@ final class MotionInput {
         manager.stopDeviceMotionUpdates()
     }
 
-    /// Interface orientation, updated from the main thread by the emulation view.
-    static var orientation: UIInterfaceOrientation = .portrait
+    /// Interface orientation, updated from the main thread by the emulation view and read for
+    /// every reading of the sensors on their queue.
+    static var orientation: UIInterfaceOrientation {
+        get { currentOrientation.withLock { $0 } }
+        set { currentOrientation.withLock { $0 = newValue } }
+    }
+    private static let currentOrientation =
+        OSAllocatedUnfairLock(initialState: UIInterfaceOrientation.portrait)
 }

@@ -1898,9 +1898,11 @@ private:
     _displayFps = 0.0;
     _state = AZEmulationStateStopped;
 
-    const bool requested = _stopRequested.load();
+    if (_stopRequested.load()) {
+        return; // stop does the rest, and the next game may have its window already
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
-      if (self->_thread.joinable() && !requested) {
+      if (self->_thread.joinable()) {
           self->_thread.join();
       }
       self->_window.reset();
@@ -1908,7 +1910,7 @@ private:
           std::scoped_lock lock{self->_surfaceMutex};
           self->_secondaryWindow.reset();
       }
-      if (!requested && self.onStopped) {
+      if (self.onStopped) {
           self.onStopped(error);
       }
     });
@@ -1967,7 +1969,7 @@ private:
     if (!_window) {
         return nil;
     }
-    const auto layout = _window->GetFramebufferLayout();
+    const auto layout = _window->GetFramebufferLayoutCopy();
     if (layout.width == 0 || layout.height == 0) {
         return nil;
     }
@@ -1988,7 +1990,7 @@ private:
     if (!_window) {
         return CGRectZero;
     }
-    const auto layout = _window->GetFramebufferLayout();
+    const auto layout = _window->GetFramebufferLayoutCopy();
     const auto& screen = layout.bottom_screen;
     if (screen.GetWidth() == 0 || screen.GetHeight() == 0) {
         return CGRectZero;

@@ -220,23 +220,38 @@ final class GameLibrary: ObservableObject {
             let target = destination.appendingPathComponent(name)
             guard target.standardizedFileURL != url.standardizedFileURL else { continue }
             do {
-                if fileManager.fileExists(atPath: target.path) {
-                    try fileManager.removeItem(at: target)
-                }
-                if isInTemporaryDirectory(url) {
-                    do {
-                        try fileManager.moveItem(at: url, to: target)
-                        continue
-                    } catch {
-                        // Fall through to a plain copy.
-                    }
-                }
-                try fileManager.copyItem(at: url, to: target)
+                try place(url, at: target)
             } catch {
                 failures.append("\(name): \(error.localizedDescription)")
             }
         }
         return failures
+    }
+
+    /// Moves (the copies made by the document picker) or copies a file to its place. It gets its
+    /// name only once all of it is there: until then a file that has the name stays, and when
+    /// something goes wrong (the storage is full) nothing is left of the new one.
+    nonisolated private static func place(_ url: URL, at target: URL) throws {
+        let fileManager = FileManager.default
+        // Not listed in the library, like the unfinished files of the compressor.
+        let partial = target.appendingPathExtension("partial")
+        try? fileManager.removeItem(at: partial)
+        defer { try? fileManager.removeItem(at: partial) }
+        let moved = isInTemporaryDirectory(url)
+            && (try? fileManager.moveItem(at: url, to: partial)) != nil
+        if !moved {
+            try fileManager.copyItem(at: url, to: partial)
+            let size = { (file: URL) in
+                try fileManager.attributesOfItem(atPath: file.path)[.size] as? NSNumber
+            }
+            guard try size(partial) == size(url) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+        }
+        // Takes the place of a file with that name in one step.
+        guard rename(partial.path, target.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 
     nonisolated static func isInTemporaryDirectory(_ url: URL) -> Bool {

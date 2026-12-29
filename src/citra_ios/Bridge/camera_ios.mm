@@ -91,6 +91,15 @@ namespace Camera {
 
 namespace {
 
+/// Sessions are started and stopped one after the other, in the order asked for: one that is
+/// stopped and started again at once would otherwise meet the old one still running, and a stop
+/// could come before the start it was for.
+dispatch_queue_t SessionQueue() {
+    static dispatch_queue_t queue =
+        dispatch_queue_create("azahar.camera.sessions", DISPATCH_QUEUE_SERIAL);
+    return queue;
+}
+
 /// Interface orientation the app is shown in, set by the app (see IOSCamera::SetOrientation).
 std::atomic<int> g_video_orientation{static_cast<int>(AVCaptureVideoOrientationLandscapeRight)};
 
@@ -98,16 +107,20 @@ class IOSCamera final : public CameraInterface {
 public:
     IOSCamera(bool front, const Service::CAM::Flip& flip)
         : front_camera{front}, store{std::make_shared<FrameStore>()},
-          alive{std::make_shared<std::atomic<bool>>(true)} {
+          life{std::make_shared<Life>()} {
         using namespace Service::CAM;
         basic_flip_horizontal = flip == Flip::Horizontal || flip == Flip::Reverse;
         basic_flip_vertical = flip == Flip::Vertical || flip == Flip::Reverse;
-        flip_horizontal = basic_flip_horizontal;
-        flip_vertical = basic_flip_vertical;
+        picture.flip_horizontal = basic_flip_horizontal;
+        picture.flip_vertical = basic_flip_vertical;
     }
 
     ~IOSCamera() override {
-        alive->store(false);
+        {
+            // An answer to the permission question that is just being handled is waited for.
+            std::scoped_lock lock{life->mutex};
+            life->alive = false;
+        }
         StopCapture();
     }
 
@@ -121,10 +134,11 @@ public:
         if (status == AVAuthorizationStatusNotDetermined) {
             // Asks the user, the capture starts once the answer is yes (unless the camera was
             // closed meanwhile).
-            auto still_alive = alive;
+            const std::shared_ptr<Life> camera_life = life;
             [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo
                                      completionHandler:^(BOOL granted) {
-                                       if (!still_alive->load()) {
+                                       std::scoped_lock lock{camera_life->mutex};
+                                       if (!camera_life->alive) {
                                            return;
                                        }
                                        if (granted) {
@@ -149,34 +163,40 @@ public:
             running = session;
             session = nil;
             delegate = nil;
+            // The next session gets a store of its own: this one may still deliver a frame.
+            store = std::make_shared<FrameStore>();
         }
         if (running != nil) {
             // Stopping can take a while, don't block the emulation.
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            dispatch_async(SessionQueue(), ^{
               [running stopRunning];
             });
         }
-        store->Reset();
     }
 
     void SetResolution(const Service::CAM::Resolution& resolution) override {
-        width = resolution.width;
-        height = resolution.height;
+        std::scoped_lock lock{picture_mutex};
+        picture.width = resolution.width;
+        picture.height = resolution.height;
     }
 
     void SetFlip(Service::CAM::Flip flip) override {
         using namespace Service::CAM;
-        flip_horizontal =
+        std::scoped_lock lock{picture_mutex};
+        picture.flip_horizontal =
             basic_flip_horizontal ^ (flip == Flip::Horizontal || flip == Flip::Reverse);
-        flip_vertical = basic_flip_vertical ^ (flip == Flip::Vertical || flip == Flip::Reverse);
+        picture.flip_vertical =
+            basic_flip_vertical ^ (flip == Flip::Vertical || flip == Flip::Reverse);
     }
 
     void SetEffect(Service::CAM::Effect effect) override {
-        this->effect = effect;
+        std::scoped_lock lock{picture_mutex};
+        picture.effect = effect;
     }
 
     void SetFormat(Service::CAM::OutputFormat format) override {
-        output_rgb = format == Service::CAM::OutputFormat::RGB565;
+        std::scoped_lock lock{picture_mutex};
+        picture.output_rgb = format == Service::CAM::OutputFormat::RGB565;
     }
 
     void SetFrameRate(Service::CAM::FrameRate) override {}
@@ -243,25 +263,38 @@ private:
         session = new_session;
         delegate = new_delegate;
         // Starting blocks until the camera runs.
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        dispatch_async(SessionQueue(), ^{
           [new_session startRunning];
         });
     }
 
+    /// Whether the camera is still there, for the answer to the permission question.
+    struct Life {
+        std::mutex mutex;
+        bool alive = true;
+    };
+
+    /// What the game asked for the picture to be like.
+    struct Picture {
+        u32 width = 640;
+        u32 height = 480;
+        bool output_rgb = false;
+        Service::CAM::Effect effect = Service::CAM::Effect::NoEffect;
+        bool flip_horizontal = false;
+        bool flip_vertical = false;
+    };
+
     bool front_camera;
-    std::shared_ptr<FrameStore> store;
-    std::shared_ptr<std::atomic<bool>> alive;
+    std::shared_ptr<FrameStore> store; ///< Guarded by session_mutex
+    std::shared_ptr<Life> life;
     std::mutex session_mutex;
     AVCaptureSession* session = nil;
     AZCameraDelegate* delegate = nil;
     std::atomic<bool> capturing{false};
 
-    u32 width = 640;
-    u32 height = 480;
-    bool output_rgb = false;
-    std::atomic<Service::CAM::Effect> effect{Service::CAM::Effect::NoEffect};
-    bool flip_horizontal = false;
-    bool flip_vertical = false;
+    /// Set by the emulation while a frame may be received on another thread, see ReceiveFrame.
+    std::mutex picture_mutex;
+    Picture picture;
     bool basic_flip_horizontal = false;
     bool basic_flip_vertical = false;
 };
@@ -338,17 +371,39 @@ struct Sampler {
 };
 
 std::vector<u16> IOSCamera::ReceiveFrame() {
+    // The core runs this on a thread of its own, and a game can ask for another size meanwhile:
+    // one frame is made to one set of wishes, its size above all.
+    Picture wanted;
+    {
+        std::scoped_lock lock{picture_mutex};
+        wanted = picture;
+    }
+    const auto [width, height, output_rgb, current_effect, flip_horizontal, flip_vertical] = wanted;
+    std::shared_ptr<FrameStore> frames;
+    {
+        std::scoped_lock lock{session_mutex};
+        frames = store;
+    }
+
     std::vector<u16> output(static_cast<std::size_t>(width) * height);
-    CVPixelBufferRef frame = store->Take();
-    if (frame == nullptr) {
-        // No picture yet: black.
+    CVPixelBufferRef frame = frames->Take();
+    const bool locked =
+        frame != nullptr &&
+        CVPixelBufferLockBaseAddress(frame, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess;
+    if (!locked || CVPixelBufferGetBaseAddress(frame) == nullptr) {
+        // No picture yet, or none that can be read: black.
+        if (locked) {
+            CVPixelBufferUnlockBaseAddress(frame, kCVPixelBufferLock_ReadOnly);
+        }
+        if (frame != nullptr) {
+            CVPixelBufferRelease(frame);
+        }
         if (!output_rgb) {
             std::fill(output.begin(), output.end(), static_cast<u16>(0x8000));
         }
         return output;
     }
 
-    CVPixelBufferLockBaseAddress(frame, kCVPixelBufferLock_ReadOnly);
     const Sampler sampler{static_cast<const u8*>(CVPixelBufferGetBaseAddress(frame)),
                           CVPixelBufferGetBytesPerRow(frame),
                           static_cast<int>(CVPixelBufferGetWidth(frame)),
@@ -362,8 +417,9 @@ std::vector<u16> IOSCamera::ReceiveFrame() {
     const float origin_x = (static_cast<float>(sampler.width) - crop_width) / 2.0f;
     const float origin_y = (static_cast<float>(sampler.height) - crop_height) / 2.0f;
 
-    const Service::CAM::Effect current_effect = effect.load();
-    const auto pixel = [&](u32 x, u32 y, float rgb[3]) {
+    const auto pixel = [&, width = width, height = height, current_effect = current_effect,
+                        flip_horizontal = flip_horizontal,
+                        flip_vertical = flip_vertical](u32 x, u32 y, float rgb[3]) {
         const u32 source_x = flip_horizontal ? width - 1 - x : x;
         const u32 source_y = flip_vertical ? height - 1 - y : y;
         sampler.Sample(origin_x + (static_cast<float>(source_x) + 0.5f) * crop_width / width - 0.5f,

@@ -58,18 +58,14 @@ public:
             return;
         }
 
-        const u8 sample_bytes = std::max<u8>(params.sample_size / 8, 1);
-        const bool is_unsigned = params.sign == Signedness::Unsigned;
-        {
-            std::scoped_lock lock{mutex};
-            queue.clear();
-        }
+        // Held by the block too, which can still be running (or come once more) after the tap was
+        // removed: it only gets at what belongs to its own capture.
+        const auto new_capture = std::make_shared<Capture>(params);
         [input installTapOnBus:0
                     bufferSize:1024
                         format:input_format
                          block:^(AVAudioPCMBuffer* buffer, AVAudioTime*) {
-                           Convert(new_converter, target_format, buffer, sample_bytes,
-                                   is_unsigned);
+                           Convert(new_converter, target_format, buffer, *new_capture);
                          }];
         NSError* error = nil;
         if (![new_engine startAndReturnError:&error]) {
@@ -79,6 +75,7 @@ public:
             return;
         }
         engine = new_engine;
+        capture = new_capture;
     }
 
     void StopSampling() override {
@@ -88,8 +85,7 @@ public:
             [running.inputNode removeTapOnBus:0];
             [running stop];
         }
-        std::scoped_lock lock{mutex};
-        queue.clear();
+        capture.reset();
     }
 
     bool IsSampling() override {
@@ -107,15 +103,34 @@ public:
     }
 
     Samples Read() override {
-        std::scoped_lock lock{mutex};
-        Samples samples(queue.begin(), queue.end());
-        queue.clear();
+        if (capture == nullptr) {
+            return {};
+        }
+        std::scoped_lock lock{capture->mutex};
+        Samples samples(capture->queue.begin(), capture->queue.end());
+        capture->queue.clear();
         return samples;
     }
 
 private:
-    void Convert(AVAudioConverter* converter, AVAudioFormat* target, AVAudioPCMBuffer* input,
-                 u8 sample_bytes, bool is_unsigned) {
+    /// One stretch of recording, from a start to its stop: what it was started with does not
+    /// change, another rate is another capture.
+    struct Capture {
+        explicit Capture(const InputParameters& params)
+            : sample_bytes{std::max<u8>(params.sample_size / 8, 1)},
+              is_unsigned{params.sign == Signedness::Unsigned},
+              limit{static_cast<std::size_t>(params.sample_rate) * sample_bytes} {}
+
+        const u8 sample_bytes;
+        const bool is_unsigned;
+        /// About a second at most is kept, the core reads regularly.
+        const std::size_t limit;
+        std::mutex mutex;
+        std::deque<u8> queue;
+    };
+
+    static void Convert(AVAudioConverter* converter, AVAudioFormat* target,
+                        AVAudioPCMBuffer* input, Capture& capture) {
         const double ratio = target.sampleRate / input.format.sampleRate;
         const AVAudioFrameCount capacity =
             static_cast<AVAudioFrameCount>(input.frameLength * ratio) + 32;
@@ -141,13 +156,13 @@ private:
 
         const s16* source = output.int16ChannelData[0];
         std::vector<u8> bytes;
-        bytes.reserve(output.frameLength * sample_bytes);
+        bytes.reserve(output.frameLength * capture.sample_bytes);
         for (AVAudioFrameCount i = 0; i < output.frameLength; i++) {
             u16 value = static_cast<u16>(source[i]);
-            if (is_unsigned) {
+            if (capture.is_unsigned) {
                 value ^= 0x8000; // Signed to offset binary
             }
-            if (sample_bytes == 1) {
+            if (capture.sample_bytes == 1) {
                 bytes.push_back(static_cast<u8>(value >> 8));
             } else {
                 bytes.push_back(static_cast<u8>(value & 0xFF));
@@ -155,18 +170,15 @@ private:
             }
         }
 
-        std::scoped_lock lock{mutex};
-        queue.insert(queue.end(), bytes.begin(), bytes.end());
-        // Keep about a second at most, the core reads regularly.
-        const std::size_t limit = static_cast<std::size_t>(parameters.sample_rate) * sample_bytes;
-        while (queue.size() > limit) {
-            queue.pop_front();
+        std::scoped_lock lock{capture.mutex};
+        capture.queue.insert(capture.queue.end(), bytes.begin(), bytes.end());
+        while (capture.queue.size() > capture.limit) {
+            capture.queue.pop_front();
         }
     }
 
     AVAudioEngine* engine = nil;
-    std::mutex mutex;
-    std::deque<u8> queue;
+    std::shared_ptr<Capture> capture; ///< What the engine records into
 };
 
 std::unique_ptr<Input> CreateIOSInput(Core::System&, std::string_view) {
