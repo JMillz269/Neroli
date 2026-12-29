@@ -57,6 +57,24 @@ enum SaveManager {
         return formatter.string(from: Date())
     }
 
+    /// Copies a folder to a temporary place and makes sure that all of it got there. The caller
+    /// moves it to where it belongs, so no half of a save is ever found there.
+    private static func stage(_ folder: URL) throws -> URL {
+        let fileManager = FileManager.default
+        let staged = fileManager.temporaryDirectory
+            .appendingPathComponent("save-copy-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try fileManager.copyItem(at: folder, to: staged)
+            guard try ZipArchive.contents(of: staged) == ZipArchive.contents(of: folder) else {
+                throw SaveError.failed("Not all of the save data could be copied.")
+            }
+        } catch {
+            try? fileManager.removeItem(at: staged)
+            throw error
+        }
+        return staged
+    }
+
     /// Copies the save data into a new folder of the backups folder and returns it.
     @discardableResult
     static func export(_ game: Game, suffix: String = "") throws -> URL {
@@ -67,7 +85,9 @@ enum SaveManager {
         do {
             try FileManager.default.createDirectory(at: backupsDirectory,
                                                     withIntermediateDirectories: true)
-            try FileManager.default.copyItem(at: source, to: destination)
+            let staged = try stage(source)
+            defer { try? FileManager.default.removeItem(at: staged) }
+            try FileManager.default.moveItem(at: staged, to: destination)
         } catch {
             throw SaveError.failed(error.localizedDescription)
         }
@@ -122,8 +142,8 @@ enum SaveManager {
             .sorted { $0.lastPathComponent > $1.lastPathComponent }
     }
 
-    /// Replaces the save data of the game with the content of a folder. The save it had is kept
-    /// as a backup first.
+    /// Replaces the save data of the game with the content of a folder or ZIP file. The save it
+    /// had is kept as a backup first, and is only taken away once the new one is there as a whole.
     static func restore(_ game: Game, from folder: URL) throws {
         let fileManager = FileManager.default
         let accessing = folder.startAccessingSecurityScopedResource()
@@ -156,17 +176,28 @@ enum SaveManager {
         }
 
         let target = saveDirectory(of: game)
-        if fileManager.fileExists(atPath: target.path) {
-            try export(game, suffix: " (before restore)")
-            try? fileManager.removeItem(at: target)
-        }
+        let old = fileManager.temporaryDirectory
+            .appendingPathComponent("save-old-\(UUID().uuidString)", isDirectory: true)
         do {
+            let staged = try stage(source)
+            defer { try? fileManager.removeItem(at: staged) }
             try fileManager.createDirectory(at: target.deletingLastPathComponent(),
                                             withIntermediateDirectories: true)
-            try fileManager.copyItem(at: source, to: target)
+            let hadSave = fileManager.fileExists(atPath: target.path)
+            if hadSave {
+                try export(game, suffix: " (before restore)")
+                try fileManager.moveItem(at: target, to: old)
+            }
+            do {
+                try fileManager.moveItem(at: staged, to: target)
+            } catch {
+                if hadSave { try? fileManager.moveItem(at: old, to: target) }
+                throw error
+            }
         } catch {
             throw SaveError.failed(error.localizedDescription)
         }
+        try? fileManager.removeItem(at: old)
     }
 }
 
