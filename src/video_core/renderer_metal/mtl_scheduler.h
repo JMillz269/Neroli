@@ -378,7 +378,7 @@ public:
 
     /// Tick of the latest command buffer known to have completed.
     u64 KnownGpuTick() const {
-        return gpu_tick.load(std::memory_order_acquire);
+        return gpu_tick->load(std::memory_order_acquire);
     }
 
     /// Registers a callback invoked before a command buffer is committed.
@@ -474,7 +474,9 @@ private:
     u64 encoder_generation{};
     u64 current_tick{1};
     u64 presentation_tick{};
-    std::atomic<u64> gpu_tick{0};
+    /// Shared with the command buffers' completion handlers: they may still run after the wait for
+    /// their command buffer is over, also the last one when the game closes.
+    std::shared_ptr<std::atomic<u64>> gpu_tick = std::make_shared<std::atomic<u64>>(0);
     std::deque<std::pair<u64, id<MTLCommandBuffer>>> in_flight;
     std::vector<std::function<void()>> on_submit;
     struct PendingDrawable {

@@ -727,7 +727,7 @@ id<MTLCommandBuffer> Scheduler::ClassicCommandBuffer() {
         const u64 tick = current_tick;
         // The presentation gets a command buffer of its own, see RendererMetal::RenderToLayer.
         const bool is_presentation = tick == presentation_tick;
-        std::atomic<u64>* gpu_tick_ptr = &gpu_tick;
+        const std::shared_ptr<std::atomic<u64>> done_tick = gpu_tick;
         command_buffer_waits = std::make_shared<std::atomic<bool>>(false);
         const std::shared_ptr<std::atomic<bool>> waits = command_buffer_waits;
         [command_buffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
@@ -758,9 +758,9 @@ id<MTLCommandBuffer> Scheduler::ClassicCommandBuffer() {
                   Stats().present_ns.fetch_add(ns, std::memory_order_relaxed);
               }
           }
-          u64 known = gpu_tick_ptr->load(std::memory_order_relaxed);
+          u64 known = done_tick->load(std::memory_order_relaxed);
           while (known < tick &&
-                 !gpu_tick_ptr->compare_exchange_weak(known, tick, std::memory_order_release)) {
+                 !done_tick->compare_exchange_weak(known, tick, std::memory_order_release)) {
           }
         }];
     }
@@ -1869,8 +1869,8 @@ void Scheduler::Wait(u64 tick) {
 
     // Completion handlers may run slightly after waitUntilCompleted returns, make sure the known
     // tick reflects the wait.
-    u64 known = gpu_tick.load(std::memory_order_relaxed);
-    while (known < done_tick && !gpu_tick.compare_exchange_weak(known, done_tick)) {
+    u64 known = gpu_tick->load(std::memory_order_relaxed);
+    while (known < done_tick && !gpu_tick->compare_exchange_weak(known, done_tick)) {
     }
 }
 
@@ -1880,9 +1880,9 @@ void Scheduler::PruneInFlight() {
     while (!lane_ticks.empty() && m4_lane->IsDone(lane_ticks.front().second)) {
         const u64 tick = lane_ticks.front().first;
         lane_ticks.pop_front();
-        u64 known = gpu_tick.load(std::memory_order_relaxed);
+        u64 known = gpu_tick->load(std::memory_order_relaxed);
         while (known < tick &&
-               !gpu_tick.compare_exchange_weak(known, tick, std::memory_order_release)) {
+               !gpu_tick->compare_exchange_weak(known, tick, std::memory_order_release)) {
         }
     }
     while (!in_flight.empty()) {

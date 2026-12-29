@@ -5644,12 +5644,23 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             [draw drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         };
 
+        // Both before anything is drawn. Waiting for one can take up to a second, enough for this
+        // frame to be given up on in the meantime (the size changed, the game closes): then it
+        // must not come on screen after what replaced it.
         id<CAMetalDrawable> drawable_between = nil;
-        if (made && !paced) {
+        id<CAMetalDrawable> drawable_current = nil;
+        if (!paced) {
             @autoreleasepool {
-                drawable_between = [target nextDrawable];
+                if (made) {
+                    drawable_between = [target nextDrawable];
+                }
+                drawable_current = [target nextDrawable];
+            }
+            if (order->epoch.load(std::memory_order_acquire) != epoch) {
+                return;
             }
             use_drawable(drawable_between);
+            use_drawable(drawable_current);
             made = drawable_between != nil;
         }
         if (made && paced) {
@@ -5755,11 +5766,6 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             return;
         }
 
-        id<CAMetalDrawable> drawable_current = nil;
-        @autoreleasepool {
-            drawable_current = [target nextDrawable];
-        }
-        use_drawable(drawable_current);
         if (drawable_current != nil) {
             id<MTLRenderCommandEncoder> draw = begin(drawable_current.texture);
             EncodeFullscreen(draw, color_pipeline, color_sampler, current, width, height);
@@ -6360,8 +6366,20 @@ bool RendererMetal::RenderPacedPlain(const Layout::FramebufferLayout& layout) {
 
 bool RendererMetal::StartPacer(CAMetalLayer* layer) {
     if (@available(iOS 17.0, macOS 14.0, tvOS 17.0, *)) {
-        const int hz = std::clamp(GetQualityOptions().display_hz, 60, 120);
+        const QualityOptions& options = GetQualityOptions();
+        const int hz = std::clamp(options.display_hz, 60, 120);
+        const u32 min_waiting =
+            options.frame_generation > 0 && options.frame_generation_buffer ? 2u : 1u;
+        // Not with frame generation: it already presents a frame every second refresh, and the
+        // copies took GPU time from making frames, which turned frame generation off (Adaptive,
+        // Pause When Behind) in a game that was close to its budget.
+        const bool repeat_frames =
+            options.present_every_refresh && options.frame_generation == 0;
         if (fg_pacer_link != nil && fg_pacer_layer == layer && fg_pacer_hz == hz) {
+            // Frame generation may have been turned on or off since it was started.
+            std::scoped_lock lock{fg_pacer->mutex};
+            fg_pacer->min_waiting = min_waiting;
+            fg_pacer->repeat_frames = repeat_frames;
             return true;
         }
         StopPacer();
@@ -6378,15 +6396,8 @@ bool RendererMetal::StartPacer(CAMetalLayer* layer) {
             // Also for frames made on the Metal 4 queue: they are done, or come with an event.
             pacer->present_queue = [instance.GetDevice() newCommandQueue];
         }
-        pacer->min_waiting =
-            GetQualityOptions().frame_generation > 0 && GetQualityOptions().frame_generation_buffer
-                ? 2u
-                : 1u;
-        // Not with frame generation: it already presents a frame every second refresh, and the
-        // copies took GPU time from making frames, which turned frame generation off (Adaptive,
-        // Pause When Behind) in a game that was close to its budget.
-        pacer->repeat_frames =
-            GetQualityOptions().present_every_refresh && GetQualityOptions().frame_generation == 0;
+        pacer->min_waiting = min_waiting;
+        pacer->repeat_frames = repeat_frames;
         id<MTLRenderPipelineState> pipeline = present_pipeline;
         id<MTLSamplerState> sampler = present_samplers[0];
         pacer->draw = [pipeline, sampler](id<MTLRenderCommandEncoder> encoder,
