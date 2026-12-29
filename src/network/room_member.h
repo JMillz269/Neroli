@@ -127,9 +127,10 @@ public:
     State GetState() const;
 
     /**
-     * Returns information about the members in the room we're currently connected to.
+     * Returns information about the members in the room we're currently connected to. A copy: the
+     * list changes on the network thread.
      */
-    const MemberList& GetMemberInformation() const;
+    MemberList GetMemberInformation() const;
 
     /**
      * Returns the nickname of the RoomMember.
@@ -139,7 +140,7 @@ public:
     /**
      * Returns the username of the RoomMember.
      */
-    const std::string& GetUsername() const;
+    std::string GetUsername() const;
 
     /**
      * Returns the MAC address of the RoomMember.
@@ -266,7 +267,8 @@ public:
         std::function<void(const Room::BanList&)> callback);
 
     /**
-     * Leaves the current room.
+     * Leaves the current room, or calls off a Join that is still waiting on another thread. Does
+     * nothing without either. From any thread, but not from a callback.
      */
     void Leave();
 

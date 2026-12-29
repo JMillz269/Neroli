@@ -16,20 +16,20 @@ namespace Metal4 {
 bool LaneRequested();
 
 /**
- * The Metal 4 lane of the Metal renderer's scheduler.
+ * A Metal 4 queue with everything needed to record on it like on a classic one.
  *
- * With the Metal 4 renderer selected, the scheduler's own render passes (game draws, clears,
- * texture conversions) and copies are recorded into Metal 4 command buffers on a Metal 4 queue,
- * while everything recorded directly into Scheduler::CommandBuffer() (presentation, MetalFX, frame
- * generation) stays on the classic queue. The two are ordered with a shared event: a hand-off is
- * signalled by the side that recorded first and waited for by the other.
+ * With the Metal 4 renderer selected, the scheduler records everything in one: its own render
+ * passes (game draws, clears, texture conversions) and copies, and what is recorded into
+ * Scheduler::CommandBuffer() (presentation, MetalFX, frame generation). The display pacer and the
+ * callbacks that show frame generation's frames have one each. See the README for who uses which.
+ * A lane is used by one thread at a time.
  *
  * The encoders returned here are adapters that take the classic encoder calls the renderer makes
  * (setFragmentTexture:atIndex:, setVertexBytes:length:atIndex:, copyFromTexture:..., ...) and
  * record them the Metal 4 way: bindings go into argument tables, inline data into an upload ring,
  * and every resource touched is kept alive and made resident until the GPU is done with it. Metal 4
  * does not track hazards, so every pass waits for the passes before it (a full barrier) and every
- * copy waits for the copies before it in the same encoder.
+ * copy for the earlier work it conflicts with.
  *
  * Only include from Objective-C++. No Metal 4 type appears here, so the scheduler builds with the
  * classic SDK types; the lane is only created once Metal 4 is known to be available.

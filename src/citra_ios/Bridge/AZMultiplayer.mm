@@ -80,8 +80,12 @@ constexpr NSUInteger kMaxMessages = 200;
 } // namespace
 
 @implementation AZMultiplayer {
-    std::mutex _mutex;
-    BOOL _initialized;
+    /// Held to open and close the room of this device: the closing game leaves it on the emulation
+    /// thread.
+    std::mutex _roomMutex;
+    std::atomic<bool> _initialized;
+    // What the views show. Written on the network's thread as well, so only under
+    // @synchronized(self), to read them too.
     BOOL _isHosting;
     NSString* _roomName;
     NSMutableArray<NSString*>* _messages;
@@ -150,23 +154,33 @@ constexpr NSUInteger kMaxMessages = 200;
 }
 
 - (BOOL)isHosting {
-    return _isHosting;
+    @synchronized(self) {
+        return _isHosting;
+    }
 }
 
 - (NSString*)roomName {
-    return _roomName;
+    @synchronized(self) {
+        return _roomName;
+    }
 }
 
 - (NSInteger)maxMembers {
-    return _maxMembers;
+    @synchronized(self) {
+        return _maxMembers;
+    }
 }
 
 - (NSArray<NSString*>*)members {
-    return _members;
+    @synchronized(self) {
+        return _members;
+    }
 }
 
 - (NSArray<NSString*>*)messages {
-    return [_messages copy];
+    @synchronized(self) {
+        return [_messages copy];
+    }
 }
 
 - (NSString*)suggestedNickname {
@@ -202,7 +216,14 @@ constexpr NSUInteger kMaxMessages = 200;
     NSMutableArray<NSString*>* names = [NSMutableArray array];
     NSString* room = @"";
     NSInteger slots = 0;
+    auto state = Network::RoomMember::State::Idle;
     if (auto member = Network::GetRoomMember().lock()) {
+        state = member->GetState();
+    }
+    // Out of a room there is nothing to show, although the network thread may not have cleared its
+    // lists yet (it says that the connection is gone first).
+    if (auto member = Network::GetRoomMember().lock();
+        member && state != Network::RoomMember::State::Idle) {
         for (const auto& info : member->GetMemberInformation()) {
             [names addObject:[NSString stringWithUTF8String:info.nickname.c_str()] ?: @""];
         }
@@ -211,11 +232,14 @@ constexpr NSUInteger kMaxMessages = 200;
         slots = information.member_slots;
     }
     @synchronized(self) {
-        _members = names;
-        if (room.length > 0) {
+        _members = [names copy];
+        _maxMembers = slots;
+        if (state == Network::RoomMember::State::Idle) {
+            _roomName = @"";
+            _isHosting = NO;
+        } else if (room.length > 0) {
             _roomName = room;
         }
-        _maxMembers = slots;
     }
     [self notifyChange];
 }
@@ -240,10 +264,6 @@ constexpr NSUInteger kMaxMessages = 200;
         if (state == Network::RoomMember::State::Joined ||
             state == Network::RoomMember::State::Moderator) {
             [strong appendMessage:@"Joined the room."];
-        } else if (state == Network::RoomMember::State::Idle) {
-            @synchronized(strong) {
-                strong->_members = @[];
-            }
         }
         [strong refreshMembers];
     });
@@ -268,7 +288,7 @@ constexpr NSUInteger kMaxMessages = 200;
         });
     _roomHandle = member->BindOnRoomInformationChanged(
         [weak](const Network::RoomInformation&) { [weak refreshMembers]; });
-    _initialized = YES;
+    _initialized = true;
     return YES;
 }
 
@@ -294,6 +314,7 @@ constexpr NSUInteger kMaxMessages = 200;
         return @"The network is not available.";
     }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(12);
+    int idle = 0;
     while (std::chrono::steady_clock::now() < deadline) {
         const auto state = member->GetState();
         if (state == Network::RoomMember::State::Joined ||
@@ -303,6 +324,11 @@ constexpr NSUInteger kMaxMessages = 200;
         if (_errorSet) {
             break;
         }
+        // No longer connecting. What went wrong is reported right after that, nothing is when the
+        // room was left (the game was closed).
+        if (state == Network::RoomMember::State::Idle && ++idle > 4) {
+            break;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
     @synchronized(self) {
@@ -310,9 +336,10 @@ constexpr NSUInteger kMaxMessages = 200;
             return _lastError;
         }
     }
-    if (member->GetState() == Network::RoomMember::State::Joining) {
-        member->Leave();
+    if (member->GetState() == Network::RoomMember::State::Idle) {
+        return @"The room was left before the connection was made.";
     }
+    member->Leave();
     return @"The room did not answer in time.";
 }
 
@@ -341,11 +368,14 @@ constexpr NSUInteger kMaxMessages = 200;
     NSString* host = [address copy];
     NSString* name = [nickname copy];
     NSString* secret = [password copy];
+    // Asked now, while the game certainly runs.
+    const std::string console = Service::CFG::GetConsoleIdHash(Core::System::GetInstance());
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      [self closeRoom]; // One of its own that lost its connection is still open
       auto& system = Core::System::GetInstance();
       if (auto member = Network::GetRoomMember().lock(); member && system.IsPoweredOn()) {
-          member->Join(name.UTF8String, Service::CFG::GetConsoleIdHash(system), host.UTF8String,
-                       static_cast<u16>(port), 0, Network::NoPreferredMac, secret.UTF8String);
+          member->Join(name.UTF8String, console, host.UTF8String, static_cast<u16>(port), 0,
+                       Network::NoPreferredMac, secret.UTF8String);
       }
       NSString* error = [self waitForJoin];
       dispatch_async(dispatch_get_main_queue(), ^{
@@ -383,6 +413,7 @@ constexpr NSUInteger kMaxMessages = 200;
     NSString* host = [nickname copy];
     NSString* secret = [password copy];
     const NSInteger slots = MIN(MAX(maxMembers, 2), 16);
+    const std::string console = Service::CFG::GetConsoleIdHash(Core::System::GetInstance());
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
       auto& system = Core::System::GetInstance();
       auto room = Network::GetRoom().lock();
@@ -393,9 +424,14 @@ constexpr NSUInteger kMaxMessages = 200;
           });
           return;
       }
-      if (!room->Create(roomName.UTF8String, "", "0.0.0.0", static_cast<u16>(port),
-                        secret.UTF8String, static_cast<u32>(slots), host.UTF8String, "", 0,
-                        std::make_unique<Network::VerifyUser::NullBackend>(), {})) {
+      bool created;
+      {
+          std::scoped_lock lock{self->_roomMutex};
+          created = room->Create(roomName.UTF8String, "", "0.0.0.0", static_cast<u16>(port),
+                                 secret.UTF8String, static_cast<u32>(slots), host.UTF8String, "", 0,
+                                 std::make_unique<Network::VerifyUser::NullBackend>(), {});
+      }
+      if (!created) {
           dispatch_async(dispatch_get_main_queue(), ^{
             completion(@"The room could not be created. The port may be in use.");
           });
@@ -406,11 +442,11 @@ constexpr NSUInteger kMaxMessages = 200;
           self->_roomName = roomName;
       }
       // Join the room that was just made, through the loopback address.
-      member->Join(host.UTF8String, Service::CFG::GetConsoleIdHash(system), "127.0.0.1",
-                   static_cast<u16>(port), 0, Network::NoPreferredMac, secret.UTF8String);
+      member->Join(host.UTF8String, console, "127.0.0.1", static_cast<u16>(port), 0,
+                   Network::NoPreferredMac, secret.UTF8String);
       NSString* error = [self waitForJoin];
       if (error != nil) {
-          room->Destroy();
+          [self closeRoom];
           @synchronized(self) {
               self->_isHosting = NO;
           }
@@ -430,6 +466,15 @@ constexpr NSUInteger kMaxMessages = 200;
     }
 }
 
+/// Closes the room of this device, if there is one.
+- (void)closeRoom {
+    std::scoped_lock lock{_roomMutex};
+    if (auto room = Network::GetRoom().lock();
+        room && room->GetState() == Network::Room::State::Open) {
+        room->Destroy();
+    }
+}
+
 - (void)leave {
     if (!_initialized) {
         return;
@@ -437,11 +482,7 @@ constexpr NSUInteger kMaxMessages = 200;
     if (auto member = Network::GetRoomMember().lock()) {
         member->Leave();
     }
-    if (auto room = Network::GetRoom().lock()) {
-        if (room->GetState() == Network::Room::State::Open) {
-            room->Destroy();
-        }
-    }
+    [self closeRoom];
     @synchronized(self) {
         _isHosting = NO;
         _members = @[];

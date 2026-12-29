@@ -25,11 +25,32 @@ records everything on its Metal 4 queue:
   the drawable, and it is presented directly (`present`, `presentAtTime:` for pacing). The
   layer's residency set goes to the queue, and leaves it when the layer is gone or no longer used
   (a queue takes 32 at most).
+- **Frame generation with MetalFX:** the Metal 4 frame interpolator is encoded into the main lane,
+  as a submit of its own right after the game's frame. No events between two queues.
+- **Pipelines:** one that is not in the binary archive is built with an `MTL4Compiler`, as a
+  flexible pipeline that is then specialized (`PipelineCache::BuildMetal4Pipeline`). The archive still
+  gets the classic descriptor.
 
-Every tick ends on the lane, so waits and readbacks wait on its completion event. Frame
-generation (`fx_queue`, the frame interpolator) and the display pacer still commit to classic
-queues. Events order them with the lane, and a work-free marker command buffer on the classic
-queue waits for each tick, so what they commit there comes after it, as before.
+Every tick ends on the lane, so waits and readbacks wait on its completion event.
+
+## The lanes
+
+Each has a Metal 4 queue of its own, with its own argument tables, residency and command buffers,
+and is only used by one thread at a time:
+
+- **The main lane** (`Scheduler`, the emulation thread): everything above. An external display is
+  always drawn here.
+- **The display pacer's** (`DisplayPacer::m4`, the display link's thread): draws the finished frames
+  into the drawables with display-driven pacing (Sync to Display Refresh, or frame generation). Made
+  anew with each pacer.
+- **Frame generation's** (`fg_show_lane`, the callbacks that show frames, one at a time): what they
+  draw themselves. That is a VideoToolbox frame, and both frames without display-driven pacing.
+
+Frames go from one lane to another either finished (their completion handler has run) or with an
+event the other lane waits for.
+
+`Lane::Create` returns nullptr when Metal cannot make all of it. Without the main lane the game runs
+on classic Metal, without one of the other two just that part does.
 
 The scheduler's encoders are adapters (`AZM4RenderEncoder`, `AZM4BlitEncoder`) that take the
 classic encoder calls and record them the Metal 4 way:
@@ -37,8 +58,8 @@ classic encoder calls and record them the Metal 4 way:
 - **Bindings:** a vertex and a fragment `MTL4ArgumentTable`, read by the encoder at each draw.
 - **Inline data:** `set*Bytes` is copied into a per-command-buffer upload ring and bound by GPU
   address.
-- **Retention and residency:** every resource an adapter touches is kept alive and put in that
-  command buffer's residency set until the GPU is done with it.
+- **Retention and residency:** every resource an adapter touches is kept alive until the GPU is done
+  with it, and put in the lane's residency set, which it leaves after 64 submits without use.
 - **Hazards:** Metal 4 tracks none. A render pass waits for all earlier work before its fragment
   stage (and before its vertex stage after a copy into a buffer). A copy only waits when it
   conflicts with earlier work: it reads what that work wrote, or writes what it read or wrote.
@@ -54,13 +75,15 @@ classic encoder calls and record them the Metal 4 way:
 A call the adapters do not implement is logged as `Metal 4: the render pass adapter has no <selector>`
 before the app stops. Add that call to the adapter.
 
+## Still classic
+
+- **A classic frame interpolator** on `fx_queue`, when MetalFX has no Metal 4 one for the device.
+- **VideoToolbox** makes its frames outside of Metal. They are shown as described above.
+- **The lighting self-test** of the pipeline cache, once at the start.
+
 ## Not yet
 
-- **GPU statistics:** pass timing is off in the lane, and the GPU time in the statistics only
-  counts classic command buffers.
+- **GPU statistics:** the lanes' GPU time is counted, but pass timing (GPU Pass Timing) and the
+  stages of a made frame are only measured on classic Metal.
 - **Render pass barriers:** still wait for all earlier work (before the fragment stage). Narrowing
   them needs a pass's texture reads before its first draw.
-- **Pipelines:** these are still built with the classic API. `MTL4Compiler` would move shader
-  compiles off the render thread.
-- **Frame generation:** its queue, the frame interpolator and the display pacer's queue would need
-  the Metal 4 frame interpolator. That is stage 2.

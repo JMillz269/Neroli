@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <list>
 #include <mutex>
 #include <set>
@@ -26,6 +27,8 @@ public:
     MemberList member_information;
     /// Information about the room we're connected to.
     RoomInformation room_information;
+    /// Held to write these two (the loop thread does) and to read them on any other thread.
+    mutable std::mutex information_mutex;
 
     /// The current game name, id and version
     GameInfo current_game_info;
@@ -45,6 +48,10 @@ public:
     std::mutex network_mutex; ///< Mutex that controls access to the `client` variable.
     /// Thread that receives and dispatches network packets
     std::unique_ptr<std::thread> loop_thread;
+    std::mutex connection_mutex; ///< Held to join and to leave: one at a time
+    /// Someone wants to leave: a join that waits for an answer is called off, and the loop ends
+    /// whatever still comes in.
+    std::atomic<int> leaving{0};
     std::mutex send_list_mutex;  ///< Mutex that controls access to the `send_list` variable.
     std::list<Packet> send_list; ///< A list that stores all packets to send the async
 
@@ -132,6 +139,12 @@ public:
      */
     void Disconnect();
 
+    /**
+     * Ends the loop and lets go of the network interface, if there are any. With connection_mutex
+     * held.
+     */
+    void EndConnection();
+
     template <typename T>
     void Invoke(const T& data);
 
@@ -157,7 +170,7 @@ bool RoomMember::RoomMemberImpl::IsConnected() const {
 
 void RoomMember::RoomMemberImpl::MemberLoop() {
     // Receive packets while the connection is open
-    while (IsConnected()) {
+    while (IsConnected() && leaving == 0) {
         std::lock_guard network_lock(network_mutex);
         ENetEvent event;
         if (enet_host_service(client, &event, 16) > 0) {
@@ -307,18 +320,12 @@ void RoomMember::RoomMemberImpl::HandleRoomInformationPacket(const ENetEvent* ev
     packet >> info.port;
     packet >> info.preferred_game;
     packet >> info.host_username;
-    room_information.name = info.name;
-    room_information.description = info.description;
-    room_information.member_slots = info.member_slots;
-    room_information.port = info.port;
-    room_information.preferred_game = info.preferred_game;
-    room_information.host_username = info.host_username;
 
     u32 num_members;
     packet >> num_members;
-    member_information.resize(num_members);
+    MemberList members(num_members);
 
-    for (auto& member : member_information) {
+    for (auto& member : members) {
         packet >> member.nickname;
         packet >> member.mac_address;
         packet >> member.game_info.name;
@@ -333,6 +340,16 @@ void RoomMember::RoomMemberImpl::HandleRoomInformationPacket(const ENetEvent* ev
                 username = member.username;
             }
         }
+    }
+    {
+        std::lock_guard lock(information_mutex);
+        room_information.name = info.name;
+        room_information.description = info.description;
+        room_information.member_slots = info.member_slots;
+        room_information.port = info.port;
+        room_information.preferred_game = info.preferred_game;
+        room_information.host_username = info.host_username;
+        member_information = std::move(members);
     }
     Invoke(room_information);
 }
@@ -415,9 +432,12 @@ void RoomMember::RoomMemberImpl::HandleModBanListResponsePacket(const ENetEvent*
 }
 
 void RoomMember::RoomMemberImpl::Disconnect() {
-    member_information.clear();
-    room_information.member_slots = 0;
-    room_information.name.clear();
+    {
+        std::lock_guard lock(information_mutex);
+        member_information.clear();
+        room_information.member_slots = 0;
+        room_information.name.clear();
+    }
 
     if (!server)
         return;
@@ -482,6 +502,23 @@ RoomMember::RoomMemberImpl::Callbacks::Get() {
     return callback_set_ban_list;
 }
 
+void RoomMember::RoomMemberImpl::EndConnection() {
+    leaving++;
+    SetState(State::Idle);
+    if (loop_thread) {
+        loop_thread->join();
+        loop_thread.reset();
+    }
+    SetState(State::Idle); // It may have been let in just now
+    leaving--;
+
+    if (client) {
+        enet_host_destroy(client);
+        client = nullptr;
+    }
+    server = nullptr;
+}
+
 template <typename T>
 void RoomMember::RoomMemberImpl::Invoke(const T& data) {
     std::lock_guard lock(callback_mutex);
@@ -514,7 +551,8 @@ RoomMember::State RoomMember::GetState() const {
     return room_member_impl->state;
 }
 
-const RoomMember::MemberList& RoomMember::GetMemberInformation() const {
+RoomMember::MemberList RoomMember::GetMemberInformation() const {
+    std::lock_guard lock(room_member_impl->information_mutex);
     return room_member_impl->member_information;
 }
 
@@ -522,7 +560,7 @@ const std::string& RoomMember::GetNickname() const {
     return room_member_impl->nickname;
 }
 
-const std::string& RoomMember::GetUsername() const {
+std::string RoomMember::GetUsername() const {
     std::lock_guard lock(room_member_impl->username_mutex);
     return room_member_impl->username;
 }
@@ -533,6 +571,7 @@ const MacAddress& RoomMember::GetMacAddress() const {
 }
 
 RoomInformation RoomMember::GetRoomInformation() const {
+    std::lock_guard lock(room_member_impl->information_mutex);
     return room_member_impl->room_information;
 }
 
@@ -540,19 +579,12 @@ void RoomMember::Join(const std::string& nick, const std::string& console_id_has
                       const char* server_addr, u16 server_port, u16 client_port,
                       const MacAddress& preferred_mac, const std::string& password,
                       const std::string& token) {
+    std::lock_guard lock(room_member_impl->connection_mutex);
     // If the member is connected, kill the connection first
-    if (room_member_impl->loop_thread && room_member_impl->loop_thread->joinable()) {
-        Leave();
-    }
-    // If the thread isn't running but the ptr still exists, reset it
-    else if (room_member_impl->loop_thread) {
-        room_member_impl->loop_thread.reset();
-    }
+    room_member_impl->EndConnection();
 
-    if (!room_member_impl->client) {
-        room_member_impl->client = enet_host_create(nullptr, 1, NumChannels, 0, 0);
-        ASSERT_MSG(room_member_impl->client != nullptr, "Could not create client");
-    }
+    room_member_impl->client = enet_host_create(nullptr, 1, NumChannels, 0, 0);
+    ASSERT_MSG(room_member_impl->client != nullptr, "Could not create client");
 
     room_member_impl->SetState(State::Joining);
 
@@ -569,8 +601,18 @@ void RoomMember::Join(const std::string& nick, const std::string& console_id_has
     }
 
     ENetEvent event{};
-    int net = enet_host_service(room_member_impl->client, &event, ConnectionTimeoutMs);
-    if (net > 0 && event.type == ENET_EVENT_TYPE_CONNECT) {
+    int net = 0;
+    // In short waits, so that Leave does not have to wait for all of it.
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(ConnectionTimeoutMs);
+    while (net == 0 && room_member_impl->leaving == 0 &&
+           std::chrono::steady_clock::now() < deadline) {
+        net = enet_host_service(room_member_impl->client, &event, 20);
+    }
+    if (room_member_impl->leaving != 0) {
+        enet_peer_reset(room_member_impl->server);
+        room_member_impl->SetState(State::Idle); // Called off, which is no error
+    } else if (net > 0 && event.type == ENET_EVENT_TYPE_CONNECT) {
         room_member_impl->nickname = nick;
         room_member_impl->StartLoop();
         room_member_impl->SendJoinRequest(nick, console_id_hash, preferred_mac, password, token);
@@ -679,12 +721,12 @@ void RoomMember::Unbind(CallbackHandle<T> handle) {
 }
 
 void RoomMember::Leave() {
-    room_member_impl->SetState(State::Idle);
-    room_member_impl->loop_thread->join();
-    room_member_impl->loop_thread.reset();
-
-    enet_host_destroy(room_member_impl->client);
-    room_member_impl->client = nullptr;
+    room_member_impl->leaving++; // Before the lock: a join that is still waiting has it
+    {
+        std::lock_guard lock(room_member_impl->connection_mutex);
+        room_member_impl->EndConnection();
+    }
+    room_member_impl->leaving--;
 }
 
 template void RoomMember::Unbind(CallbackHandle<WifiPacket>);
