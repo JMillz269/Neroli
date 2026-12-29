@@ -36,7 +36,9 @@ bool LaneRequested();
  */
 class Lane {
 public:
-    explicit Lane(id<MTLDevice> device);
+    /// A lane, or nullptr when Metal did not make everything it needs (the log says what): classic
+    /// Metal does its work then.
+    static std::unique_ptr<Lane> Create(id<MTLDevice> device);
     /// Waits for the GPU. What it is not done with even then is kept until it is.
     ~Lane();
 
@@ -140,6 +142,8 @@ public:
     struct Impl;
 
 private:
+    explicit Lane(id<MTLDevice> device);
+
     std::unique_ptr<Impl> impl;
 };
 

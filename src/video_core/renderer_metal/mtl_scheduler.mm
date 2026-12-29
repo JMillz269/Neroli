@@ -640,9 +640,14 @@ Scheduler::Scheduler(const Instance& instance) : queue{instance.GetCommandQueue(
         if (const int left = Metal4::Lane::Count(); left != 0) {
             LOG_WARNING(Render, "Metal 4: {} queue(s) of an earlier game are still there", left);
         }
-        m4_lane = std::make_unique<Metal4::Lane>(queue.device);
-        LOG_INFO(Render, "Metal 4: the renderer records on a Metal 4 queue (passes, copies, "
-                         "MetalFX, presentation)");
+        m4_lane = Metal4::Lane::Create(queue.device);
+        if (m4_lane != nullptr) {
+            LOG_INFO(Render, "Metal 4: the renderer records on a Metal 4 queue (passes, copies, "
+                             "MetalFX, presentation)");
+        } else {
+            // Nothing else has been set up yet, all of it goes by UsesMetal4.
+            LOG_ERROR(Render, "Metal 4: not available for this game, using classic Metal");
+        }
     }
 }
 

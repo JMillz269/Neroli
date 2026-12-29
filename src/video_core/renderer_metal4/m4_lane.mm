@@ -13,6 +13,7 @@
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -221,6 +222,8 @@ struct Lane::Impl {
     }
 
     Slot& Begin();
+    /// One more slot, nullptr when Metal does not make its command buffer (no memory).
+    Slot* AddSlot();
     /// Waits until done_event reaches `serial`. False when the GPU is stuck before it: what the
     /// command buffers up to there use may still be read and written, whenever it goes on.
     bool WaitUntilDone(u64 serial);
@@ -262,6 +265,19 @@ bool Lane::Impl::WaitUntilDone(u64 serial) {
     return false;
 }
 
+Lane::Impl::Slot* Lane::Impl::AddSlot() {
+    auto fresh = std::make_unique<Slot>();
+    fresh->allocator = [device newCommandAllocator];
+    fresh->command_buffer = [device newCommandBuffer];
+    if (fresh->allocator == nil || fresh->command_buffer == nil) {
+        LOG_ERROR(Render, "Metal 4: could not create a command buffer (there are {})",
+                  slots.size());
+        return nullptr;
+    }
+    slots.push_back(std::move(fresh));
+    return slots.back().get();
+}
+
 Lane::Impl::Slot& Lane::Impl::Begin() {
     if (current != nullptr) {
         return *current;
@@ -274,7 +290,11 @@ Lane::Impl::Slot& Lane::Impl::Begin() {
             break;
         }
     }
-    if (slot == nullptr && slots.size() >= kMaxSlots) {
+    if (slot == nullptr && slots.size() < kMaxSlots) {
+        slot = AddSlot();
+    }
+    while (slot == nullptr) {
+        // There is always one, see Create.
         const auto oldest = std::min_element(
             slots.begin(), slots.end(),
             [](const auto& a, const auto& b) { return a->serial < b->serial; });
@@ -285,17 +305,8 @@ Lane::Impl::Slot& Lane::Impl::Begin() {
         } else {
             // Still the GPU's: resetting its allocator would take the commands away under it.
             LOG_ERROR(Render, "Metal 4: the GPU is stuck, adding a command buffer");
+            slot = AddSlot();
         }
-    }
-    if (slot == nullptr) {
-        auto fresh = std::make_unique<Slot>();
-        fresh->allocator = [device newCommandAllocator];
-        fresh->command_buffer = [device newCommandBuffer];
-        if (fresh->allocator == nil || fresh->command_buffer == nil) {
-            LOG_CRITICAL(Render, "Metal 4: could not create a command buffer");
-        }
-        slot = fresh.get();
-        slots.push_back(std::move(fresh));
     }
     [slot->allocator reset];
     slot->seen.clear();
@@ -1218,6 +1229,37 @@ int Lane::Count() {
     return g_lanes.load(std::memory_order_relaxed);
 }
 
+std::unique_ptr<Lane> Lane::Create(id<MTLDevice> device) {
+    std::unique_ptr<Lane> lane{new Lane(device)};
+    // Everything is needed, and nothing is checked again where it is used.
+    const Impl& made = *lane->impl;
+    const std::array<std::pair<const char*, bool>, 11> needed{{
+        {"command queue", made.queue != nil},
+        {"done event", made.done_event != nil},
+        {"event for the classic queue", made.to_classic != nil},
+        {"event from the classic queue", made.to_lane != nil},
+        {"event listener", made.listener != nil},
+        {"residency set", made.residency != nil},
+        {"vertex argument table", made.vertex_table != nil},
+        {"fragment argument table", made.fragment_table != nil},
+        {"compute argument table", made.compute_table != nil},
+        {"effect fence", made.effect_fence != nil},
+        {"first command buffer", !made.slots.empty()},
+    }};
+    std::string missing;
+    for (const auto& [name, there] : needed) {
+        if (!there) {
+            missing += missing.empty() ? "" : ", ";
+            missing += name;
+        }
+    }
+    if (!missing.empty()) {
+        LOG_CRITICAL(Render, "Metal 4: could not make a queue, missing: {}", missing);
+        return nullptr;
+    }
+    return lane;
+}
+
 Lane::Lane(id<MTLDevice> device) : impl{std::make_unique<Impl>()} {
     g_lanes.fetch_add(1, std::memory_order_relaxed);
     impl->device = device;
@@ -1247,22 +1289,27 @@ Lane::Lane(id<MTLDevice> device) : impl{std::make_unique<Impl>()} {
     table_desc.maxTextureBindCount = kTextureBinds;
     table_desc.maxSamplerStateBindCount = kSamplerBinds;
     table_desc.initializeBindings = YES;
-    NSError* error = nil;
-    table_desc.label = @"Metal 4 vertex bindings";
-    impl->vertex_table = [device newArgumentTableWithDescriptor:table_desc error:&error];
-    table_desc.label = @"Metal 4 fragment bindings";
-    impl->fragment_table = [device newArgumentTableWithDescriptor:table_desc error:&error];
-    table_desc.label = @"Metal 4 compute bindings";
-    impl->compute_table = [device newArgumentTableWithDescriptor:table_desc error:&error];
+    const auto make_table = [&](NSString* label) {
+        table_desc.label = label;
+        NSError* error = nil;
+        id<MTL4ArgumentTable> table = [device newArgumentTableWithDescriptor:table_desc
+                                                                       error:&error];
+        if (table == nil) {
+            LOG_CRITICAL(Render, "Metal 4: could not create an argument table ({})",
+                         error ? error.localizedDescription.UTF8String : "unknown error");
+        }
+        return table;
+    };
+    impl->vertex_table = make_table(@"Metal 4 vertex bindings");
+    impl->fragment_table = make_table(@"Metal 4 fragment bindings");
+    impl->compute_table = make_table(@"Metal 4 compute bindings");
     impl->effect_fence = [device newFence];
     impl->effect_fence.label = @"Metal 4 effect inputs ready";
     impl->listener = [[MTLSharedEventListener alloc] init];
     impl->pending_handlers = [NSMutableArray array];
     impl->resident_layers = [NSHashTable weakObjectsHashTable];
-    if (impl->queue == nil || impl->vertex_table == nil || impl->fragment_table == nil) {
-        LOG_CRITICAL(Render, "Metal 4: could not create the queue or the argument tables ({})",
-                     error ? error.localizedDescription.UTF8String : "unknown error");
-    }
+    // One command buffer already, so that it is known to work before anything relies on it.
+    impl->AddSlot();
 }
 
 Lane::~Lane() {

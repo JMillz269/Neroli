@@ -1443,6 +1443,7 @@ private:
     /// own (show runs on callback threads, one frame at a time). Shared with show's callbacks,
     /// which may outlive a frame of the renderer.
     std::shared_ptr<Metal4::Lane> fg_show_lane;
+    bool fg_show_lane_failed = false; ///< It could not be made, not tried again
     id fg_pacer_link = nil;     ///< CAMetalDisplayLink (iOS 17)
     id fg_pacer_delegate = nil; ///< AzaharPacerDelegate
     NSThread* fg_pacer_thread = nil;
@@ -5535,8 +5536,9 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
     // that work is done (from its completion handlers). What show itself draws (a VideoToolbox
     // frame, or the frames without display-driven pacing) goes into a Metal 4 lane of its own.
     const bool frames_done = scheduler.UsesMetal4();
-    if (frames_done && !fg_show_lane) {
-        fg_show_lane = std::make_shared<Metal4::Lane>(instance.GetDevice());
+    if (frames_done && !fg_show_lane && !fg_show_lane_failed) {
+        fg_show_lane = Metal4::Lane::Create(instance.GetDevice());
+        fg_show_lane_failed = !fg_show_lane; // show uses the classic queue then
     }
     const std::shared_ptr<Metal4::Lane> show_lane = frames_done ? fg_show_lane : nullptr;
     if (fg_event == nil) {
@@ -6370,8 +6372,10 @@ bool RendererMetal::StartPacer(CAMetalLayer* layer) {
         pacer->refresh = 1.0 / hz;
         pacer->command_queue = instance.GetCommandQueue();
         if (scheduler.UsesMetal4()) {
-            pacer->m4 = std::make_unique<Metal4::Lane>(instance.GetDevice());
-        } else {
+            pacer->m4 = Metal4::Lane::Create(instance.GetDevice());
+        }
+        if (!pacer->m4) {
+            // Also for frames made on the Metal 4 queue: they are done, or come with an event.
             pacer->present_queue = [instance.GetDevice() newCommandQueue];
         }
         pacer->min_waiting =
