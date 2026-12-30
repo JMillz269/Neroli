@@ -1250,6 +1250,8 @@ private:
     /// Made frames composed at full size, for display-driven pacing.
     std::array<id<MTLTexture>, FG_MADE> fg_made{};
     u32 fg_made_index{};
+    /// One of them, made now if it is not there yet (PrepareFrameGenerationResources).
+    id<MTLTexture> MadePicture(u32 index);
     /// The method the resources were made for (MetalFX's interpolator needs shader writes on the
     /// made frames), and the color picture of the previous real frame.
     bool fg_metalfx{false};
@@ -1345,7 +1347,8 @@ private:
     /// How much of the real frame each pixel of a made one shows (R8, the masks' size), from the
     /// 2D masks and the motion (made_overlay_alpha_fs), which made_overlay_pipeline looks up.
     id<MTLRenderPipelineState> made_overlay_alpha_pipeline = nil;
-    id<MTLTexture> fx_overlay_alpha = nil;
+    /// One for each made frame that may still wait for the display, as in fg_made.
+    std::array<id<MTLTexture>, FG_MADE> fx_overlay_alphas{};
     /// Whether the picture jumped between two real frames (made_cut_fs, one pixel, fx_cut): the
     /// real frame is shown in place of the made one then.
     id<MTLRenderPipelineState> made_cut_pipeline = nil;
@@ -1498,6 +1501,9 @@ private:
     void PrepareFrameGenerationUpscaler();
     /// The same for the frames MetalFX frame interpolation makes at a smaller size.
     UpscaleSlot fx_upscale{};
+    /// What it is scaled up into when the display link puts the made frame together itself (60 FPS
+    /// games, see RenderGenerated): one for each that may still wait for the display.
+    std::array<id<MTLTexture>, FG_MADE> fx_upscale_outputs{};
 #endif
     id<MTLComputePipelineState> fg_to_ycbcr = nil;   ///< Color picture to the slot's planes
     id<MTLRenderPipelineState> fg_from_ycbcr = nil;  ///< Slot planes onto the screen
@@ -3478,14 +3484,17 @@ bool RendererMetal::PrepareFrameGenerationResources() {
             return false;
         }
     }
-    if (fg_metalfx) {
-        // MetalFX's interpolator writes the made frames itself.
-        desc.usage |= MTLTextureUsageShaderWrite;
-    }
-    for (u32 i = 0; i < FG_MADE; i++) {
-        fg_made[i] = [device newTextureWithDescriptor:desc];
-        if (fg_made[i] == nil) {
-            return false;
+    fg_made.fill(nil);
+#if AZAHAR_HAS_METALFX
+    fx_upscale_outputs.fill(nil);
+#endif
+    // MetalFX's frames of 60 FPS games are put together by the display link (RenderGenerated) and
+    // mostly need none of these: they are made when one does.
+    if (!(fg_metalfx && fg_for_sixty && scheduler.UsesMetal4())) {
+        for (u32 i = 0; i < FG_MADE; i++) {
+            if (MadePicture(i) == nil) {
+                return false;
+            }
         }
     }
 
@@ -3499,6 +3508,24 @@ bool RendererMetal::PrepareFrameGenerationResources() {
     }
 #endif
     return true;
+}
+
+id<MTLTexture> RendererMetal::MadePicture(u32 index) {
+    if (fg_made[index] == nil) {
+        MTLTextureDescriptor* desc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                               width:fg_layout_width
+                                                              height:fg_layout_height
+                                                           mipmapped:NO];
+        desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        if (fg_metalfx) {
+            // MetalFX's interpolator writes the made frames itself.
+            desc.usage |= MTLTextureUsageShaderWrite;
+        }
+        desc.storageMode = MTLStorageModePrivate;
+        fg_made[index] = [instance.GetDevice() newTextureWithDescriptor:desc];
+    }
+    return fg_made[index];
 }
 
 #if AZAHAR_HAS_METALFX
@@ -3591,6 +3618,7 @@ bool RendererMetal::PrepareMetalFX(u32 layout_width, u32 layout_height, f32 area
     fx_full_out = nil;
 #if AZAHAR_HAS_METALFX
     fx_upscale = UpscaleSlot{};
+    fx_upscale_outputs.fill(nil);
 #endif
     fx_layout_width = layout_width;
     fx_layout_height = layout_height;
@@ -5312,6 +5340,9 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
         return;
     }
 
+    // Display-driven pacing: the frames go to the display link instead of being presented here.
+    const bool paced = GetQualityOptions().frame_generation_display_paced && StartPacer(target);
+
     // The frame of the game at full size, drawn exactly as it is without frame generation.
     scheduler.Flush();
     scheduler.MarkPresentation();
@@ -5393,6 +5424,8 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
     // time it takes on the GPU.
     bool use_fx = false;
     id<MTLCommandBuffer> fx_buffer = nil;
+    /// The made frame written down for the display link to put together, instead of a picture.
+    std::shared_ptr<const ScreenDraws> made_screens;
     if (!make_between) {
         fx_reset = true;
     }
@@ -5432,7 +5465,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             fx_frame_start =
                 fx_time_stages ? std::make_shared<std::atomic<double>>(0.0) : nullptr;
             fx_stage_end = fx_time_stages ? std::make_shared<std::atomic<double>>(0.0) : nullptr;
-            id<MTLTexture> made = fg_made[(fg_made_index + 1) % FG_MADE];
+            const u32 made_slot = (fg_made_index + 1) % FG_MADE;
             id<MTLTexture> in_current = current;
             id<MTLTexture> in_previous = fg_color[fg_prev_color];
             id<MTLTexture> out = fx_full_out;
@@ -5477,17 +5510,50 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                 EndFxStage(fx_buffer, 2);
             }
             id<MTLTexture> made_source = shrink ? fx_small_out : fx_full_out;
+            bool on_display = false;
 #if AZAHAR_HAS_METALFX
             if (use_fx && shrink && fx_upscale.scaler != nil &&
                 (!fx_metal4 || fx_upscale.scaler4 != nil)) {
-                // The small made frame scaled up to its area with MetalFX.
-                id<MTLBlitCommandEncoder> copy = [fx_buffer blitCommandEncoder];
-                [copy copyFromTexture:fx_small_out toTexture:fx_upscale.input];
-                [copy endEncoding];
+                // The small made frame scaled up to its area with MetalFX, from where the
+                // interpolator wrote it (a copy only if the scaler wants another kind of texture).
+                id<MTLTexture> small = fx_small_out;
+                const MTLTextureUsage wanted = fx_upscale.scaler.colorTextureUsage;
+                if ((small.usage & wanted) != wanted) {
+                    id<MTLBlitCommandEncoder> copy = [fx_buffer blitCommandEncoder];
+                    [copy copyFromTexture:fx_small_out toTexture:fx_upscale.input];
+                    [copy endEncoding];
+                    small = fx_upscale.input;
+                }
+                // At 120 frames a second the display link puts the made frame together itself,
+                // straight into the display's texture, like the frames without frame generation
+                // (RenderDisplaySynced). In a picture of its own first, all of the display's
+                // pixels were written and read once more for every made frame. Not with the real
+                // frame over places without a match (fx_misfit_valid): the recorder does not take
+                // that draw, and there is only one set of its textures.
+                on_display = sixty && paced && fx_metal4 && !fx_misfit_valid;
+                id<MTLTexture> scaled = fx_upscale.output;
+                if (on_display) {
+                    __strong id<MTLTexture>& own = fx_upscale_outputs[made_slot];
+                    if (own == nil) {
+                        MTLTextureDescriptor* desc = [MTLTextureDescriptor
+                            texture2DDescriptorWithPixelFormat:scaled.pixelFormat
+                                                         width:scaled.width
+                                                        height:scaled.height
+                                                     mipmapped:NO];
+                        desc.usage = scaled.usage;
+                        desc.storageMode = MTLStorageModePrivate;
+                        own = [instance.GetDevice() newTextureWithDescriptor:desc];
+                    }
+                    if (own != nil) {
+                        scaled = own;
+                    } else {
+                        on_display = false;
+                    }
+                }
                 if (fx_metal4) {
                     // Its Metal 4 scaler, into the lane's Metal 4 command buffer.
-                    [fx_upscale.scaler4 setValue:fx_upscale.input forKey:@"colorTexture"];
-                    [fx_upscale.scaler4 setValue:fx_upscale.output forKey:@"outputTexture"];
+                    [fx_upscale.scaler4 setValue:small forKey:@"colorTexture"];
+                    [fx_upscale.scaler4 setValue:scaled forKey:@"outputTexture"];
                     [fx_upscale.scaler4 setValue:@(fx_upscale.in_width)
                                           forKey:@"inputContentWidth"];
                     [fx_upscale.scaler4 setValue:@(fx_upscale.in_height)
@@ -5497,13 +5563,13 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                         fx_upscale.scaler4, NSSelectorFromString(@"encodeToCommandBuffer:"),
                         target);
                 } else {
-                    fx_upscale.scaler.colorTexture = fx_upscale.input;
-                    fx_upscale.scaler.outputTexture = fx_upscale.output;
+                    fx_upscale.scaler.colorTexture = small;
+                    fx_upscale.scaler.outputTexture = scaled;
                     fx_upscale.scaler.inputContentWidth = fx_upscale.in_width;
                     fx_upscale.scaler.inputContentHeight = fx_upscale.in_height;
                     [fx_upscale.scaler encodeToCommandBuffer:fx_buffer];
                 }
-                made_source = fx_upscale.output;
+                made_source = scaled;
                 EndFxStage(fx_buffer, 3);
             }
 #endif
@@ -5520,6 +5586,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                     mask_before != nil &&
                     fx_overlay_mask_frame[fx_overlay_index ^ 1] + 1 == fx_real_frame;
                 bool overlay_alpha = false;
+                __strong id<MTLTexture>& fx_overlay_alpha = fx_overlay_alphas[made_slot];
                 if (fx_overlay_now && mask_now != nil && fx_motion != nil &&
                     made_overlay_pipeline != nil && made_overlay_alpha_pipeline != nil) {
                     if (fx_overlay_alpha == nil || fx_overlay_alpha.width != mask_now.width ||
@@ -5627,12 +5694,20 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                         overlay_alpha = true;
                     }
                 }
-                MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
-                pass.colorAttachments[0].texture = made;
-                pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-                pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-                id<MTLRenderCommandEncoder> compose =
-                    [fx_buffer renderCommandEncoderWithDescriptor:pass];
+                id<MTLRenderCommandEncoder> compose = nil;
+                AzaharScreenRecorder* recorder = nil;
+                if (on_display) {
+                    recorder = [AzaharScreenRecorder new];
+                    recorder->screens = std::make_shared<ScreenDraws>();
+                    recorder->screens->background = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+                    compose = (id<MTLRenderCommandEncoder>)(id)recorder;
+                } else if (id<MTLTexture> made = MadePicture(made_slot); made != nil) {
+                    MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+                    pass.colorAttachments[0].texture = made;
+                    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    compose = [fx_buffer renderCommandEncoderWithDescriptor:pass];
+                }
                 const f32 full_width = static_cast<f32>(layout.width);
                 const f32 full_height = static_cast<f32>(layout.height);
                 // With the game's motion over the top screen, only that part of the made frame:
@@ -5746,7 +5821,11 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                              fx_overlay_used, fx_overlay_used + fx_overlay_unused);
                     fx_overlay_used = fx_overlay_unused = 0;
                 }
-                [compose endEncoding];
+                if (recorder != nil) {
+                    made_screens = recorder->screens;
+                } else {
+                    [compose endEncoding];
+                }
             }
             if (!use_fx) {
                 if (!fx_metal4) {
@@ -5827,11 +5906,11 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
         fg_event = [instance.GetDevice() newEvent];
     }
     id<MTLEvent> present_event = fg_event;
-    // Display-driven pacing: the frames go to the display link instead of being presented here.
-    const bool paced = GetQualityOptions().frame_generation_display_paced && StartPacer(target);
     const std::shared_ptr<DisplayPacer> pacer = paced ? fg_pacer : nullptr;
     fg_made_index = (fg_made_index + 1) % FG_MADE;
-    id<MTLTexture> made_texture = fg_made[fg_made_index];
+    // (Not for a frame the display link puts together, and none is needed without a made one.)
+    id<MTLTexture> made_texture =
+        make_between && !made_screens ? MadePicture(fg_made_index) : nil;
     id<MTLRenderPipelineState> color_pipeline = present_pipeline;
     id<MTLSamplerState> color_sampler = present_samplers[0];
     id<MTLRenderPipelineState> ycbcr_pipeline = fg_from_ycbcr;
@@ -5864,8 +5943,9 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             // On the Metal 4 queue the frames are finished by now (this runs from the completion
             // of the made frame's submit, or of the game's): nothing to draw here (MetalFX wrote
             // the made frame whole) and nothing for the display link to wait for.
-            made = made && made_texture != nil;
-            const DisplayPacer::Frame between{made_texture, width, height, nil, 0};
+            made = made && (made_screens != nullptr || made_texture != nil);
+            DisplayPacer::Frame between{made_texture, width, height, nil, 0};
+            between.screens = made_screens;
             pacer->Push(made ? &between : nullptr, {current, width, height, nil, 0}, interval);
             return;
         }
