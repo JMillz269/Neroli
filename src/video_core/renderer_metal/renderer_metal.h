@@ -101,10 +101,10 @@ enum class TextureCompression : int {
 /// Hooks of the frame generator, which the app provides (see AZFrameGenerating). Textures and
 /// command buffers are passed as the Objective-C objects behind the pointers.
 struct FrameGeneratorHooks {
-    /// Gets ready for frames of this size (the device is an id<MTLDevice>). Returns the
-    /// generation of the slots, a number that is not used again, or 0 when it is not possible.
-    /// Frames still being made keep the slots (and the session) they were started with.
-    std::function<u64(void* device, u32 width, u32 height)> prepare;
+    /// Gets ready for frames of this size (the device is an id<MTLDevice>), with this many slots.
+    /// Returns the generation of the slots, a number that is not used again, or 0 when it is not
+    /// possible. Frames still being made keep the slots (and the session) they were started with.
+    std::function<u64(void* device, u32 width, u32 height, u32 slots)> prepare;
     /// A plane of a slot (id<MTLTexture>): 0 luma (R8), 1 chroma (RG8, half size). The frames are
     /// 4:2:0 YCbCr, the only format the interpolation takes. nullptr when there is none.
     std::function<void*(u32 slot, u32 plane)> texture;
@@ -313,6 +313,10 @@ struct FrameStats {
     u32 frames = 0;
 };
 FrameStats TakeFrameStats();
+
+/// Where the time of the frames VideoToolbox made since the last call went, and why some were left
+/// out. Empty when there were none.
+std::string TakeFrameGenerationSummary();
 
 /// Turns the collecting of the statistics for the log (render passes, CPU time) on or off. Off,
 /// the renderer does not do the work of keeping them. Defined in mtl_scheduler.mm.

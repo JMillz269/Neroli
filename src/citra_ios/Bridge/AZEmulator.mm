@@ -689,10 +689,11 @@ private:
         return;
     }
     Metal::FrameGeneratorHooks hooks;
-    hooks.prepare = [generator](void* device, u32 width, u32 height) {
+    hooks.prepare = [generator](void* device, u32 width, u32 height, u32 slots) {
         return static_cast<u64>([generator prepareWithDevice:(__bridge id<MTLDevice>)device
                                                        width:width
-                                                      height:height]);
+                                                      height:height
+                                                       slots:slots]);
     };
     hooks.texture = [generator](u32 slot, u32 plane) -> void* {
         return (__bridge void*)[generator textureForSlot:slot plane:plane];
@@ -1951,6 +1952,9 @@ private:
                                  ? fmt::format(", {:.0f} without a made one waited for their turn",
                                                gpu.fg_in_line)
                                  : std::string{});
+                }
+                if (const std::string line = Metal::TakeFrameGenerationSummary(); !line.empty()) {
+                    LOG_INFO(Frontend, "Frame generation: {}", line);
                 }
             }
         }

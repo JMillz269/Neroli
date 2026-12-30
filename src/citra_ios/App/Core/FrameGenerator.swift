@@ -37,10 +37,6 @@ final class FrameGenerator: NSObject, AZFrameGenerating, @unchecked Sendable {
 
     private static let pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
 
-    /// As many as the renderer uses (FG_SLOTS): two frames being made at once read and write
-    /// the copies of three real frames and three made frames.
-    private static let slotCount = 8
-
     /// The slots of a generation. Every frame being made holds on to its set, so a set only
     /// referenced here is one nothing is written into any more.
     private final class SlotSet: @unchecked Sendable {
@@ -57,15 +53,18 @@ final class FrameGenerator: NSObject, AZFrameGenerating, @unchecked Sendable {
         let device: MTLDevice
         let width: Int
         let height: Int
+        /// As many slots as the renderer uses.
+        let slotCount: Int
         let attributes: [String: Any]
         private var ended = false
 
-        init(processor: AnyObject, device: MTLDevice, width: Int, height: Int,
+        init(processor: AnyObject, device: MTLDevice, width: Int, height: Int, slotCount: Int,
              attributes: [String: Any]) {
             self.processor = processor
             self.device = device
             self.width = width
             self.height = height
+            self.slotCount = slotCount
             self.attributes = attributes
         }
 
@@ -96,14 +95,15 @@ final class FrameGenerator: NSObject, AZFrameGenerating, @unchecked Sendable {
     /// any thread, two frames at once, and possibly while a frame is being handed to it.
     private static let failures = OSAllocatedUnfairLock(initialState: 0)
 
-    func prepare(device: MTLDevice, width: Int, height: Int) -> Int64 {
+    func prepare(device: MTLDevice, width: Int, height: Int, slots: Int) -> Int64 {
         // Ended before the next one starts, unless a frame is still being made: then it ends
         // after that one.
         var old = release()
         if isKnownUniquelyReferenced(&old) { old?.end() }
         old = nil
         guard #available(iOS 26.0, *),
-              let session = startSession(device: device, width: width, height: height)
+              let session = startSession(device: device, width: width, height: height,
+                                         slotCount: slots)
         else { return 0 }
         guard let slotSet = makeSlots(for: session) else { return 0 }
         lock.lock()
@@ -152,7 +152,8 @@ final class FrameGenerator: NSObject, AZFrameGenerating, @unchecked Sendable {
     }
 
     @available(iOS 26.0, *)
-    private func startSession(device: MTLDevice, width: Int, height: Int) -> Session? {
+    private func startSession(device: MTLDevice, width: Int, height: Int,
+                              slotCount: Int) -> Session? {
         guard VTLowLatencyFrameInterpolationConfiguration.isSupported,
               let configuration = VTLowLatencyFrameInterpolationConfiguration(
                 frameWidth: width, frameHeight: height, numberOfInterpolatedFrames: 1)
@@ -189,12 +190,12 @@ final class FrameGenerator: NSObject, AZFrameGenerating, @unchecked Sendable {
         }
         Self.log("frame interpolation started for \(width)x\(height) frames")
         return Session(processor: processor, device: device, width: width, height: height,
-                       attributes: attributes)
+                       slotCount: slotCount, attributes: attributes)
     }
 
     private func makeSlots(for session: Session) -> SlotSet? {
         var created: [Slot] = []
-        for _ in 0..<Self.slotCount {
+        for _ in 0..<session.slotCount {
             guard let slot = makeSlot(device: session.device, width: session.width,
                                       height: session.height, required: session.attributes)
             else {

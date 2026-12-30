@@ -16,11 +16,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// done, however late, so it never writes into those of a later generation.
 @protocol AZFrameGenerating <NSObject>
 
-/// Gets ready for frames of this size: a new session with new slots. Returns their generation, or
-/// 0 when interpolation is not possible.
+/// Gets ready for frames of this size: a new session with this many new slots. Returns their
+/// generation, or 0 when interpolation is not possible.
 - (int64_t)prepareWithDevice:(id<MTLDevice>)device
                        width:(NSInteger)width
-                      height:(NSInteger)height NS_SWIFT_NAME(prepare(device:width:height:));
+                      height:(NSInteger)height
+                       slots:(NSInteger)slots NS_SWIFT_NAME(prepare(device:width:height:slots:));
 
 /// A plane of a slot: 0 the luma (R8), 1 the chroma (RG8, half the size). The frames are 4:2:0
 /// YCbCr, which is what the interpolation takes. The renderer writes and reads these.

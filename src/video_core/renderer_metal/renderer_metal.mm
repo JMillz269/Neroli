@@ -31,6 +31,7 @@
 #include "video_core/gpu.h"
 #include "video_core/pica/pica_core.h"
 #include "video_core/renderer_base.h"
+#include "video_core/renderer_metal/mtl_frame_generation.h"
 #include "video_core/renderer_metal/mtl_frame_watch.h"
 #include "video_core/renderer_metal/mtl_instance.h"
 #include "video_core/renderer_metal/mtl_rasterizer.h"
@@ -692,6 +693,12 @@ namespace {
 
 FrameGeneratorHooks g_fg_hooks;
 
+/// What VideoToolbox is making, and how long it takes. Not the renderer's: its callbacks can come
+/// after the game was closed.
+InterpolationLoad g_interpolation;
+/// The time between two frames of the game frame generation goes by (seconds), for the log.
+std::atomic<double> g_interpolation_interval{0.0};
+
 struct ScreenRectVertex {
     ScreenRectVertex() = default;
     ScreenRectVertex(float x, float y, float u, float v) : position{x, y}, tex_coord{u, v} {}
@@ -1094,17 +1101,26 @@ private:
     // a color picture, which is what is shown as the real frame. A smaller copy of the screens'
     // area goes into one of the slots; the interpolation makes the frame between the copies of
     // the previous frame and this one, which is scaled back up and shown before the real frame.
-    // VideoToolbox (FrameGeneratorHooks) writes the made frame into a slot as well, FG_SLOTS / 2
+    // VideoToolbox (FrameGeneratorHooks) writes the made frame into a slot as well, fg_slots / 2
     // ahead of the frame's own copy: with two frames being made at once, the copies of three real
     // frames are read or written (the one before both, and theirs) and the made frames of three
     // (the two being made, and the one the display may still be drawing), all in different slots.
+    // Eight are enough for that. With four in progress (60 FPS games, FrameGenerationGate) it is
+    // five and five, and twelve slots.
     static constexpr u32 FG_SLOTS = 8;
+    static constexpr u32 FG_SLOTS_60 = 12;
+    u32 fg_slots{FG_SLOTS}; ///< As many as the slots were made with
     // Enough for the frames that wait for the display with display-driven pacing, with two being
     // made at once (FG_IN_FLIGHT): the pair on screen and the one waiting, plus the two in
     // progress. Real frames: on screen, waiting, two being made (one ring entry to spare).
-    // Made frames: the same four.
+    // Made frames: the same four. With four in progress (60 FPS games) two more real frames. A
+    // made one is only drawn once those before it are with the display link, so four stay enough.
     static constexpr u32 FG_COLORS = 5;
+    static constexpr u32 FG_COLORS_60 = 7;
     static constexpr u32 FG_MADE = 4;
+    u32 fg_colors{FG_COLORS}; ///< As many of fg_color as there are
+    /// Made for 60 FPS games as well: "All Games" on a 120 Hz display (UseFrameGeneration).
+    bool fg_for_sixty{};
     bool fg_ready{};
     bool fg_failed{};
     u32 fg_layout_width{}, fg_layout_height{}; ///< Screen size the pictures were made for
@@ -1123,7 +1139,12 @@ private:
     /// the GPU's clock, a game frame and its made frame together take longer than a frame of the
     /// game from start to finish, while still fitting in one frame's time of the GPU. With only one,
     /// every frame that came during that time was dropped (half of them in Majora's Mask 3D).
+    /// 60 FPS games: see FrameGenerationGate.
     static constexpr int FG_IN_FLIGHT = 2;
+    FrameGenerationGate fg_gate;
+    bool fg_sixty{}; ///< The game draws at 60 FPS now (UseFrameGeneration)
+    /// How long the emulation waited for the GPU at the end of the last frame (seconds).
+    double fg_waited{};
     /// The time of the last real frame, as the interpolation gets it (nanoseconds).
     s64 fg_frame_time{};
     /// Shows the frames in the order they were started, whichever callback comes first (the
@@ -1138,6 +1159,7 @@ private:
         std::map<u64, std::function<void()>> ready;
         std::deque<double> starts; ///< When the frames not yet shown were started
         std::atomic<int> busy{0};  ///< Frames being made, or being shown
+        std::atomic<int> on_gpu{0}; ///< Frames whose picture the GPU has not finished
         /// When the oldest of them was started (steady clock seconds), 0 without any.
         std::atomic<double> busy_since{0.0};
         /// Goes up when frames are given up on: the callbacks of older ones do nothing then.
@@ -1224,7 +1246,7 @@ private:
     std::chrono::steady_clock::time_point fg_last_frame{};
     double fg_interval{};
     /// The pictures of the frames in color at full size, shown as the real frames.
-    std::array<id<MTLTexture>, FG_COLORS> fg_color{};
+    std::array<id<MTLTexture>, FG_COLORS_60> fg_color{};
     /// Made frames composed at full size, for display-driven pacing.
     std::array<id<MTLTexture>, FG_MADE> fg_made{};
     u32 fg_made_index{};
@@ -1342,7 +1364,8 @@ private:
     std::array<u64, 2> vt_overlay_mask_frame{~0ULL, ~0ULL};
     u32 vt_overlay_index = 0;
     bool vt_overlay_now = false; ///< This frame's mask was drawn
-    std::array<id<MTLTexture>, FG_MADE> vt_overlay_alpha{}; ///< As many as made frames
+    /// As many as frames in progress, and two to spare.
+    std::array<id<MTLTexture>, FrameGenerationGate::MOST_IN_PROGRESS + 2> vt_overlay_alpha{};
     u32 vt_overlay_alpha_index = 0;
     u32 vt_overlay_used = 0; ///< VideoToolbox frames with the 2D mask over them (log)
     u32 vt_overlay_unused = 0;
@@ -2449,6 +2472,7 @@ void RendererMetal::AdaptFrameGeneration() {
         Stats().adapt_fg_ns.exchange(0);
         Stats().adapt_fg_made.exchange(0);
         Stats().adapt_fg_skipped.exchange(0);
+        g_interpolation.TakeLost();
         Stats().adapt_gpu_ns.exchange(0);
         Stats().adapt_frames.exchange(0);
         return;
@@ -2460,6 +2484,7 @@ void RendererMetal::AdaptFrameGeneration() {
     const u64 fg_ns = Stats().adapt_fg_ns.exchange(0);
     const u32 made = Stats().adapt_fg_made.exchange(0);
     const u32 dropped = Stats().adapt_fg_skipped.exchange(0);
+    const InterpolationLoad::Lost lost = g_interpolation.TakeLost();
     const u64 gpu_ns = Stats().adapt_gpu_ns.exchange(0);
     const u32 frames = Stats().adapt_frames.exchange(0);
     const double game_gpu_ms = frames > 0 ? static_cast<double>(gpu_ns) / 1e6 / frames : 0.0;
@@ -2492,18 +2517,41 @@ void RendererMetal::AdaptFrameGeneration() {
         return;
     }
     // A made frame has half the time between the game's frames to reach the screen in time.
-    const double budget_ms = fg_interval > 0.0 ? fg_interval * 1000.0 / 2.0 : 16.7;
-    const double frame_ms = static_cast<double>(fg_ns) / 1e6 / made;
+    double budget_ms = fg_interval > 0.0 ? fg_interval * 1000.0 / 2.0 : 16.7;
+    double frame_ms = static_cast<double>(fg_ns) / 1e6 / made;
+    // VideoToolbox at 60 FPS: a made frame may take longer than that, the frames in progress
+    // overlap. It is too slow when it cannot make as many frames as the game does, so its own time
+    // for one counts (without waiting for the one before) against the time between two frames of
+    // the game. Frames lost because the GPU was behind are not its fault: a smaller size would
+    // only make the picture softer.
+    const bool by_interpolation = fg_sixty && fg_for_sixty && !fg_metalfx;
+    const InterpolationLoad::Times times =
+        by_interpolation ? g_interpolation.GetTimes() : InterpolationLoad::Times{};
+    if (by_interpolation && times.count > 0) {
+        budget_ms *= 2.0;
+        frame_ms = times.own_average;
+    }
     // Dropped frames alone (a hitch of the emulation, JIT compiling) are not the size's fault: only
     // when the made frames also take a good part of their time.
-    const bool losing = dropped >= 4 && frame_ms > budget_ms * 0.6;
+    bool losing = dropped >= 4 && frame_ms > budget_ms * 0.6;
     // A smaller size only when made frames are actually being lost (2 or more a second) while they
     // take most of their time. Every size change rebuilds the interpolation (about 90 ms, the game
     // stutters), and the GPU's clock alone can make the same frames take three times as long for
     // a while: Dragon Quest VIII went between half and 3/8 every 20 to 60 seconds at 17-19 ms of
     // a 16.7 ms budget with no frame lost.
-    const bool behind = (frame_ms > budget_ms * 0.8 && dropped >= 2) || losing;
-    const bool ahead = frame_ms < budget_ms * 0.45 && dropped == 0;
+    bool behind = (frame_ms > budget_ms * 0.8 && dropped >= 2) || losing;
+    bool ahead = frame_ms < budget_ms * 0.45 && dropped == 0;
+    bool smaller_helps = true;
+    const u32 frames_lost =
+        by_interpolation ? lost.busy + lost.gpu_behind + dropped : dropped;
+    if (by_interpolation) {
+        smaller_helps = InterpolationLoad::TooSlow(times, budget_ms, lost.busy + dropped);
+        losing = frames_lost >= 12; // A tenth of the frames shown
+        behind = smaller_helps || losing;
+        // Three quarters take 2.25 times as long as a half.
+        ahead = frames_lost == 0 && times.own_average < budget_ms * 0.3 &&
+                times.own_p95 < budget_ms * 0.4;
+    }
     fga_behind = behind ? fga_behind + 1 : 0;
     fga_losing = losing ? fga_losing + 1 : 0;
     fga_ahead = ahead ? fga_ahead + 1 : 0;
@@ -2530,7 +2578,8 @@ void RendererMetal::AdaptFrameGeneration() {
             return;
         }
     }
-    const bool can_shrink = adaptive && fga_level < std::min(smallest, fga_floor_level);
+    const bool can_shrink =
+        adaptive && smaller_helps && fga_level < std::min(smallest, fga_floor_level);
 
     // Going smaller when the made frames come close to their time; pausing only when frames are
     // actually lost and no smaller size helps. Made frames at 85% of their time but all on the
@@ -2552,8 +2601,8 @@ void RendererMetal::AdaptFrameGeneration() {
             fga_hold = 8;
             LOG_INFO(Render,
                      "Adaptive frame generation: made frames take {:.1f} ms of a {:.1f} ms "
-                     "budget ({} game frames dropped), smaller frames: {}",
-                     frame_ms, budget_ms, dropped, SIZE_NAMES[FrameGenerationSize()]);
+                     "budget ({} frames lost), smaller frames: {}",
+                     frame_ms, budget_ms, frames_lost, SIZE_NAMES[FrameGenerationSize()]);
         } else if (pausing) {
             // Short pauses: a slowdown is often a moment (a hitch of the game with the GPU
             // clocking down behind it), and a pause lowers the GPU's clock further. Pausing
@@ -2565,8 +2614,8 @@ void RendererMetal::AdaptFrameGeneration() {
             fga_paused_seconds = 0;
             LOG_INFO(Render,
                      "Frame generation paused for {} s: made frames take {:.1f} ms of a {:.1f} ms "
-                     "budget ({} game frames dropped) at the {} size",
-                     fga_pause_length, frame_ms, budget_ms, dropped,
+                     "budget ({} frames lost) at the {} size",
+                     fga_pause_length, frame_ms, budget_ms, frames_lost,
                      SIZE_NAMES[FrameGenerationSize()]);
         }
         return;
@@ -2659,7 +2708,13 @@ bool RendererMetal::UseFrameGeneration(const Layout::FramebufferLayout& layout) 
 
     AdaptFrameGeneration();
     const int size = FrameGenerationSize();
-    if (layout.width != fg_layout_width || layout.height != fg_layout_height ||
+    // 60 FPS games too ("All Games"): only with display-driven pacing on a 120 Hz display, which
+    // has a refresh for the made frames.
+    const QualityOptions& options = GetQualityOptions();
+    const bool for_sixty =
+        mode >= 2 && options.frame_generation_display_paced && options.display_hz >= 100;
+    if (for_sixty != fg_for_sixty || layout.width != fg_layout_width ||
+        layout.height != fg_layout_height ||
         screens.left != fg_screens.left || screens.top != fg_screens.top ||
         screens.right != fg_screens.right || screens.bottom != fg_screens.bottom ||
         size != fg_size || GetQualityOptions().frame_generation_metalfx != fg_metalfx) {
@@ -2680,6 +2735,7 @@ bool RendererMetal::UseFrameGeneration(const Layout::FramebufferLayout& layout) 
             GiveUpOnFrames(false);
         }
         fg_size = size;
+        fg_for_sixty = for_sixty;
         fg_metalfx = GetQualityOptions().frame_generation_metalfx;
         fx_interpolator = nil;
         fx_scaler = nil;
@@ -2715,9 +2771,13 @@ bool RendererMetal::UseFrameGeneration(const Layout::FramebufferLayout& layout) 
                 round_up(static_cast<u32>(std::ceil(screens.GetWidth() * sx))), 64u, width);
             const u32 slot_height = std::clamp(
                 round_up(static_cast<u32>(std::ceil(screens.GetHeight() * sy))), 64u, height);
+            const u32 slots = for_sixty ? FG_SLOTS_60 : FG_SLOTS;
             fg_generation = g_fg_hooks.prepare((__bridge void*)instance.GetDevice(), slot_width,
-                                               slot_height);
+                                               slot_height, slots);
+            g_interpolation.Reset();
             if (fg_generation != 0) {
+                fg_slots = slots;
+                fg_cur = 0;
                 fg_slot_width = slot_width;
                 fg_slot_height = slot_height;
                 // The slot covers a little more than the screens (the rounding up).
@@ -2801,11 +2861,8 @@ bool RendererMetal::UseFrameGeneration(const Layout::FramebufferLayout& layout) 
     // not fit between the frames of a 60 FPS game. Not while fast forwarding either, where the
     // frames come as fast as those of a 60 FPS game or faster.
     const double limit = Settings::GetFrameLimit();
-    // 60 FPS games too ("All Games"): only with display-driven pacing on a 120 Hz display, where a
-    // made frame fits in the 8 ms between the refreshes.
-    const QualityOptions& options = GetQualityOptions();
-    const bool sixty_fps = mode >= 2 && options.frame_generation_display_paced &&
-                           options.display_hz >= 100 && fg_cadence < 1.3f;
+    const bool sixty_fps = for_sixty && fg_cadence < 1.3f;
+    fg_sixty = sixty_fps;
     if (mode >= 2 && fg_cadence < 1.3f && options.display_hz < 100 && !fg_hz_warned) {
         fg_hz_warned = true;
         LOG_WARNING(Render, "Frame generation: the game runs at 60 FPS and the display at {} Hz, "
@@ -3297,7 +3354,9 @@ bool RendererMetal::PrepareFrameGenerationResources() {
                                                        mipmapped:NO];
     desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     desc.storageMode = MTLStorageModePrivate;
-    for (u32 i = 0; i < FG_COLORS; i++) {
+    fg_color.fill(nil);
+    fg_colors = fg_for_sixty ? FG_COLORS_60 : FG_COLORS;
+    for (u32 i = 0; i < fg_colors; i++) {
         fg_color[i] = [device newTextureWithDescriptor:desc];
         if (fg_color[i] == nil) {
             return false;
@@ -4988,6 +5047,7 @@ RendererMetal::Turn RendererMetal::TakeTurn() {
 
 void RendererMetal::GiveUpOnFrames(bool renew_slots) {
     fg_order->epoch.fetch_add(1, std::memory_order_acq_rel);
+    g_interpolation.Reset();
     {
         // Every frame still on its way is given up on: their callbacks do nothing.
         std::scoped_lock lock{fg_order->mutex};
@@ -5018,14 +5078,16 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
     // VideoToolbox (with one at a time, VideoToolbox dropped a third of the game's frames in
     // Majora's Mask 3D whenever iOS lowered the GPU's clock: 18 ms of GPU a frame); with that
     // many still on their way, this frame is dropped: the emulation never waits for frame
-    // generation.
-    int in_flight_limit = FG_IN_FLIGHT;
+    // generation. For a 60 FPS game FrameGenerationGate decides.
+    const bool sixty = fg_sixty && fg_for_sixty;
+    int waiting_for_turn = 0;
     if (fg_pacer) {
         // Frames that only wait for their turn (RenderDisplaySynced) are not being made.
         std::scoped_lock lock{fg_pacer->mutex};
-        in_flight_limit += static_cast<int>(fg_pacer->behind.size());
+        waiting_for_turn = static_cast<int>(fg_pacer->behind.size());
     }
-    if (fg_order->busy.load(std::memory_order_acquire) >= in_flight_limit) {
+    const int in_progress = fg_order->busy.load(std::memory_order_acquire) - waiting_for_turn;
+    if (in_progress >= (sixty ? FrameGenerationGate::MOST_IN_PROGRESS : FG_IN_FLIGHT)) {
         // A frame whose interpolation never reports back (seen as both screens staying black
         // while the game runs on) must not hold every later frame back forever: after a while
         // it is given up on, and its callbacks, should they ever come, do nothing.
@@ -5040,14 +5102,33 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
         } else {
             Stats().fg_skipped.fetch_add(1, std::memory_order_relaxed);
             Stats().adapt_fg_skipped.fetch_add(1, std::memory_order_relaxed);
+            g_interpolation.NoteDropped();
             fg_prev = -1;
             return;
         }
     }
+    // The frame of a 60 FPS game that comes while the GPU is behind goes without a made one.
+    bool leave_out_made = false;
+    if (sixty) {
+        const double limit = std::max(Settings::GetFrameLimit(), 1.0);
+        const double frame_seconds =
+            std::chrono::duration<double>(system.perf_stats->GetLastSystemFrameTime()).count();
+        const bool held_back = fg_waited > 0.001 && frame_seconds > 100.0 / (59.83 * limit);
+        const auto next = fg_gate.Next(
+            in_progress, fg_order->on_gpu.load(std::memory_order_acquire), held_back);
+        if (next == FrameGenerationGate::Frame::Dropped) {
+            Stats().fg_skipped.fetch_add(1, std::memory_order_relaxed);
+            Stats().adapt_fg_skipped.fetch_add(1, std::memory_order_relaxed);
+            g_interpolation.NoteDropped();
+            fg_prev = -1;
+            return;
+        }
+        leave_out_made = next == FrameGenerationGate::Frame::Alone;
+    }
     const double arrived = CACurrentMediaTime();
     fg_last_generated = std::chrono::steady_clock::now();
 
-    fg_color_index = (fg_color_index + 1) % FG_COLORS;
+    fg_color_index = (fg_color_index + 1) % fg_colors;
     id<MTLTexture> current = fg_color[fg_color_index];
     id<MTLTexture> current_luma = (__bridge id<MTLTexture>)g_fg_hooks.texture(fg_cur, 0);
     id<MTLTexture> current_chroma = (__bridge id<MTLTexture>)g_fg_hooks.texture(fg_cur, 1);
@@ -5104,6 +5185,14 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
         fg_prev = -1;
         fg_still_skips++;
     }
+    if (leave_out_made && fg_prev >= 0) {
+        fg_prev = -1;
+        g_interpolation.NoteGpuBehind();
+        if (fg_metalfx) {
+            // There the made frames themselves are GPU work: a smaller size helps.
+            Stats().adapt_fg_skipped.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     if (++fg_overlay_frames >= 600) {
         if (fg_overlay_skips > 0) {
             LOG_INFO(Render, "Frame generation: {} of the last {} frames had no frame made before "
@@ -5120,7 +5209,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
     const u32 previous = fg_prev >= 0 ? static_cast<u32>(fg_prev) : 0;
     const bool make_between = fg_prev >= 0;
     const u32 source = fg_cur;
-    const u32 destination = (fg_cur + FG_SLOTS / 2) % FG_SLOTS;
+    const u32 destination = (fg_cur + fg_slots / 2) % fg_slots;
     id<MTLTexture> between_luma = (__bridge id<MTLTexture>)g_fg_hooks.texture(destination, 0);
     id<MTLTexture> between_chroma = (__bridge id<MTLTexture>)g_fg_hooks.texture(destination, 1);
 
@@ -5525,6 +5614,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
     const double interval =
         std::clamp(std::abs(fg_interval - nominal) < nominal * 0.05 ? nominal : fg_interval, 0.012,
                    0.1);
+    g_interpolation_interval.store(interval, std::memory_order_relaxed);
     // When this frame and the one before are, for the interpolation: one after the other by the
     // time between them, so a frame has the same time with the one before it and the one after.
     // (The frame's number times `interval` would jump whenever the interval changes a little.)
@@ -5582,6 +5672,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
         if (order->epoch.load(std::memory_order_acquire) != epoch) {
             return; // Given up on: a newer frame owns the screen now
         }
+        g_interpolation.NoteShown(CACurrentMediaTime() - arrived);
         made = made && (use_fx || (between_luma != nil && between_chroma != nil));
         if (paced && frames_done && (!made || use_fx)) {
             // On the Metal 4 queue the frames are finished by now (this runs from the completion
@@ -5899,11 +5990,25 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             [fx_buffer commit];
         }
     }
+    order->on_gpu.fetch_add(1, std::memory_order_acq_rel);
     [scheduler.CommandBuffer() addCompletedHandler:^(id<MTLCommandBuffer>) {
+      order->on_gpu.fetch_sub(1, std::memory_order_acq_rel);
       if (use_fx) {
           return;
       }
+      const double picture_done = CACurrentMediaTime();
+      g_interpolation.NotePicture(picture_done - arrived);
       if (!make_between) {
+          deliver([show] { (*show)(false); });
+          return;
+      }
+      if (order->epoch.load(std::memory_order_acquire) != epoch) {
+          return; // Given up on
+      }
+      // With two frames pending already, VideoToolbox would only come to this one later, and those
+      // after it later still: the real frame is shown without it.
+      const auto ticket = g_interpolation.Begin(picture_done);
+      if (!ticket) {
           deliver([show] { (*show)(false); });
           return;
       }
@@ -5912,7 +6017,8 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
       // the frames after it.
       const bool started = interpolate(previous, source, destination, previous_time, frame_time,
                                        generation,
-                                       [show, start, order, epoch, deliver](bool ok) {
+                                       [show, start, order, epoch, deliver, ticket](bool ok) {
+          g_interpolation.End(*ticket, CACurrentMediaTime(), ok);
           if (order->epoch.load(std::memory_order_acquire) != epoch) {
               return; // Given up on: neither shown nor counted
           }
@@ -5931,7 +6037,10 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
           }
           deliver([show, ok] { (*show)(ok); });
       });
-      if (!started) {
+      if (started) {
+          g_interpolation.Called(*ticket, CACurrentMediaTime());
+      } else {
+          g_interpolation.End(*ticket, CACurrentMediaTime(), false);
           deliver([show] { (*show)(false); });
       }
     }];
@@ -5939,7 +6048,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
 
     fg_prev = static_cast<int>(fg_cur);
     fg_prev_color = static_cast<int>(fg_color_index);
-    fg_cur = (fg_cur + 1) % FG_SLOTS;
+    fg_cur = (fg_cur + 1) % fg_slots;
 }
 
 void RendererMetal::NoteFrameRhythm() {
@@ -6331,7 +6440,7 @@ bool RendererMetal::RenderPacedPlain(const Layout::FramebufferLayout& layout) {
         return true;
     }
     fg_prev = -1;
-    fg_color_index = (fg_color_index + 1) % FG_COLORS;
+    fg_color_index = (fg_color_index + 1) % fg_colors;
     id<MTLTexture> current = fg_color[fg_color_index];
     if (current == nil) {
         return false;
@@ -6572,6 +6681,7 @@ void RendererMetal::RenderScreenshot() {
 }
 
 void RendererMetal::WaitForPreviousFrame() {
+    fg_waited = 0.0;
     if (GetQualityOptions().wait_for_gpu) {
         // With frame generation running it is two frames ahead from the start: the first time
         // iOS lowered the GPU's clock in Majora's Mask 3D, waiting for the previous frame held the
@@ -6590,10 +6700,10 @@ void RendererMetal::WaitForPreviousFrame() {
         if (tick != 0) {
             const auto start = std::chrono::steady_clock::now();
             scheduler.Wait(tick);
+            const auto waited = std::chrono::steady_clock::now() - start;
+            fg_waited = std::chrono::duration<double>(waited).count();
             ahead_wait_ns += static_cast<u64>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now() - start)
-                    .count());
+                std::chrono::duration_cast<std::chrono::nanoseconds>(waited).count());
         }
         AdaptFramesAhead();
     }
@@ -6918,6 +7028,33 @@ void SetQualityOptions(const QualityOptions& options) {
 
 const QualityOptions& GetQualityOptions() {
     return *g_quality_options.load(std::memory_order_acquire);
+}
+
+std::string TakeFrameGenerationSummary() {
+    const InterpolationLoad::Report report = g_interpolation.TakeReport();
+    if (report.pictures == 0) {
+        // Made by MetalFX, or none at all.
+        return report.gpu_behind == 0
+                   ? std::string{}
+                   : fmt::format("{} frames of the game were shown without a made one because the "
+                                 "GPU was behind",
+                                 report.gpu_behind);
+    }
+    const InterpolationLoad::Times times = g_interpolation.GetTimes();
+    return fmt::format(
+        "VideoToolbox made {} frames{}; {} left out because the GPU was behind, {} because "
+        "VideoToolbox still had two, {} game frames dropped. After the game's frame the GPU needed "
+        "{:.1f} ms for the picture (longest {:.1f}), then VideoToolbox {:.1f} ms (of the last {} "
+        "95% within {:.1f}, 99% within {:.1f}, longest {:.1f}; its own work {:.1f}, 95% within "
+        "{:.1f}, of {:.1f} between two frames of the game; at most {} at once, {:.2f} ms for the "
+        "call), and the display got it after {:.1f} ms (longest {:.1f})",
+        report.made, report.failed > 0 ? fmt::format(" and failed at {}", report.failed) : "",
+        report.gpu_behind, report.busy, report.dropped, report.picture_sum / report.pictures,
+        report.picture_longest, times.average, times.count, times.p95, times.p99, times.longest,
+        times.own_average, times.own_p95,
+        g_interpolation_interval.load(std::memory_order_relaxed) * 1000.0, report.most_pending,
+        report.longest_call, report.shown > 0 ? report.shown_sum / report.shown : 0.0,
+        report.shown_longest);
 }
 
 FrameStats TakeFrameStats() {
