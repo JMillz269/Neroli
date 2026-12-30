@@ -5556,16 +5556,15 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
 #if AZAHAR_HAS_METALFX
             if (use_fx && shrink && fx_upscale.scaler != nil &&
                 (!fx_metal4 || fx_upscale.scaler4 != nil)) {
-                // The small made frame scaled up to its area with MetalFX, from where the
-                // interpolator wrote it (a copy only if the scaler wants another kind of texture).
-                id<MTLTexture> small = fx_small_out;
-                const MTLTextureUsage wanted = fx_upscale.scaler.colorTextureUsage;
-                if ((small.usage & wanted) != wanted) {
-                    id<MTLBlitCommandEncoder> copy = [fx_buffer blitCommandEncoder];
-                    [copy copyFromTexture:fx_small_out toTexture:fx_upscale.input];
-                    [copy endEncoding];
-                    small = fx_upscale.input;
-                }
+                // The small made frame scaled up to its area with MetalFX. From a copy of it (1.6
+                // MB at 3/8 size): since the scaler read what the interpolator wrote directly, item
+                // boxes, coins and the ink of Mario Kart 7 flickered between two places. The two
+                // effects are ordered now either way (Lane::EffectBarrier), but only the copy has
+                // been seen to work.
+                id<MTLTexture> small = fx_upscale.input;
+                id<MTLBlitCommandEncoder> copy = [fx_buffer blitCommandEncoder];
+                [copy copyFromTexture:fx_small_out toTexture:small];
+                [copy endEncoding];
                 // At 120 frames a second the display link puts the made frame together itself,
                 // straight into the display's texture, like the frames without frame generation
                 // (RenderDisplaySynced). In a picture of its own first, all of the display's
