@@ -1313,7 +1313,11 @@ private:
     std::array<id<MTLTexture>, 2> fx_flow_coarse_filtered{};
     u32 fx_flow_coarse_index = 0;
     id<MTLTexture> fx_flow_blocks_filtered = nil;
+    /// This real frame's and the one's before (fx_luma_index is this one's), which are kept from
+    /// frame to frame.
     std::array<id<MTLTexture>, 2> fx_luma{};
+    u32 fx_luma_index = 0;
+    u64 fx_luma_frame = ~0ULL; ///< The real frame (fx_real_frame) of the latest
     std::array<id<MTLTexture>, 2> fx_luma16{};
     id<MTLTexture> fx_flow_top_tex = nil;
     id<MTLTexture> fx_flow_top_filtered = nil;
@@ -1415,7 +1419,8 @@ private:
                         f32 scale);
     /// Motion vectors from the previous to the current real frame into fx_motion, on `buffer`.
     void EncodeMotionVectors(id<MTLCommandBuffer> buffer, id<MTLTexture> color,
-                             id<MTLTexture> previous, bool zero);
+                             id<MTLTexture> previous, bool zero,
+                             const std::array<s32, 4>& covered);
     void EncodeFrameGenerationDepth(const Layout::FramebufferLayout& layout);
     /// Temporal anti-aliasing of the top screen's picture (QualityOptions::temporal_aa): its
     /// texture becomes the scaler's output.
@@ -1439,6 +1444,11 @@ private:
                        f32& y, f32& w, f32& h, Layout::DisplayOrientation& orientation) const;
     void EncodeGameMotion(id<MTLCommandBuffer> buffer, const Layout::FramebufferLayout& layout,
                           bool flow_ran);
+    /// The part of the motion input EncodeGameMotion draws the game's motion over (its corners in
+    /// pixels, see flow_covered in the optical flow's shaders); all 0 when it draws none.
+    std::array<s32, 4> GameMotionPixels() const;
+    /// The last part of the optical flow, once the game's motion is drawn: what changed in place.
+    void EncodeFlowInPlace(id<MTLCommandBuffer> buffer, const std::array<s32, 4>& covered);
     bool GameMotionCoversArea() const;
     /// Whether the game's motion of the top screen fills a texture laid out over the area of
     /// frame generation (fx_motion for MetalFX, vt_motion for VideoToolbox).
@@ -2937,15 +2947,31 @@ kernel void flow_down_luma(texture2d<float, access::read> src [[texture(0)]],
     dst.write(float4(sum / 16.0), gid);
 }
 
-/// Sum of absolute differences of a window of `cur` at `origin` against `prev` moved by `v`.
-static float flow_sad(texture2d<float, access::read> cur, texture2d<float, access::read> prev,
-                      int2 origin, int2 v, int n, int2 size) {
+/// Whether the pixels from `from` up to `to` lie inside `covered` (its corners), `margin` or more
+/// away from its edges. That is where the game's own motion vectors are drawn afterwards
+/// (EncodeGameMotion): the flow there would be drawn over, so it is not searched. Each level keeps
+/// a margin, because the vectors outside are cleaned and refined from those next to them. An edge
+/// at the edge of the picture is far outside of it, there is nothing beyond it to keep.
+static bool flow_covered(int4 covered, int2 from, int2 to, int margin) {
+    return all(from >= covered.xy + margin) && all(to <= covered.zw - margin);
+}
+constant int kTopMargin = 144;
+constant int kCoarseMargin = 80;
+constant int kBlockMargin = 24;
+
+/// Sum of absolute differences of a window of n x n pixels at `origin`, which are in `here`,
+/// against `prev` moved by `v`. It stops as soon as it cannot be the best any more: with `cost` on
+/// top it is not below `best` (it only grows). Most candidates are out after a row or two.
+static float flow_sad(thread const float* here, texture2d<float, access::read> prev, int2 origin,
+                      int2 v, int n, int2 last, float cost, float best) {
     float sad = 0.0;
     for (int y = 0; y < n; ++y) {
         for (int x = 0; x < n; ++x) {
-            const int2 p = clamp(origin + int2(x, y), int2(0), size - 1);
-            const int2 q = clamp(origin + int2(x, y) + v, int2(0), size - 1);
-            sad += abs(cur.read(uint2(p)).x - prev.read(uint2(q)).x);
+            const int2 q = clamp(origin + int2(x, y) + v, int2(0), last);
+            sad += abs(here[y * n + x] - prev.read(uint2(q)).x);
+        }
+        if (sad + cost >= best) {
+            break;
         }
     }
     return sad;
@@ -2957,18 +2983,28 @@ static float flow_sad(texture2d<float, access::read> cur, texture2d<float, acces
 kernel void flow_top(texture2d<float, access::read> cur [[texture(0)]],
                      texture2d<float, access::read> prev [[texture(1)]],
                      texture2d<float, access::write> out [[texture(2)]],
+                     constant int4& covered [[buffer(0)]],
                      uint2 gid [[thread_position_in_grid]]) {
     if (gid.x >= out.get_width() || gid.y >= out.get_height()) {
         return;
     }
-    const int2 size = int2(cur.get_width(), cur.get_height());
+    if (flow_covered(covered, int2(gid) * 32, int2(gid) * 32 + 32, kTopMargin)) {
+        out.write(float4(0.0), gid);
+        return;
+    }
+    const int2 last = int2(cur.get_width() - 1, cur.get_height() - 1);
     const int2 origin = int2(gid) * 2 - 2;
-    float best = flow_sad(cur, prev, origin, int2(0), 6, size);
+    float here[36];
+    for (int i = 0; i < 36; ++i) {
+        here[i] = cur.read(uint2(clamp(origin + int2(i % 6, i / 6), int2(0), last))).x;
+    }
+    float best = flow_sad(here, prev, origin, int2(0), 6, last, 0.0, 1e9);
     int2 best_vector = int2(0);
     for (int dy = -6; dy <= 6; ++dy) {
         for (int dx = -6; dx <= 6; ++dx) {
-            const float sad = flow_sad(cur, prev, origin, int2(dx, dy), 6, size) +
-                              0.02 * float(abs(dx) + abs(dy));
+            const float cost = 0.02 * float(abs(dx) + abs(dy));
+            const int2 v = int2(dx, dy);
+            const float sad = flow_sad(here, prev, origin, v, 6, last, cost, best) + cost;
             if (sad < best) {
                 best = sad;
                 best_vector = int2(dx, dy);
@@ -2991,12 +3027,21 @@ kernel void flow_coarse(texture2d<float, access::read> cur [[texture(0)]],
                         texture2d<float, access::read> top [[texture(2)]],
                         texture2d<float, access::write> out [[texture(3)]],
                         texture2d<float, access::read> last [[texture(4)]],
+                        constant int4& covered [[buffer(0)]],
                         uint2 gid [[thread_position_in_grid]]) {
     if (gid.x >= out.get_width() || gid.y >= out.get_height()) {
         return;
     }
-    const int2 size = int2(cur.get_width(), cur.get_height());
+    if (flow_covered(covered, int2(gid) * 16, int2(gid) * 16 + 16, kCoarseMargin)) {
+        out.write(float4(0.0), gid);
+        return;
+    }
+    const int2 end = int2(cur.get_width() - 1, cur.get_height() - 1);
     const int2 origin = int2(gid) * 4 - 2;
+    float here[64];
+    for (int i = 0; i < 64; ++i) {
+        here[i] = cur.read(uint2(clamp(origin + int2(i & 7, i >> 3), int2(0), end))).x;
+    }
     const uint2 top_id = min(gid / 2, uint2(top.get_width() - 1, top.get_height() - 1));
     int2 predictions[3];
     predictions[0] = int2(round(top.read(top_id).xy / 4.0));
@@ -3006,8 +3051,19 @@ kernel void flow_coarse(texture2d<float, access::read> cur [[texture(0)]],
     // The texture of the last frame is not written before the first frame: whatever it holds is
     // kept within the search area of the top level.
     predictions[1] = clamp(predictions[1], int2(-32), int2(32));
+    // The predictions themselves first. They are mostly close to the best, so nearly all others
+    // are out after a row or two. The search then goes in its own order and takes the first of
+    // the best ones (which is why it starts a little above).
     float best = 1e9;
     int2 best_vector = int2(0);
+    for (int k = 0; k < 3; ++k) {
+        const float sad = flow_sad(here, prev, origin, predictions[k], 8, end, 0.0, best);
+        if (sad < best) {
+            best = sad;
+            best_vector = predictions[k];
+        }
+    }
+    best += 1e-4;
     for (int pass = 0; pass < 3; ++pass) {
         const int2 center = predictions[pass];
         if ((pass >= 1 && all(center == predictions[0])) ||
@@ -3022,8 +3078,8 @@ kernel void flow_coarse(texture2d<float, access::read> cur [[texture(0)]],
                     distance = min(distance, abs(v.x - predictions[k].x) +
                                                  abs(v.y - predictions[k].y));
                 }
-                const float sad = flow_sad(cur, prev, origin, v, 8, size) +
-                                  0.06 * float(distance);
+                const float cost = 0.06 * float(distance);
+                const float sad = flow_sad(here, prev, origin, v, 8, end, cost, best) + cost;
                 if (sad < best) {
                     best = sad;
                     best_vector = v;
@@ -3034,46 +3090,71 @@ kernel void flow_coarse(texture2d<float, access::read> cur [[texture(0)]],
     out.write(float4(float2(best_vector * 4), 0.0, 0.0), gid);
 }
 
+/// How far the 8x8 pixels of a block (their luma in `here`) are from the previous frame moved by
+/// `v`, until it cannot be the best any more, as in flow_sad.
+static float flow_block_error(thread const float* here, texture2d<float, access::read> prev,
+                              int2 origin, int2 v, int2 last, float cost, float best) {
+    float error = 0.0;
+    for (int y = 0; y < 8; ++y) {
+        for (int x = 0; x < 8; ++x) {
+            const int2 q = clamp(origin + int2(x, y) + v, int2(0), last);
+            error += abs(here[y * 8 + x] - dot(prev.read(uint2(q)).rgb, kLuma));
+        }
+        if (error + cost >= best) {
+            break;
+        }
+    }
+    return error;
+}
+
 kernel void flow_refine(texture2d<float, access::read> cur [[texture(0)]],
                         texture2d<float, access::read> prev [[texture(1)]],
                         texture2d<float, access::read> coarse [[texture(2)]],
                         texture2d<float, access::write> blocks [[texture(3)]],
                         texture2d<float, access::write> misfit [[texture(4)]],
                         texture2d<float, access::write> changed [[texture(5)]],
+                        constant int4& covered [[buffer(0)]],
                         uint2 gid [[thread_position_in_grid]]) {
     if (gid.x >= blocks.get_width() || gid.y >= blocks.get_height()) {
         return;
     }
-    const int2 size = int2(cur.get_width(), cur.get_height());
     const int2 origin = int2(gid) * 8;
+    if (flow_covered(covered, origin, origin + 8, kBlockMargin)) {
+        blocks.write(float4(0.0), gid);
+        misfit.write(float4(0.0), gid);
+        changed.write(float4(0.0), gid);
+        return;
+    }
+    const int2 last = int2(cur.get_width() - 1, cur.get_height() - 1);
     const uint2 coarse_id = min(gid / 2, uint2(coarse.get_width() - 1, coarse.get_height() - 1));
     const int2 center = int2(round(coarse.read(coarse_id).xy));
     float block[64];
     for (int i = 0; i < 64; ++i) {
-        block[i] = dot(cur.read(uint2(min(origin + int2(i & 7, i >> 3), size - 1))).rgb, kLuma);
+        block[i] = dot(cur.read(uint2(min(origin + int2(i & 7, i >> 3), last))).rgb, kLuma);
     }
-    float best = 1e9;
-    float best_error = 0.0;
-    float still_error = 0.0;
+    // No motion at all, then the coarse vector and those around it. Small steps away from the
+    // coarse vector cost a little, so a flat or repeating area keeps its neighbours' motion
+    // instead of jumping to another look-alike.
+    const float still_error = flow_block_error(block, prev, origin, int2(0), last, 0.0, 1e9);
+    float best = still_error + 0.02 * float(abs(center.x) + abs(center.y));
+    float best_error = still_error;
     int2 best_vector = int2(0);
-    // Around the coarse vector, and no motion at all.
-    for (int k = -1; k < 25; ++k) {
-        const int2 v = k < 0 ? int2(0) : center + int2(k % 5 - 2, k / 5 - 2);
-        float error = 0.0;
-        for (int i = 0; i < 64; ++i) {
-            const int2 q = clamp(origin + int2(i & 7, i >> 3) + v, int2(0), size - 1);
-            error += abs(block[i] - dot(prev.read(uint2(q)).rgb, kLuma));
-        }
-        // Small steps away from the coarse vector cost a little, so a flat or repeating area
-        // keeps its neighbours' motion instead of jumping to another look-alike.
-        const float sad = error + 0.02 * float(abs(v.x - center.x) + abs(v.y - center.y));
-        if (k < 0) {
-            still_error = error;
-        }
-        if (sad < best) {
-            best = sad;
+    // The coarse vector itself first (it is mostly the best), as in flow_coarse.
+    const float center_error = flow_block_error(block, prev, origin, center, last, 0.0, best);
+    if (center_error < best) {
+        best = min(best, center_error + 1e-4);
+        best_error = center_error;
+        best_vector = center;
+    }
+    for (int k = 0; k < 25; ++k) {
+        const int2 step = int2(k % 5 - 2, k / 5 - 2);
+        const float cost = 0.02 * float(abs(step.x) + abs(step.y));
+        const float error =
+            flow_block_error(block, prev, origin, center + step, last, cost, best);
+        if (error + cost < best) {
+            best = error + cost;
             best_error = error;
-            best_vector = v;
+            best_vector = center + step;
         }
     }
     blocks.write(float4(float2(best_vector), 0.0, 0.0), gid);
@@ -3085,16 +3166,24 @@ kernel void flow_refine(texture2d<float, access::read> cur [[texture(0)]],
 }
 
 /// How much of the picture did not move at all: the share of blocks whose best vector is zero,
-/// counted by one threadgroup of 256 threads into a 1x1 texture.
+/// counted by one threadgroup of 256 threads into a 1x1 texture. Where the flow was not searched
+/// (flow_refine) the game's own motion counts, which `motion` has by now.
 kernel void flow_still_share(texture2d<float, access::read> blocks [[texture(0)]],
                              texture2d<float, access::write> share [[texture(1)]],
+                             texture2d<float, access::read> motion [[texture(2)]],
+                             constant int4& covered [[buffer(0)]],
                              uint tid [[thread_index_in_threadgroup]]) {
     threadgroup uint counts[256];
     const uint width = blocks.get_width();
     const uint total = width * blocks.get_height();
     uint still = 0;
+    const uint2 last = uint2(motion.get_width() - 1, motion.get_height() - 1);
     for (uint i = tid; i < total; i += 256) {
-        const float2 v = blocks.read(uint2(i % width, i / width)).xy;
+        const uint2 block = uint2(i % width, i / width);
+        const int2 origin = int2(block) * 8;
+        const float2 v = flow_covered(covered, origin, origin + 8, kBlockMargin)
+                             ? motion.read(min(block * 8 + 4, last)).xy
+                             : blocks.read(block).xy;
         still += (abs(v.x) + abs(v.y)) < 0.5 ? 1u : 0u;
     }
     counts[tid] = still;
@@ -3166,14 +3255,19 @@ kernel void flow_median(texture2d<float, access::read> src [[texture(0)]],
     dst.write(float4(pick, 0.0, 0.0), gid);
 }
 
-/// How far the 3x3 pixels around `p` (luma in `here`) are from the previous frame moved by `v`.
+/// How far the 3x3 pixels around `p` (luma in `here`) are from the previous frame moved by
+/// `shift`, until it is no better than `best`.
 static float flow_match(texture2d<float, access::read> prev, thread const float* here, int2 p,
-                        float2 v, int2 last) {
-    const int2 shift = int2(round(v));
+                        int2 shift, int2 last, float best) {
     float sad = 0.0;
-    for (int i = 0; i < 9; ++i) {
-        const int2 q = clamp(p + int2(i % 3 - 1, i / 3 - 1) + shift, int2(0), last);
-        sad += abs(here[i] - dot(prev.read(uint2(q)).rgb, kLuma));
+    for (int y = 0; y < 3; ++y) {
+        for (int x = 0; x < 3; ++x) {
+            const int2 q = clamp(p + int2(x - 1, y - 1) + shift, int2(0), last);
+            sad += abs(here[y * 3 + x] - dot(prev.read(uint2(q)).rgb, kLuma));
+        }
+        if (sad >= best) {
+            break;
+        }
     }
     return sad;
 }
@@ -3185,13 +3279,18 @@ static float flow_match(texture2d<float, access::read> prev, thread const float*
 /// pixel instead takes, of the vectors of the nine blocks around it and the blended one, the one
 /// whose move matches it best in the previous frame (3x3 pixels compared); where they match about
 /// equally well (inside a surface) the blended one, which keeps smooth motion smooth.
+/// Vectors that come to the same whole pixels match the same, so each is compared once, and not at
+/// all where they are all the blended one: most of a picture. (Comparing all ten for every pixel
+/// read more of the pictures than the whole search before it.)
 kernel void flow_expand(texture2d<float, access::sample> blocks [[texture(0)]],
                         texture2d<float, access::write> motion [[texture(1)]],
                         texture2d<float, access::read> cur [[texture(2)]],
                         texture2d<float, access::read> prev [[texture(3)]],
                         constant uint& zero [[buffer(0)]],
+                        constant int4& covered [[buffer(1)]],
                         uint2 gid [[thread_position_in_grid]]) {
-    if (gid.x >= motion.get_width() || gid.y >= motion.get_height()) {
+    if (gid.x >= motion.get_width() || gid.y >= motion.get_height() ||
+        flow_covered(covered, int2(gid), int2(gid) + 1, 0)) {
         return;
     }
     float2 flow = float2(0.0);
@@ -3201,24 +3300,39 @@ kernel void flow_expand(texture2d<float, access::sample> blocks [[texture(0)]],
         const int2 block_last = int2(blocks.get_width() - 1, blocks.get_height() - 1);
         const int2 last = int2(cur.get_width() - 1, cur.get_height() - 1);
         const int2 p = int2(gid);
-        float here[9];
-        for (int i = 0; i < 9; ++i) {
-            const int2 q = clamp(p + int2(i % 3 - 1, i / 3 - 1), int2(0), last);
-            here[i] = dot(cur.read(uint2(q)).rgb, kLuma);
-        }
         // Block centers are at (index + 0.5) * 8 pixels.
         const float2 blended = blocks.sample(s, (float2(gid) + 0.5) / (size * 8.0)).xy;
-        // The blended vector wins unless another matches clearly better.
-        float best = flow_match(prev, here, p, blended, last) - 0.08;
         flow = blended;
+        const int2 blended_shift = int2(round(blended));
         const int2 block = p / 8;
+        float2 others[9];
+        int count = 0;
         for (int k = 0; k < 9; ++k) {
             const int2 b = clamp(block + int2(k % 3 - 1, k / 3 - 1), int2(0), block_last);
             const float2 v = blocks.read(uint2(b)).xy;
-            const float c = flow_match(prev, here, p, v, last);
-            if (c < best) {
-                best = c;
-                flow = v;
+            const int2 shift = int2(round(v));
+            bool known = all(shift == blended_shift);
+            for (int j = 0; j < count && !known; ++j) {
+                known = all(shift == int2(round(others[j])));
+            }
+            if (!known) {
+                others[count++] = v;
+            }
+        }
+        if (count > 0) {
+            float here[9];
+            for (int i = 0; i < 9; ++i) {
+                const int2 q = clamp(p + int2(i % 3 - 1, i / 3 - 1), int2(0), last);
+                here[i] = dot(cur.read(uint2(q)).rgb, kLuma);
+            }
+            // The blended vector wins unless another matches clearly better.
+            float best = flow_match(prev, here, p, blended_shift, last, 1e9) - 0.08;
+            for (int j = 0; j < count && best > 0.0; ++j) {
+                const float c = flow_match(prev, here, p, int2(round(others[j])), last, best);
+                if (c < best) {
+                    best = c;
+                    flow = others[j];
+                }
             }
         }
     }
@@ -3472,6 +3586,7 @@ bool RendererMetal::PrepareMetalFX(u32 layout_width, u32 layout_height, f32 area
     fx_flow_blocks_filtered = nil;
     fx_small_color = {};
     fx_small_frame = {~0ULL, ~0ULL};
+    fx_luma_frame = ~0ULL;
     fx_small_out = nil;
     fx_full_out = nil;
 #if AZAHAR_HAS_METALFX
@@ -3723,7 +3838,8 @@ bool RendererMetal::PrepareMetalFX(u32 layout_width, u32 layout_height, f32 area
 }
 
 void RendererMetal::EncodeMotionVectors(id<MTLCommandBuffer> buffer, id<MTLTexture> color,
-                                        id<MTLTexture> previous, bool zero) {
+                                        id<MTLTexture> previous, bool zero,
+                                        const std::array<s32, 4>& covered) {
     id<MTLDevice> device = instance.GetDevice();
     if (fx_flow_expand == nil) {
         NSError* error = nil;
@@ -3820,25 +3936,38 @@ void RendererMetal::EncodeMotionVectors(id<MTLCommandBuffer> buffer, id<MTLTextu
     };
     id<MTLComputeCommandEncoder> encoder = [buffer computeCommandEncoder];
     encoder.label = @"optical flow";
+    // The part the game's motion is drawn over afterwards, for the kernels that search.
+    [encoder setBytes:covered.data() length:sizeof(covered) atIndex:0];
     if (!zero) {
+        // The frame before is there already when it had a flow of its own.
+        const bool known = fx_luma_frame + 1 == fx_real_frame;
+        fx_luma_frame = fx_real_frame;
+        fx_luma_index ^= 1;
+        const u32 now = fx_luma_index;
+        const u32 before = fx_luma_index ^ 1;
         [encoder setComputePipelineState:fx_flow_down];
         [encoder setTexture:color atIndex:0];
-        [encoder setTexture:fx_luma[0] atIndex:1];
+        [encoder setTexture:fx_luma[now] atIndex:1];
         grid(encoder, luma_width, luma_height);
-        [encoder setTexture:previous atIndex:0];
-        [encoder setTexture:fx_luma[1] atIndex:1];
-        grid(encoder, luma_width, luma_height);
+        if (!known) {
+            [encoder setTexture:previous atIndex:0];
+            [encoder setTexture:fx_luma[before] atIndex:1];
+            grid(encoder, luma_width, luma_height);
+        }
 
         [encoder setComputePipelineState:fx_flow_down_luma];
-        for (int i = 0; i < 2; ++i) {
-            [encoder setTexture:fx_luma[i] atIndex:0];
-            [encoder setTexture:fx_luma16[i] atIndex:1];
+        [encoder setTexture:fx_luma[now] atIndex:0];
+        [encoder setTexture:fx_luma16[now] atIndex:1];
+        grid(encoder, luma16_width, luma16_height);
+        if (!known) {
+            [encoder setTexture:fx_luma[before] atIndex:0];
+            [encoder setTexture:fx_luma16[before] atIndex:1];
             grid(encoder, luma16_width, luma16_height);
         }
 
         [encoder setComputePipelineState:fx_flow_top];
-        [encoder setTexture:fx_luma16[0] atIndex:0];
-        [encoder setTexture:fx_luma16[1] atIndex:1];
+        [encoder setTexture:fx_luma16[now] atIndex:0];
+        [encoder setTexture:fx_luma16[before] atIndex:1];
         [encoder setTexture:fx_flow_top_tex atIndex:2];
         grid(encoder, top_width, top_height);
 
@@ -3851,8 +3980,8 @@ void RendererMetal::EncodeMotionVectors(id<MTLCommandBuffer> buffer, id<MTLTextu
         id<MTLTexture> coarse_now = fx_flow_coarse_filtered[fx_flow_coarse_index];
         id<MTLTexture> coarse_last = fx_flow_coarse_filtered[fx_flow_coarse_index ^ 1];
         [encoder setComputePipelineState:fx_flow_coarse];
-        [encoder setTexture:fx_luma[0] atIndex:0];
-        [encoder setTexture:fx_luma[1] atIndex:1];
+        [encoder setTexture:fx_luma[now] atIndex:0];
+        [encoder setTexture:fx_luma[before] atIndex:1];
         [encoder setTexture:fx_flow_top_filtered atIndex:2];
         [encoder setTexture:fx_flow_coarse_tex atIndex:3];
         [encoder setTexture:coarse_last atIndex:4];
@@ -3873,20 +4002,6 @@ void RendererMetal::EncodeMotionVectors(id<MTLCommandBuffer> buffer, id<MTLTextu
         [encoder setTexture:fx_flow_changed atIndex:5];
         grid(encoder, block_width, block_height);
 
-        // Content that appears or changes in place in a still picture (see flow_in_place).
-        [encoder setComputePipelineState:fx_flow_still_share];
-        [encoder setTexture:fx_flow_blocks atIndex:0];
-        [encoder setTexture:fx_flow_still_tex atIndex:1];
-        [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [encoder setComputePipelineState:fx_flow_in_place];
-        [encoder setTexture:fx_flow_blocks atIndex:0];
-        [encoder setTexture:fx_flow_changed atIndex:1];
-        [encoder setTexture:fx_flow_misfit atIndex:2];
-        [encoder setTexture:fx_flow_misfit_final atIndex:3];
-        [encoder setTexture:fx_flow_still_tex atIndex:4];
-        grid(encoder, block_width, block_height);
-
         [encoder setComputePipelineState:fx_flow_median];
         [encoder setTexture:fx_flow_blocks atIndex:0];
         [encoder setTexture:fx_flow_blocks_filtered atIndex:1];
@@ -3900,8 +4015,58 @@ void RendererMetal::EncodeMotionVectors(id<MTLCommandBuffer> buffer, id<MTLTextu
     [encoder setTexture:color atIndex:2];
     [encoder setTexture:previous atIndex:3];
     [encoder setBytes:&zero_flag length:sizeof(zero_flag) atIndex:0];
+    [encoder setBytes:covered.data() length:sizeof(covered) atIndex:1];
     grid(encoder, width, height);
     [encoder endEncoding];
+}
+
+void RendererMetal::EncodeFlowInPlace(id<MTLCommandBuffer> buffer,
+                                      const std::array<s32, 4>& covered) {
+    // Content that appears or changes in place in a still picture (see flow_in_place).
+    id<MTLComputeCommandEncoder> encoder = [buffer computeCommandEncoder];
+    encoder.label = @"optical flow, changes in place";
+    [encoder setComputePipelineState:fx_flow_still_share];
+    [encoder setTexture:fx_flow_blocks atIndex:0];
+    [encoder setTexture:fx_flow_still_tex atIndex:1];
+    [encoder setTexture:fx_motion atIndex:2];
+    [encoder setBytes:covered.data() length:sizeof(covered) atIndex:0];
+    [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [encoder setComputePipelineState:fx_flow_in_place];
+    [encoder setTexture:fx_flow_blocks atIndex:0];
+    [encoder setTexture:fx_flow_changed atIndex:1];
+    [encoder setTexture:fx_flow_misfit atIndex:2];
+    [encoder setTexture:fx_flow_misfit_final atIndex:3];
+    [encoder setTexture:fx_flow_still_tex atIndex:4];
+    [encoder dispatchThreads:MTLSizeMake(fx_flow_blocks.width, fx_flow_blocks.height, 1)
+        threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [encoder endEncoding];
+}
+
+std::array<s32, 4> RendererMetal::GameMotionPixels() const {
+    const std::array<s32, 4> none{};
+    if (fx_motion == nil || game_motion_pipeline == nil || !GetQualityOptions().game_motion ||
+        fx_top_screen == nullptr || fx_top_screen->motion == nil) {
+        return none;
+    }
+    const f32 target_w = static_cast<f32>(fx_motion.width);
+    const f32 target_h = static_cast<f32>(fx_motion.height);
+    f32 x, y, w, h;
+    Layout::DisplayOrientation orientation;
+    std::array<ScreenRectVertex, 4> vertices;
+    if (!TopScreenRect(fx_layout, target_w, target_h, x, y, w, h, orientation) ||
+        !MakeScreenVertices(vertices, fx_top_screen->depth_texcoords, x, y, w, h, orientation)) {
+        return none;
+    }
+    // The pixels surely drawn over, and past the edge where there is nothing beyond it.
+    constexpr s32 far = 1 << 20;
+    const auto start = [](f32 edge) {
+        return edge <= 0.0f ? -far : static_cast<s32>(std::ceil(edge)) + 1;
+    };
+    const auto end = [](f32 edge, f32 size) {
+        return edge >= size ? far : static_cast<s32>(std::floor(edge)) - 1;
+    };
+    return {start(x), start(y), end(x + w, target_w), end(y + h, target_h)};
 }
 
 const ScreenInfo* RendererMetal::FrameGenerationTopScreen(
@@ -4906,6 +5071,7 @@ bool RendererMetal::EncodeMetalFX(__strong id<MTLCommandBuffer>& buffer, id<MTLT
     id<MTLTexture> frame_previous = previous;
 
     bool flow_ran = false;
+    std::array<s32, 4> covered{};
     if (GetQualityOptions().frame_generation_flow && !fx_flow_failed) {
         if (GameMotionCoversArea()) {
             // The game's motion replaces all of it, so the flow passes would be GPU time for
@@ -4918,7 +5084,10 @@ bool RendererMetal::EncodeMetalFX(__strong id<MTLCommandBuffer>& buffer, id<MTLT
             }
         } else {
             // Real motion for the interpolator (and the scaler) instead of the cleared texture.
-            EncodeMotionVectors(buffer, color, previous, fx_reset);
+            // Not where the game's own is drawn over it below (the top screen, when the bottom one
+            // is in the area as well): searching there too was most of the flow's work.
+            covered = GameMotionPixels();
+            EncodeMotionVectors(buffer, color, previous, fx_reset, covered);
             flow_ran = true;
         }
     }
@@ -4926,6 +5095,9 @@ bool RendererMetal::EncodeMetalFX(__strong id<MTLCommandBuffer>& buffer, id<MTLT
     fx_game_motion_area = {};
     if (GetQualityOptions().game_motion || fx_motion_from_game) {
         EncodeGameMotion(buffer, fx_layout, flow_ran);
+    }
+    if (flow_ran && fx_misfit_valid && !fx_flow_failed) {
+        EncodeFlowInPlace(buffer, covered);
     }
 
     EndFxStage(buffer, 0);
