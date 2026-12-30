@@ -92,11 +92,16 @@ public:
         }
         std::array<u16, VALUES> compared;
         std::size_t count = 0;
-        for (std::size_t step = 4; step > 0 && count == 0; step -= 3) {
-            for (std::size_t v = step - 1; v < VALUES; v += step) {
-                if (differs[v] != 0) {
-                    compared[count++] = static_cast<u16>(v);
-                }
+        for (std::size_t v = 3; v < VALUES; v += 4) {
+            if (differs[v] != 0) {
+                compared[count++] = static_cast<u16>(v);
+            }
+        }
+        // (None at all when they are all the same, or when there is only one.)
+        const bool all = count == 0;
+        for (std::size_t v = 0; v < VALUES && all; ++v) {
+            if (differs[v] != 0) {
+                compared[count++] = static_cast<u16>(v);
             }
         }
         const auto apart = [&](const DrawUniforms& a, const DrawUniforms& b) {
