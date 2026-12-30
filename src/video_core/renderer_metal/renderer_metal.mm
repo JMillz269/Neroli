@@ -1329,13 +1329,16 @@ private:
     id<MTLComputePipelineState> fx_flow_refine = nil;
     id<MTLComputePipelineState> fx_flow_expand = nil;
     id<MTLComputePipelineState> fx_flow_median = nil;
+    id<MTLComputePipelineState> fx_flow_how = nil;
     /// The cleaned coarse vectors of this frame and the last one (a prediction for this one).
     std::array<id<MTLTexture>, 2> fx_flow_coarse_filtered{};
     u32 fx_flow_coarse_index = 0;
     id<MTLTexture> fx_flow_blocks_filtered = nil;
+    id<MTLTexture> fx_flow_how_tex = nil; ///< Per block, how its pixels get their vectors
     /// This real frame's and the one's before (fx_luma_index is this one's), which are kept from
     /// frame to frame.
     std::array<id<MTLTexture>, 2> fx_luma{};
+    std::array<id<MTLTexture>, 2> fx_luma_full{}; ///< At the size of the motion input
     u32 fx_luma_index = 0;
     u64 fx_luma_frame = ~0ULL; ///< The real frame (fx_real_frame) of the latest
     std::array<id<MTLTexture>, 2> fx_luma16{};
@@ -2963,10 +2966,14 @@ namespace {
 /// Optical flow for MetalFX frame interpolation: block matching between the previous and the
 /// current real frame, coarse to fine, written as motion vectors in pixels that point from a pixel
 /// of the current frame to where its content was in the previous one (MetalFX's motion texture).
-/// 1. flow_down: both frames to quarter-size luma.
-/// 2. flow_coarse: one vector per 4x4 luma block (16x16 pixels), search +-8 luma pixels (+-32).
-/// 3. flow_refine: one vector per 8x8 pixel block, +-2 around the coarse vector.
-/// 4. flow_expand: the vectors of the blocks, interpolated, per pixel.
+/// 1. flow_down: the frame's luma, and at a quarter and a sixteenth of the size.
+/// 2. flow_top: one vector per 32x32 pixels, +-96 pixels.
+/// 3. flow_coarse: one vector per 16x16 pixels, +-12 around that one, the one of the frame before
+///    and no motion.
+/// 4. flow_refine: one vector per 8x8 pixels, +-2 around the coarse vector.
+/// 5. flow_how, flow_expand: a vector for each pixel from those of the blocks around it.
+/// Each step skips what it can: where the game's own motion is drawn over it, and the search where
+/// a prediction already matches (what stands still, or goes on as it did).
 /// A penalty on the length of a vector keeps flat areas, where every vector matches equally, still.
 constexpr const char* kOpticalFlowShaders = R"(
 #include <metal_stdlib>
@@ -2974,8 +2981,11 @@ using namespace metal;
 
 constant float3 kLuma = float3(0.299, 0.587, 0.114);
 
+/// The brightness of a frame at its own size, which the later steps compare, and averaged over 4x4
+/// pixels.
 kernel void flow_down(texture2d<float, access::read> src [[texture(0)]],
                       texture2d<float, access::write> dst [[texture(1)]],
+                      texture2d<float, access::write> full [[texture(2)]],
                       uint2 gid [[thread_position_in_grid]]) {
     if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) {
         return;
@@ -2984,7 +2994,12 @@ kernel void flow_down(texture2d<float, access::read> src [[texture(0)]],
     float sum = 0.0;
     for (uint y = 0; y < 4; ++y) {
         for (uint x = 0; x < 4; ++x) {
-            sum += dot(src.read(min(gid * 4 + uint2(x, y), last)).rgb, kLuma);
+            const uint2 p = gid * 4 + uint2(x, y);
+            const float luma = dot(src.read(min(p, last)).rgb, kLuma);
+            sum += luma;
+            if (p.x <= last.x && p.y <= last.y) {
+                full.write(float4(luma), p);
+            }
         }
     }
     dst.write(float4(sum / 16.0), gid);
@@ -3019,19 +3034,23 @@ constant int kTopMargin = 144;
 constant int kCoarseMargin = 80;
 constant int kBlockMargin = 24;
 
-/// Sum of absolute differences of a window of n x n pixels at `origin`, which are in `here`,
-/// against `prev` moved by `v`. It stops as soon as it cannot be the best any more: with `cost` on
-/// top it is not below `best` (it only grows). Most candidates are out after a row or two.
-static float flow_sad(thread const float* here, texture2d<float, access::read> prev, int2 origin,
-                      int2 v, int n, int2 last, float cost, float best) {
+/// The 2x2 pixels from `p` on in one read. Which one comes first does not matter, it is the same in
+/// both pictures. Beyond the edge it is the pixel at the edge.
+static float4 flow_quad(texture2d<float, access::sample> luma, int2 p) {
+    constexpr sampler s(filter::nearest, address::clamp_to_edge, coord::normalized);
+    return luma.gather(s, (float2(p) + 1.0) / float2(luma.get_width(), luma.get_height()));
+}
+
+/// Sum of absolute differences of a window of n x n quads (flow_quad) at `origin`, which are in
+/// `here`, against `prev` moved by `v`. It stops as soon as it cannot be the best any more: with
+/// `cost` on top it is not below `best` (it only grows). Most are out after a row or two.
+static float flow_sad(thread const float4* here, texture2d<float, access::sample> prev,
+                      int2 origin, int2 v, int n, float cost, float best) {
     float sad = 0.0;
-    for (int y = 0; y < n; ++y) {
+    for (int y = 0; y < n && sad + cost < best; ++y) {
         for (int x = 0; x < n; ++x) {
-            const int2 q = clamp(origin + int2(x, y) + v, int2(0), last);
-            sad += abs(here[y * n + x] - prev.read(uint2(q)).x);
-        }
-        if (sad + cost >= best) {
-            break;
+            const float4 there = flow_quad(prev, origin + int2(x, y) * 2 + v);
+            sad += dot(abs(here[y * n + x] - there), float4(1.0));
         }
     }
     return sad;
@@ -3040,8 +3059,8 @@ static float flow_sad(thread const float* here, texture2d<float, access::read> p
 /// Top of the pyramid, 1/16 of the size: one vector per 2x2 pixels (32x32 of the picture),
 /// matched with a 6x6 window around them, up to 6 pixels (96 of the picture) each way. This is
 /// what catches a camera turning, which moves the whole picture far between two frames.
-kernel void flow_top(texture2d<float, access::read> cur [[texture(0)]],
-                     texture2d<float, access::read> prev [[texture(1)]],
+kernel void flow_top(texture2d<float, access::sample> cur [[texture(0)]],
+                     texture2d<float, access::sample> prev [[texture(1)]],
                      texture2d<float, access::write> out [[texture(2)]],
                      constant int4& covered [[buffer(0)]],
                      uint2 gid [[thread_position_in_grid]]) {
@@ -3052,22 +3071,21 @@ kernel void flow_top(texture2d<float, access::read> cur [[texture(0)]],
         out.write(float4(0.0), gid);
         return;
     }
-    const int2 last = int2(cur.get_width() - 1, cur.get_height() - 1);
     const int2 origin = int2(gid) * 2 - 2;
-    float here[36];
-    for (int i = 0; i < 36; ++i) {
-        here[i] = cur.read(uint2(clamp(origin + int2(i % 6, i / 6), int2(0), last))).x;
+    float4 here[9];
+    for (int i = 0; i < 9; ++i) {
+        here[i] = flow_quad(cur, origin + int2(i % 3, i / 3) * 2);
     }
-    float best = flow_sad(here, prev, origin, int2(0), 6, last, 0.0, 1e9);
+    float best = flow_sad(here, prev, origin, int2(0), 3, 0.0, 1e9);
     int2 best_vector = int2(0);
     for (int dy = -6; dy <= 6; ++dy) {
         for (int dx = -6; dx <= 6; ++dx) {
             const float cost = 0.02 * float(abs(dx) + abs(dy));
             const int2 v = int2(dx, dy);
-            const float sad = flow_sad(here, prev, origin, v, 6, last, cost, best) + cost;
+            const float sad = flow_sad(here, prev, origin, v, 3, cost, best) + cost;
             if (sad < best) {
                 best = sad;
-                best_vector = int2(dx, dy);
+                best_vector = v;
             }
         }
     }
@@ -3081,9 +3099,11 @@ kernel void flow_top(texture2d<float, access::read> cur [[texture(0)]],
 /// it was: walking up stairs moves them by about the same amount every frame, which tells the
 /// right step from the one above or below that looks the same), and no motion (things standing
 /// still). Moving away from the nearest prediction costs something, so a look-alike further away
-/// only wins when it matches clearly better.
-kernel void flow_coarse(texture2d<float, access::read> cur [[texture(0)]],
-                        texture2d<float, access::read> prev [[texture(1)]],
+/// only wins when it matches clearly better. When one of the three matches well by itself (0.6%
+/// of the brightness off), nothing is searched.
+constant float kCoarseGood = 0.4;
+kernel void flow_coarse(texture2d<float, access::sample> cur [[texture(0)]],
+                        texture2d<float, access::sample> prev [[texture(1)]],
                         texture2d<float, access::read> top [[texture(2)]],
                         texture2d<float, access::write> out [[texture(3)]],
                         texture2d<float, access::read> last [[texture(4)]],
@@ -3096,11 +3116,10 @@ kernel void flow_coarse(texture2d<float, access::read> cur [[texture(0)]],
         out.write(float4(0.0), gid);
         return;
     }
-    const int2 end = int2(cur.get_width() - 1, cur.get_height() - 1);
     const int2 origin = int2(gid) * 4 - 2;
-    float here[64];
-    for (int i = 0; i < 64; ++i) {
-        here[i] = cur.read(uint2(clamp(origin + int2(i & 7, i >> 3), int2(0), end))).x;
+    float4 here[16];
+    for (int i = 0; i < 16; ++i) {
+        here[i] = flow_quad(cur, origin + int2(i & 3, i >> 2) * 2);
     }
     const uint2 top_id = min(gid / 2, uint2(top.get_width() - 1, top.get_height() - 1));
     int2 predictions[3];
@@ -3112,63 +3131,48 @@ kernel void flow_coarse(texture2d<float, access::read> cur [[texture(0)]],
     // kept within the search area of the top level.
     predictions[1] = clamp(predictions[1], int2(-32), int2(32));
     // The predictions themselves first. They are mostly close to the best, so nearly all others
-    // are out after a row or two. The search then goes in its own order and takes the first of
-    // the best ones (which is why it starts a little above).
+    // are out after a row or two.
     float best = 1e9;
     int2 best_vector = int2(0);
     for (int k = 0; k < 3; ++k) {
-        const float sad = flow_sad(here, prev, origin, predictions[k], 8, end, 0.0, best);
+        const float sad = flow_sad(here, prev, origin, predictions[k], 4, 0.0, best);
         if (sad < best) {
             best = sad;
             best_vector = predictions[k];
         }
     }
-    best += 1e-4;
-    for (int pass = 0; pass < 3; ++pass) {
-        const int2 center = predictions[pass];
-        if ((pass >= 1 && all(center == predictions[0])) ||
-            (pass == 2 && all(center == predictions[1]))) {
-            continue;
-        }
-        for (int dy = -3; dy <= 3; ++dy) {
-            for (int dx = -3; dx <= 3; ++dx) {
-                const int2 v = center + int2(dx, dy);
-                int distance = 1 << 20;
-                for (int k = 0; k < 3; ++k) {
-                    distance = min(distance, abs(v.x - predictions[k].x) +
-                                                 abs(v.y - predictions[k].y));
-                }
-                const float cost = 0.06 * float(distance);
-                const float sad = flow_sad(here, prev, origin, v, 8, end, cost, best) + cost;
-                if (sad < best) {
-                    best = sad;
-                    best_vector = v;
-                }
+    if (best > kCoarseGood) {
+        // The first of those that match best, in this order (why it starts a little above).
+        best += 1e-4;
+        for (int k = 0; k < 3 * 49; ++k) {
+            const int pass = k / 49;
+            const int2 v = predictions[pass] + int2(k % 49 % 7 - 3, k % 49 / 7 - 3);
+            bool known = false; ///< Around a prediction before, too
+            int distance = 1 << 20;
+            for (int j = 0; j < 3; ++j) {
+                const int2 off = abs(v - predictions[j]);
+                known = known || (j < pass && max(off.x, off.y) <= 3);
+                distance = min(distance, off.x + off.y);
+            }
+            const float cost = 0.06 * float(distance);
+            if (known || cost >= best) {
+                continue;
+            }
+            const float sad = flow_sad(here, prev, origin, v, 4, cost, best) + cost;
+            if (sad < best) {
+                best = sad;
+                best_vector = v;
             }
         }
     }
     out.write(float4(float2(best_vector * 4), 0.0, 0.0), gid);
 }
 
-/// How far the 8x8 pixels of a block (their luma in `here`) are from the previous frame moved by
-/// `v`, until it cannot be the best any more, as in flow_sad.
-static float flow_block_error(thread const float* here, texture2d<float, access::read> prev,
-                              int2 origin, int2 v, int2 last, float cost, float best) {
-    float error = 0.0;
-    for (int y = 0; y < 8; ++y) {
-        for (int x = 0; x < 8; ++x) {
-            const int2 q = clamp(origin + int2(x, y) + v, int2(0), last);
-            error += abs(here[y * 8 + x] - dot(prev.read(uint2(q)).rgb, kLuma));
-        }
-        if (error + cost >= best) {
-            break;
-        }
-    }
-    return error;
-}
-
-kernel void flow_refine(texture2d<float, access::read> cur [[texture(0)]],
-                        texture2d<float, access::read> prev [[texture(1)]],
+/// One vector per 8x8 pixels of the picture, up to 2 pixels around the coarse one, 1 when that
+/// matches well already (0.8% of the brightness off).
+constant float kRefineGood = 0.5;
+kernel void flow_refine(texture2d<float, access::sample> cur [[texture(0)]],
+                        texture2d<float, access::sample> prev [[texture(1)]],
                         texture2d<float, access::read> coarse [[texture(2)]],
                         texture2d<float, access::write> blocks [[texture(3)]],
                         texture2d<float, access::write> misfit [[texture(4)]],
@@ -3185,36 +3189,37 @@ kernel void flow_refine(texture2d<float, access::read> cur [[texture(0)]],
         changed.write(float4(0.0), gid);
         return;
     }
-    const int2 last = int2(cur.get_width() - 1, cur.get_height() - 1);
     const uint2 coarse_id = min(gid / 2, uint2(coarse.get_width() - 1, coarse.get_height() - 1));
     const int2 center = int2(round(coarse.read(coarse_id).xy));
-    float block[64];
-    for (int i = 0; i < 64; ++i) {
-        block[i] = dot(cur.read(uint2(min(origin + int2(i & 7, i >> 3), last))).rgb, kLuma);
+    float4 block[16];
+    for (int i = 0; i < 16; ++i) {
+        block[i] = flow_quad(cur, origin + int2(i & 3, i >> 2) * 2);
     }
     // No motion at all, then the coarse vector and those around it. Small steps away from the
     // coarse vector cost a little, so a flat or repeating area keeps its neighbours' motion
     // instead of jumping to another look-alike.
-    const float still_error = flow_block_error(block, prev, origin, int2(0), last, 0.0, 1e9);
+    const float still_error = flow_sad(block, prev, origin, int2(0), 4, 0.0, 1e9);
     float best = still_error + 0.02 * float(abs(center.x) + abs(center.y));
     float best_error = still_error;
     int2 best_vector = int2(0);
-    // The coarse vector itself first (it is mostly the best), as in flow_coarse.
-    const float center_error = flow_block_error(block, prev, origin, center, last, 0.0, best);
+    // The coarse vector itself first (it is mostly the best).
+    const float center_error = flow_sad(block, prev, origin, center, 4, 0.0, best);
     if (center_error < best) {
         best = min(best, center_error + 1e-4);
         best_error = center_error;
         best_vector = center;
     }
-    for (int k = 0; k < 25; ++k) {
-        const int2 step = int2(k % 5 - 2, k / 5 - 2);
-        const float cost = 0.02 * float(abs(step.x) + abs(step.y));
-        const float error =
-            flow_block_error(block, prev, origin, center + step, last, cost, best);
-        if (error + cost < best) {
-            best = error + cost;
-            best_error = error;
-            best_vector = center + step;
+    const int reach = best_error < kRefineGood ? 1 : 2;
+    for (int y = -reach; y <= reach; ++y) {
+        for (int x = -reach; x <= reach; ++x) {
+            const int2 v = center + int2(x, y);
+            const float cost = 0.02 * float(abs(x) + abs(y));
+            const float error = flow_sad(block, prev, origin, v, 4, cost, best);
+            if (error + cost < best) {
+                best = error + cost;
+                best_error = error;
+                best_vector = v;
+            }
         }
     }
     blocks.write(float4(float2(best_vector), 0.0, 0.0), gid);
@@ -3315,37 +3320,53 @@ kernel void flow_median(texture2d<float, access::read> src [[texture(0)]],
     dst.write(float4(pick, 0.0, 0.0), gid);
 }
 
-/// How far the 3x3 pixels around `p` (luma in `here`) are from the previous frame moved by
-/// `shift`, until it is no better than `best`.
-static float flow_match(texture2d<float, access::read> prev, thread const float* here, int2 p,
-                        int2 shift, int2 last, float best) {
-    float sad = 0.0;
-    for (int y = 0; y < 3; ++y) {
-        for (int x = 0; x < 3; ++x) {
-            const int2 q = clamp(p + int2(x - 1, y - 1) + shift, int2(0), last);
-            sad += abs(here[y * 3 + x] - dot(prev.read(uint2(q)).rgb, kLuma));
-        }
-        if (sad >= best) {
-            break;
-        }
+/// How the pixels of each block get their vectors (flow_expand).
+constant float kBlended = 0.0; ///< Blended: the blocks around it moved alike, within a pixel
+constant float kOwn = 0.5;     ///< The block's own: it explains the block (up to 4% off)
+constant float kCompare = 1.0; ///< Each pixel is compared with the frame before
+
+kernel void flow_how(texture2d<float, access::read> blocks [[texture(0)]],
+                     texture2d<float, access::read> found [[texture(1)]],
+                     texture2d<float, access::read> misfit [[texture(2)]],
+                     texture2d<float, access::write> how [[texture(3)]],
+                     uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= how.get_width() || gid.y >= how.get_height()) {
+        return;
     }
-    return sad;
+    const int2 last = int2(blocks.get_width() - 1, blocks.get_height() - 1);
+    const float2 own = blocks.read(gid).xy;
+    float2 low = own;
+    float2 high = own;
+    for (int i = 0; i < 9; ++i) {
+        const int2 q = clamp(int2(gid) + int2(i % 3 - 1, i / 3 - 1), int2(0), last);
+        const float2 v = blocks.read(uint2(q)).xy;
+        low = min(low, v);
+        high = max(high, v);
+    }
+    float way = kCompare;
+    const float2 measured = found.read(gid).xy; // (own may be one of its neighbours')
+    if (all(high - low <= float2(1.0))) {
+        way = kBlended;
+    } else if (misfit.read(gid).x < 0.04 && all(abs(measured - own) <= float2(2.0))) {
+        way = kOwn;
+    }
+    how.write(float4(way), gid);
 }
 
 /// One motion vector per pixel from the vectors of the 8x8 blocks. Blending the vectors of
 /// neighbouring blocks (bilinear) gives the pixels along the outline of something that moves
 /// differently from what is behind it (a character standing still while the camera turns) vectors
 /// that belong to neither, and MetalFX drags a ghost of the background over the outline. Each
-/// pixel instead takes, of the vectors of the nine blocks around it and the blended one, the one
-/// whose move matches it best in the previous frame (3x3 pixels compared); where they match about
+/// pixel there takes, of the vectors of the nine blocks around it and the blended one, the one
+/// whose move matches it best in the previous frame (4x4 pixels compared); where they match about
 /// equally well (inside a surface) the blended one, which keeps smooth motion smooth.
-/// Vectors that come to the same whole pixels match the same, so each is compared once, and not at
-/// all where they are all the blended one: most of a picture. (Comparing all ten for every pixel
-/// read more of the pictures than the whole search before it.)
+/// Most of a picture needs none of that (flow_how), and comparing every pixel read more of the
+/// pictures than the whole search before it.
 kernel void flow_expand(texture2d<float, access::sample> blocks [[texture(0)]],
                         texture2d<float, access::write> motion [[texture(1)]],
-                        texture2d<float, access::read> cur [[texture(2)]],
-                        texture2d<float, access::read> prev [[texture(3)]],
+                        texture2d<float, access::sample> cur [[texture(2)]],
+                        texture2d<float, access::sample> prev [[texture(3)]],
+                        texture2d<float, access::read> how [[texture(4)]],
                         constant uint& zero [[buffer(0)]],
                         constant int4& covered [[buffer(1)]],
                         uint2 gid [[thread_position_in_grid]]) {
@@ -3353,46 +3374,36 @@ kernel void flow_expand(texture2d<float, access::sample> blocks [[texture(0)]],
         flow_covered(covered, int2(gid), int2(gid) + 1, 0)) {
         return;
     }
-    float2 flow = float2(0.0);
-    if (zero == 0) {
-        constexpr sampler s(filter::linear, address::clamp_to_edge, coord::normalized);
-        const float2 size = float2(blocks.get_width(), blocks.get_height());
+    if (zero != 0) {
+        motion.write(float4(0.0), gid);
+        return;
+    }
+    const float way = how.read(gid / 8).x;
+    if (way == kOwn) {
+        motion.write(float4(blocks.read(gid / 8).xy, 0.0, 0.0), gid);
+        return;
+    }
+    constexpr sampler s(filter::linear, address::clamp_to_edge, coord::normalized);
+    const float2 size = float2(blocks.get_width(), blocks.get_height());
+    // Block centers are at (index + 0.5) * 8 pixels.
+    const float2 blended = blocks.sample(s, (float2(gid) + 0.5) / (size * 8.0)).xy;
+    float2 flow = blended;
+    if (way == kCompare) {
         const int2 block_last = int2(blocks.get_width() - 1, blocks.get_height() - 1);
-        const int2 last = int2(cur.get_width() - 1, cur.get_height() - 1);
-        const int2 p = int2(gid);
-        // Block centers are at (index + 0.5) * 8 pixels.
-        const float2 blended = blocks.sample(s, (float2(gid) + 0.5) / (size * 8.0)).xy;
-        flow = blended;
-        const int2 blended_shift = int2(round(blended));
-        const int2 block = p / 8;
-        float2 others[9];
-        int count = 0;
-        for (int k = 0; k < 9; ++k) {
-            const int2 b = clamp(block + int2(k % 3 - 1, k / 3 - 1), int2(0), block_last);
-            const float2 v = blocks.read(uint2(b)).xy;
-            const int2 shift = int2(round(v));
-            bool known = all(shift == blended_shift);
-            for (int j = 0; j < count && !known; ++j) {
-                known = all(shift == int2(round(others[j])));
-            }
-            if (!known) {
-                others[count++] = v;
-            }
+        const int2 p = int2(gid) - 1;
+        float4 here[4];
+        for (int i = 0; i < 4; ++i) {
+            here[i] = flow_quad(cur, p + int2(i & 1, i >> 1) * 2);
         }
-        if (count > 0) {
-            float here[9];
-            for (int i = 0; i < 9; ++i) {
-                const int2 q = clamp(p + int2(i % 3 - 1, i / 3 - 1), int2(0), last);
-                here[i] = dot(cur.read(uint2(q)).rgb, kLuma);
-            }
-            // The blended vector wins unless another matches clearly better.
-            float best = flow_match(prev, here, p, blended_shift, last, 1e9) - 0.08;
-            for (int j = 0; j < count && best > 0.0; ++j) {
-                const float c = flow_match(prev, here, p, int2(round(others[j])), last, best);
-                if (c < best) {
-                    best = c;
-                    flow = others[j];
-                }
+        // The blended vector wins unless another matches clearly better.
+        float best = flow_sad(here, prev, p, int2(round(blended)), 2, 0.0, 1e9) - 0.14;
+        for (int k = 0; k < 9 && best > 0.0; ++k) {
+            const int2 b = clamp(int2(gid) / 8 + int2(k % 3 - 1, k / 3 - 1), int2(0), block_last);
+            const float2 v = blocks.read(uint2(b)).xy;
+            const float sad = flow_sad(here, prev, p, int2(round(v)), 2, 0.0, best);
+            if (sad < best) {
+                best = sad;
+                flow = v;
             }
         }
     }
@@ -3665,6 +3676,8 @@ bool RendererMetal::PrepareMetalFX(u32 layout_width, u32 layout_height, f32 area
     fx_misfit_valid = false;
     fx_flow_coarse_filtered = {};
     fx_flow_blocks_filtered = nil;
+    fx_flow_how_tex = nil;
+    fx_luma_full = {};
     fx_small_color = {};
     fx_small_frame = {~0ULL, ~0ULL};
     fx_luma_frame = ~0ULL;
@@ -3940,13 +3953,14 @@ void RendererMetal::EncodeMotionVectors(id<MTLCommandBuffer> buffer, id<MTLTextu
         fx_flow_refine = make(@"flow_refine");
         fx_flow_expand = make(@"flow_expand");
         fx_flow_median = make(@"flow_median");
+        fx_flow_how = make(@"flow_how");
         fx_flow_down_luma = make(@"flow_down_luma");
         fx_flow_top = make(@"flow_top");
         fx_flow_in_place = make(@"flow_in_place");
         fx_flow_still_share = make(@"flow_still_share");
         if (fx_flow_still_share == nil || fx_flow_in_place == nil || fx_flow_down_luma == nil || fx_flow_top == nil ||
             fx_flow_down == nil || fx_flow_coarse == nil || fx_flow_refine == nil ||
-            fx_flow_expand == nil || fx_flow_median == nil) {
+            fx_flow_expand == nil || fx_flow_median == nil || fx_flow_how == nil) {
             LOG_ERROR(Render, "Optical flow shaders failed: {}; MetalFX gets no motion vectors",
                       error ? error.localizedDescription.UTF8String : "unknown error");
             fx_flow_expand = nil;
@@ -3979,6 +3993,8 @@ void RendererMetal::EncodeMotionVectors(id<MTLCommandBuffer> buffer, id<MTLTextu
         };
         fx_luma[0] = make_texture(MTLPixelFormatR16Float, luma_width, luma_height);
         fx_luma[1] = make_texture(MTLPixelFormatR16Float, luma_width, luma_height);
+        fx_luma_full[0] = make_texture(MTLPixelFormatR16Float, width, height);
+        fx_luma_full[1] = make_texture(MTLPixelFormatR16Float, width, height);
         fx_luma16[0] = make_texture(MTLPixelFormatR16Float, luma16_width, luma16_height);
         fx_luma16[1] = make_texture(MTLPixelFormatR16Float, luma16_width, luma16_height);
         fx_flow_top_tex = make_texture(MTLPixelFormatRG16Float, top_width, top_height);
@@ -3994,9 +4010,11 @@ void RendererMetal::EncodeMotionVectors(id<MTLCommandBuffer> buffer, id<MTLTextu
         fx_flow_coarse_filtered[1] =
             make_texture(MTLPixelFormatRG16Float, coarse_width, coarse_height);
         fx_flow_blocks_filtered = make_texture(MTLPixelFormatRG16Float, block_width, block_height);
+        fx_flow_how_tex = make_texture(MTLPixelFormatR16Float, block_width, block_height);
         if (fx_flow_misfit == nil || fx_flow_changed == nil || fx_flow_misfit_final == nil ||
             fx_flow_still_tex == nil ||
-            fx_luma[0] == nil || fx_luma[1] == nil ||
+            fx_luma[0] == nil || fx_luma[1] == nil || fx_luma_full[0] == nil ||
+            fx_luma_full[1] == nil || fx_flow_how_tex == nil ||
             fx_luma16[0] == nil ||
             fx_luma16[1] == nil || fx_flow_top_tex == nil || fx_flow_top_filtered == nil ||
             fx_flow_coarse_tex == nil ||
@@ -4030,10 +4048,12 @@ void RendererMetal::EncodeMotionVectors(id<MTLCommandBuffer> buffer, id<MTLTextu
         [encoder setComputePipelineState:fx_flow_down];
         [encoder setTexture:color atIndex:0];
         [encoder setTexture:fx_luma[now] atIndex:1];
+        [encoder setTexture:fx_luma_full[now] atIndex:2];
         grid(encoder, luma_width, luma_height);
         if (!known) {
             [encoder setTexture:previous atIndex:0];
             [encoder setTexture:fx_luma[before] atIndex:1];
+            [encoder setTexture:fx_luma_full[before] atIndex:2];
             grid(encoder, luma_width, luma_height);
         }
 
@@ -4076,8 +4096,8 @@ void RendererMetal::EncodeMotionVectors(id<MTLCommandBuffer> buffer, id<MTLTextu
         grid(encoder, coarse_width, coarse_height);
 
         [encoder setComputePipelineState:fx_flow_refine];
-        [encoder setTexture:color atIndex:0];
-        [encoder setTexture:previous atIndex:1];
+        [encoder setTexture:fx_luma_full[now] atIndex:0];
+        [encoder setTexture:fx_luma_full[before] atIndex:1];
         [encoder setTexture:coarse_now atIndex:2];
         [encoder setTexture:fx_flow_blocks atIndex:3];
         [encoder setTexture:fx_flow_misfit atIndex:4];
@@ -4088,14 +4108,22 @@ void RendererMetal::EncodeMotionVectors(id<MTLCommandBuffer> buffer, id<MTLTextu
         [encoder setTexture:fx_flow_blocks atIndex:0];
         [encoder setTexture:fx_flow_blocks_filtered atIndex:1];
         grid(encoder, block_width, block_height);
+
+        [encoder setComputePipelineState:fx_flow_how];
+        [encoder setTexture:fx_flow_blocks_filtered atIndex:0];
+        [encoder setTexture:fx_flow_blocks atIndex:1];
+        [encoder setTexture:fx_flow_misfit atIndex:2];
+        [encoder setTexture:fx_flow_how_tex atIndex:3];
+        grid(encoder, block_width, block_height);
     }
     fx_misfit_valid = !zero;
     const u32 zero_flag = zero ? 1u : 0u;
     [encoder setComputePipelineState:fx_flow_expand];
     [encoder setTexture:fx_flow_blocks_filtered atIndex:0];
     [encoder setTexture:fx_motion atIndex:1];
-    [encoder setTexture:color atIndex:2];
-    [encoder setTexture:previous atIndex:3];
+    [encoder setTexture:fx_luma_full[fx_luma_index] atIndex:2];
+    [encoder setTexture:fx_luma_full[fx_luma_index ^ 1] atIndex:3];
+    [encoder setTexture:fx_flow_how_tex atIndex:4];
     [encoder setBytes:&zero_flag length:sizeof(zero_flag) atIndex:0];
     [encoder setBytes:covered.data() length:sizeof(covered) atIndex:1];
     grid(encoder, width, height);
