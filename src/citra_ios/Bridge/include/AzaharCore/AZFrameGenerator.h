@@ -36,18 +36,20 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)finishGeneration:(int64_t)generation NS_SWIFT_NAME(finish(generation:));
 
 /// Starts making the frame between the frames in the `previous` and `current` slots into
-/// `destination`. `frame` numbers the frame in `current` (the one in `previous` is `frame` - 1):
-/// the renderer can have two on their way at once and calls this from any thread, in either
-/// order. The renderer uses 8 slots. `generation` is that of the slots the frames were drawn into.
-/// `completion` is called (on any thread) once it is written, with whether it worked. Returns NO,
-/// without calling `completion`, when it could not start or the generation is not the current one.
+/// `destination`. `previousTime` and `time` are when these two are on screen, in nanoseconds from
+/// any start (the `time` of a frame is the `previousTime` of the next one): the renderer can have
+/// two on their way at once and calls this from any thread, in either order. `generation` is that
+/// of the slots the frames were drawn into. `completion` is called (on any thread) once it is
+/// written, with whether it worked. Returns NO, without calling `completion`, when it could not
+/// start or the generation is not the current one.
 - (BOOL)interpolateFromSlot:(NSInteger)previous
                      toSlot:(NSInteger)current
                    intoSlot:(NSInteger)destination
-                      frame:(int64_t)frame
+               previousTime:(int64_t)previousTime
+                       time:(int64_t)time
                  generation:(int64_t)generation
                  completion:(void (^)(BOOL made))completion
-    NS_SWIFT_NAME(interpolate(from:to:into:frame:generation:completion:));
+    NS_SWIFT_NAME(interpolate(from:to:into:previousTime:time:generation:completion:));
 
 @end
 

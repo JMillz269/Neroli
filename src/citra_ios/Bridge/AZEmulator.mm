@@ -701,12 +701,13 @@ private:
     hooks.finish = [generator](u64 generation) {
         [generator finishGeneration:static_cast<int64_t>(generation)];
     };
-    hooks.interpolate = [generator](u32 previous, u32 current, u32 destination, u64 frame,
-                                    u64 generation, std::function<void(bool)> done) {
+    hooks.interpolate = [generator](u32 previous, u32 current, u32 destination, s64 previous_time,
+                                    s64 time, u64 generation, std::function<void(bool)> done) {
         return [generator interpolateFromSlot:previous
                                        toSlot:current
                                      intoSlot:destination
-                                        frame:static_cast<int64_t>(frame)
+                                 previousTime:previous_time
+                                         time:time
                                    generation:static_cast<int64_t>(generation)
                                    completion:^(BOOL made) {
                                      done(made);

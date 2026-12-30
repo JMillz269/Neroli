@@ -259,8 +259,9 @@ final class FrameGenerator: NSObject, AZFrameGenerating, @unchecked Sendable {
         return plane == 0 ? slots[slot].luma : slots[slot].chroma
     }
 
-    func interpolate(from previous: Int, to current: Int, into destination: Int, frame: Int64,
-                     generation: Int64, completion: @escaping (Bool) -> Void) -> Bool {
+    func interpolate(from previous: Int, to current: Int, into destination: Int,
+                     previousTime: Int64, time: Int64, generation: Int64,
+                     completion: @escaping (Bool) -> Void) -> Bool {
         guard #available(iOS 26.0, *) else { return false }
         // What the frame holds on to until it is done, whatever happens to the slots meanwhile.
         lock.lock()
@@ -269,13 +270,13 @@ final class FrameGenerator: NSObject, AZFrameGenerating, @unchecked Sendable {
         let slotSet = slotSet
         lock.unlock()
         guard isCurrent, let session, let slotSet else { return false }
-        return start(from: previous, to: current, into: destination, frame: frame,
-                     session: session, slotSet: slotSet, completion: completion)
+        return start(from: previous, to: current, into: destination, previousTime: previousTime,
+                     time: time, session: session, slotSet: slotSet, completion: completion)
     }
 
     @available(iOS 26.0, *)
-    private func start(from previous: Int, to current: Int, into destination: Int, frame: Int64,
-                       session: Session, slotSet: SlotSet,
+    private func start(from previous: Int, to current: Int, into destination: Int,
+                       previousTime: Int64, time: Int64, session: Session, slotSet: SlotSet,
                        completion: @escaping (Bool) -> Void) -> Bool {
         let slots = slotSet.slots
         guard let processor = session.processor as? VTFrameProcessor,
@@ -283,18 +284,19 @@ final class FrameGenerator: NSObject, AZFrameGenerating, @unchecked Sendable {
               slots.indices.contains(destination)
         else { return false }
 
-        // The frames get increasing times by their number from the renderer (two can start in
-        // either order), the made frame sits halfway between its neighbours.
-        let n = frame + 1
+        // The renderer's times: as far apart as the game's frames are (a 30 and a 60 FPS game
+        // differ), and the same for a frame in both pairs it is part of. The made frame sits
+        // halfway between its neighbours.
+        func at(_ nanoseconds: Int64) -> CMTime {
+            CMTime(value: nanoseconds, timescale: 1_000_000_000)
+        }
         guard let previousFrame = VTFrameProcessorFrame(
-                buffer: slots[previous].buffer,
-                presentationTimeStamp: CMTime(value: 2 * (n - 1), timescale: 60)),
+                buffer: slots[previous].buffer, presentationTimeStamp: at(previousTime)),
               let sourceFrame = VTFrameProcessorFrame(
-                buffer: slots[current].buffer,
-                presentationTimeStamp: CMTime(value: 2 * n, timescale: 60)),
+                buffer: slots[current].buffer, presentationTimeStamp: at(time)),
               let destinationFrame = VTFrameProcessorFrame(
                 buffer: slots[destination].buffer,
-                presentationTimeStamp: CMTime(value: 2 * n - 1, timescale: 60)),
+                presentationTimeStamp: at(previousTime + (time - previousTime) / 2)),
               let parameters = VTLowLatencyFrameInterpolationParameters(
                 sourceFrame: sourceFrame, previousFrame: previousFrame,
                 interpolationPhase: [0.5], destinationFrames: [destinationFrame])

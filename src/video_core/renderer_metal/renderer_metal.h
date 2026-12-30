@@ -114,13 +114,14 @@ struct FrameGeneratorHooks {
     /// Lets go of the slots of this generation and of the session, if they are still in use.
     std::function<void(u64 generation)> finish;
     /// Starts making the frame between `previous` and `current` into `destination` (the planes
-    /// must be written already). `frame` numbers the real frame in `current`: the one in
-    /// `previous` is `frame` - 1 (two can be on their way at once, and may start in either
-    /// order). `generation` is that of the slots when the frame was drawn into them. `done` is
-    /// called on another thread when it is finished, with whether it worked. Returns false when it
-    /// could not start, or the slots are of another generation by now (`done` is not called then).
-    std::function<bool(u32 previous, u32 current, u32 destination, u64 frame, u64 generation,
-                       std::function<void(bool made)> done)>
+    /// must be written already). `previous_time` and `time` are when those two are on screen, in
+    /// nanoseconds from any start: `time` is `previous_time` of the next frame (two can be on
+    /// their way at once, and may start in either order). `generation` is that of the slots when
+    /// the frame was drawn into them. `done` is called on another thread when it is finished, with
+    /// whether it worked. Returns false when it could not start, or the slots are of another
+    /// generation by now (`done` is not called then).
+    std::function<bool(u32 previous, u32 current, u32 destination, s64 previous_time, s64 time,
+                       u64 generation, std::function<void(bool made)> done)>
         interpolate;
 };
 void SetFrameGeneratorHooks(FrameGeneratorHooks hooks);

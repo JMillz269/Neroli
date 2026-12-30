@@ -1124,6 +1124,8 @@ private:
     /// game from start to finish, while still fitting in one frame's time of the GPU. With only one,
     /// every frame that came during that time was dropped (half of them in Majora's Mask 3D).
     static constexpr int FG_IN_FLIGHT = 2;
+    /// The time of the last real frame, as the interpolation gets it (nanoseconds).
+    s64 fg_frame_time{};
     /// Shows the frames in the order they were started, whichever callback comes first (the
     /// interpolation's queue, the game's queue, VideoToolbox), one at a time. The callbacks share
     /// it with the renderer and use nothing else of it: the callback of a frame that was given up
@@ -5523,11 +5525,15 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
     const double interval =
         std::clamp(std::abs(fg_interval - nominal) < nominal * 0.05 ? nominal : fg_interval, 0.012,
                    0.1);
+    // When this frame and the one before are, for the interpolation: one after the other by the
+    // time between them, so a frame has the same time with the one before it and the one after.
+    // (The frame's number times `interval` would jump whenever the interval changes a little.)
+    const s64 previous_time = fg_frame_time;
+    fg_frame_time += std::llround(interval * 1e9);
+    const s64 frame_time = fg_frame_time;
 
     // This frame's place in the order it is shown in.
-    const Turn turn = TakeTurn();
-    const u64 sequence = turn.sequence;
-    const auto deliver = turn.deliver;
+    const auto deliver = TakeTurn().deliver;
     const std::shared_ptr<FrameGenerationOrder> order = fg_order;
     const u32 epoch = order->epoch.load(std::memory_order_acquire);
     const u64 generation = fg_generation;
@@ -5902,10 +5908,10 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
           return;
       }
       const auto start = std::chrono::steady_clock::now();
-      // The frames' numbers (their place in the order shown), so the interpolation's times stay
-      // right when two frames' callbacks come in the other order. The slots' generation: a frame
-      // given up on in the meantime does not start in the slots of the frames after it.
-      const bool started = interpolate(previous, source, destination, sequence, generation,
+      // The slots' generation: a frame given up on in the meantime does not start in the slots of
+      // the frames after it.
+      const bool started = interpolate(previous, source, destination, previous_time, frame_time,
+                                       generation,
                                        [show, start, order, epoch, deliver](bool ok) {
           if (order->epoch.load(std::memory_order_acquire) != epoch) {
               return; // Given up on: neither shown nor counted
