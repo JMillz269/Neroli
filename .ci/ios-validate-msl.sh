@@ -4,19 +4,22 @@
 # The runtime compiles the generated shaders with MSL 2.4 (iOS 16), use the same version here.
 # Every shader is compiled; distinct errors are summarized at the end so a single run reports
 # all generator problems.
-# The shaders of frame generation are compiled with them. The app compiles those from their source
-# when they are first needed and goes on without them when that fails, so a mistake in one would
-# only show in the log.
+# The shaders of frame generation and the one that puts the picture on the screen are compiled with
+# them. The app compiles those from their source, so a mistake in one would only show on a device.
 
 export SHADER_DIR="$1"
 perl -0777 -ne '
     while (/(\w+) = R"\((\n#include <metal_stdlib>.*?)\n\)";/sg) {
-        open(my $file, ">", "$ENV{SHADER_DIR}/$1.metal") or die "Cannot write $1: $!";
-        print $file "$2\n";
+        my ($name, $source) = ($1, $2);
+        next unless $name =~ /^(kOpticalFlowShaders|kFrameGenerationShaders|PRESENT)$/;
+        open(my $file, ">", "$ENV{SHADER_DIR}/$name.metal") or die "Cannot write $name: $!";
+        print $file "$source\n";
     }
-' src/video_core/renderer_metal/renderer_metal.mm
-for name in kOpticalFlowShaders kFrameGenerationShaders; do
-    [ -s "$SHADER_DIR/$name.metal" ] || { echo "$name was not found in the renderer"; exit 1; }
+' src/video_core/renderer_metal/renderer_metal.mm \
+    src/video_core/renderer_metal/mtl_utility_shaders.h
+for name in kOpticalFlowShaders kFrameGenerationShaders PRESENT; do
+    grep -qE "^(kernel|fragment) " "$SHADER_DIR/$name.metal" ||
+        { echo "$name was not found in the renderer"; exit 1; }
 done
 LOG_DIR="$(mktemp -d)"
 failures=0

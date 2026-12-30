@@ -95,6 +95,54 @@ public:
         return static_cast<double>(count) / static_cast<double>(PIXELS);
     }
 
+    /// Where the made frames are between the two real ones around them, over many of them: 0.5
+    /// is halfway, as it should be, and frames made for the pair before come out below 0. What they
+    /// show from the real frame after them (2D, the other screen) does not count, nor do pictures
+    /// that hardly move (noise alone gives 0.5).
+    class Place {
+    public:
+        void Add(const Picture& before, const Picture& made, const Picture& after) {
+            double along = 0.0, whole = 0.0;
+            std::size_t pixels = 0;
+            for (std::size_t i = 0; i < PIXELS; i++) {
+                int off = 0;
+                for (std::size_t c = 0; c < 3; c++) {
+                    off = std::max(off, std::abs(static_cast<int>(made.rgb[i][c]) -
+                                                 static_cast<int>(after.rgb[i][c])));
+                }
+                if (off <= 1) {
+                    continue; // Shown from the real frame, or nothing changed
+                }
+                pixels++;
+                for (std::size_t c = 0; c < 3; c++) {
+                    const double step = static_cast<double>(after.rgb[i][c]) - before.rgb[i][c];
+                    along += step * (static_cast<double>(made.rgb[i][c]) - before.rgb[i][c]);
+                    whole += step * step;
+                }
+            }
+            const double each = whole / static_cast<double>(std::max<std::size_t>(pixels, 1) * 3);
+            if (pixels < PIXELS / 8 || each < 25.0 || each > 2500.0) {
+                return; // Nearly still, or another scene
+            }
+            sum += along / whole;
+            count++;
+        }
+        u32 Count() const {
+            return count;
+        }
+        /// The average since the last call.
+        double Take() {
+            const double result = count > 0 ? sum / count : 0.0;
+            sum = 0.0;
+            count = 0;
+            return result;
+        }
+
+    private:
+        double sum = 0.0;
+        u32 count = 0;
+    };
+
     /// One color laid over the whole of a screen, the same amount everywhere.
     struct Veil {
         double amount = 0.0; ///< 0 to 1

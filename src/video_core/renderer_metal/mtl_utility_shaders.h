@@ -658,10 +658,16 @@ fragment float4 made_overlay_fs(PresentVOut in [[stage_in]], texture2d<float> re
                                 constant PresentUniforms& u [[buffer(1)]]) {
     constexpr sampler linear_sampler(filter::linear, address::clamp_to_edge);
     const float alpha = overlay_alpha.sample(linear_sampler, in.tex_coord).r;
+    const float2 uv = u.fill_color.xy + in.tex_coord * u.fill_color.zw;
+    // Shrunk (the small pictures of FrameWatch) all of what is under a pixel counts, as in
+    // present_fs: else a made frame looked unlike the real ones where it shows them.
+    const float2 footprint = fwidth(uv * float2(real.get_width(), real.get_height()));
     if (alpha < 0.01f) {
         discard_fragment();
     }
-    const float2 uv = u.fill_color.xy + in.tex_coord * u.fill_color.zw;
+    if (max(footprint.x, footprint.y) > 2.0f) {
+        return float4(present_area(real, linear_sampler, uv, footprint), alpha);
+    }
     return float4(real.sample(linear_sampler, uv).rgb, alpha);
 }
 

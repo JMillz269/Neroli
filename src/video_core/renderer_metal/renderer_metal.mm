@@ -134,6 +134,8 @@ struct SmallFrames {
     u64 next = 0; ///< On the display link's thread only
     std::mutex mutex;
     FrameWatch watch; ///< With the mutex held, like the rest
+    FrameWatch::Place place;
+    std::array<FrameWatch::Picture, 2> last_two; ///< The latest two looked at
     u64 looked_at = 0;
     u32 logged = 0;
     u32 veils = 0;
@@ -158,6 +160,22 @@ struct SmallFrames {
             for (std::size_t i = 0; i < bytes.size(); i++) {
                 picture.rgb[i] = {bytes[i][2], bytes[i][1], bytes[i][0]}; // Stored as BGRA
             }
+            // One made frame between two real ones, right after each other.
+            if (std::string_view{last_two[0].kind} == "a real frame" &&
+                std::string_view{last_two[1].kind} == "a made frame" &&
+                std::string_view{kind} == "a real frame" && shown > last_two[0].shown &&
+                shown - last_two[0].shown < 0.05) {
+                place.Add(last_two[0], last_two[1], picture);
+                if (place.Count() >= 600) {
+                    LOG_INFO(Render,
+                             "Made frames: 600 of them were {:.0f}% of the way from the real frame "
+                             "before to the one after on average (50 is right, below 0 they were "
+                             "made for an earlier pair)",
+                             place.Take() * 100.0);
+                }
+            }
+            last_two[0] = last_two[1];
+            last_two[1] = picture;
             const auto stray = watch.Add(picture);
             // An effect of the game that comes and goes, not a picture from elsewhere.
             auto veil = stray ? FrameWatch::FindVeil(stray->before, stray->stray) : std::nullopt;
@@ -6311,6 +6329,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             [fx_buffer commit];
         }
     }
+    const bool by_metalfx = fg_metalfx;
     order->on_gpu.fetch_add(1, std::memory_order_acq_rel);
     [scheduler.CommandBuffer() addCompletedHandler:^(id<MTLCommandBuffer>) {
       order->on_gpu.fetch_sub(1, std::memory_order_acq_rel);
@@ -6318,7 +6337,9 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
           return;
       }
       const double picture_done = CACurrentMediaTime();
-      g_interpolation.NotePicture(picture_done - arrived);
+      if (make_between || !by_metalfx) {
+          g_interpolation.NotePicture(picture_done - arrived); // One for VideoToolbox
+      }
       if (!make_between) {
           deliver([show] { (*show)(false); });
           return;
