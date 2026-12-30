@@ -57,6 +57,52 @@ private:
     bool alone = false; ///< The one before went without a made frame because of the GPU
 };
 
+/// 60 FPS games: whether MetalFX's frames get motion from the optical flow (which compares the two
+/// pictures on the GPU) this time. It makes them better but it is the same GPU that makes them, and
+/// with it behind the next ones are left out: then they come without for a while. Trying again at
+/// once would lose frames every second, so each time it did not work the while is twice as long.
+class FlowBudget {
+public:
+    static constexpr double SHORTEST = 10.0;
+    static constexpr double LONGEST = 160.0;
+
+    /// Before each made frame that needs the flow. `now` in seconds, as everywhere here.
+    bool MayRun(double now) {
+        if (now < off_until) {
+            return false;
+        }
+        last_ran = now;
+        return true;
+    }
+
+    /// A made frame was left out because the GPU was behind (FrameGenerationGate). Returns for how
+    /// many seconds the flow stops now, 0 when it does not: it had no part in it, or it is one of
+    /// a few (something loads, a shader is built).
+    double NoteLost(double now) {
+        if (now < off_until || now - last_ran > 0.25) {
+            return 0.0;
+        }
+        if (now - first_lost > 1.0) {
+            first_lost = now;
+            lost = 0;
+        }
+        if (++lost < 4) {
+            return 0.0;
+        }
+        lost = 0;
+        pause = now - off_until < 10.0 ? std::min(pause * 2.0, LONGEST) : SHORTEST;
+        off_until = now + pause;
+        return pause;
+    }
+
+private:
+    double last_ran = -1.0e9;
+    double first_lost = -1.0e9;
+    double off_until = -1.0e9;
+    double pause = SHORTEST;
+    u32 lost = 0; ///< Since first_lost
+};
+
 /// The frames VideoToolbox is making, and how long it takes for them (or MetalFX, on the GPU). Used
 /// from the emulation thread, the GPU's completion threads and VideoToolbox's.
 class InterpolationLoad {

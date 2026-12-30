@@ -1419,6 +1419,8 @@ private:
     u32 fx_game_motion_with = 0;
     u32 fx_game_motion_without = 0;
     bool fx_flow_failed{false};
+    bool fx_motion_from_flow = false; ///< The motion input holds the flow of an earlier frame
+    FlowBudget fx_flow_budget;        ///< 60 FPS games: no flow while it costs made frames
     u32 fx_flow_frames{};
     /// The interpolation runs on a queue of its own, after the real picture (an event), so the
     /// next frames of the game do not wait behind it on the GPU.
@@ -1460,6 +1462,8 @@ private:
                                    id<MTLTexture> before, id<MTLTexture> made,
                                    id<MTLTexture> mask_now, id<MTLTexture> mask_before);
     void EncodeFrameGenerationDepth(const Layout::FramebufferLayout& layout);
+    /// The GPU was behind and a made frame was lost: whether the optical flow stops for a while.
+    void NoteFlowCost();
     /// Temporal anti-aliasing of the top screen's picture (QualityOptions::temporal_aa): its
     /// texture becomes the scaler's output.
     void ApplyTemporalAA();
@@ -4130,6 +4134,15 @@ void RendererMetal::EncodeMotionVectors(id<MTLCommandBuffer> buffer, id<MTLTextu
     [encoder endEncoding];
 }
 
+void RendererMetal::NoteFlowCost() {
+    const double pause = fx_flow_budget.NoteLost(CACurrentMediaTime());
+    if (pause > 0.0) {
+        LOG_INFO(Render, "Frame generation: the GPU is behind, no optical flow for {:.0f} s (it "
+                         "was part of the frames before the ones left out)",
+                 pause);
+    }
+}
+
 void RendererMetal::EncodeFlowInPlace(id<MTLCommandBuffer> buffer,
                                       const std::array<s32, 4>& covered) {
     // Content that appears or changes in place in a still picture (see flow_in_place).
@@ -5298,6 +5311,10 @@ bool RendererMetal::EncodeMetalFX(__strong id<MTLCommandBuffer>& buffer, id<MTLT
                                  "{} interpolated frames, without the optical flow pass",
                          fx_flow_skipped);
             }
+        } else if (fg_sixty && fg_for_sixty && !fx_flow_budget.MayRun(CACurrentMediaTime())) {
+            // The GPU is behind and the flow is part of it: the made frames matter more. They have
+            // the game's motion where there is any, and none elsewhere, as with the setting off.
+            fx_misfit_valid = false;
         } else {
             // Real motion for the interpolator (and the scaler) instead of the cleared texture.
             // Not where the game's own is drawn over it below (the top screen, when the bottom one
@@ -5309,6 +5326,11 @@ bool RendererMetal::EncodeMetalFX(__strong id<MTLCommandBuffer>& buffer, id<MTLT
     }
     // The game's own motion over the top screen, where it has it (QualityOptions::game_motion).
     fx_game_motion_area = {};
+    if (fx_motion_from_flow && !flow_ran) {
+        // What the flow left there is cleared, like the game's motion of an earlier frame.
+        fx_motion_from_game = true;
+    }
+    fx_motion_from_flow = flow_ran;
     if (GetQualityOptions().game_motion || fx_motion_from_game) {
         EncodeGameMotion(buffer, fx_layout, flow_ran);
     }
@@ -5511,10 +5533,18 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             Stats().fg_skipped.fetch_add(1, std::memory_order_relaxed);
             Stats().adapt_fg_skipped.fetch_add(1, std::memory_order_relaxed);
             g_interpolation.NoteDropped();
+#if AZAHAR_HAS_METALFX
+            NoteFlowCost();
+#endif
             fg_prev = -1;
             return;
         }
         leave_out_made = next == FrameGenerationGate::Frame::Alone;
+#if AZAHAR_HAS_METALFX
+        if (leave_out_made) {
+            NoteFlowCost();
+        }
+#endif
     }
     const double arrived = CACurrentMediaTime();
     fg_last_generated = std::chrono::steady_clock::now();
