@@ -1403,6 +1403,8 @@ private:
     /// With a scale below one the pictures are shrunk before and the made frame is enlarged
     /// after: the interpolator's cost goes with the pixels.
     std::array<id<MTLTexture>, 2> fx_small_color{};
+    /// Which real frame (fx_real_frame) each of them is.
+    std::array<u64, 2> fx_small_frame{~0ULL, ~0ULL};
     id<MTLTexture> fx_small_out = nil;
     id<MTLTexture> fx_full_out = nil; ///< Output at the screen size (when not shrunk)
     u32 fx_small_index{};
@@ -3469,6 +3471,7 @@ bool RendererMetal::PrepareMetalFX(u32 layout_width, u32 layout_height, f32 area
     fx_flow_coarse_filtered = {};
     fx_flow_blocks_filtered = nil;
     fx_small_color = {};
+    fx_small_frame = {~0ULL, ~0ULL};
     fx_small_out = nil;
     fx_full_out = nil;
 #if AZAHAR_HAS_METALFX
@@ -5262,28 +5265,39 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             id<MTLTexture> in_previous = fg_color[fg_prev_color];
             id<MTLTexture> out = fx_full_out;
             const bool shrink = fx_small_out != nil;
-            if (shrink) {
-                fx_small_index ^= 1;
-                in_current = fx_small_color[fx_small_index];
-                in_previous = fx_small_color[fx_small_index ^ 1];
-                out = fx_small_out;
+            // The area of the screens of a real picture, at the size of the interpolation.
+            const auto shrink_into = [&](id<MTLTexture> small, id<MTLTexture> picture) {
                 MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
-                pass.colorAttachments[0].texture = in_current;
+                pass.colorAttachments[0].texture = small;
                 pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
                 pass.colorAttachments[0].storeAction = MTLStoreActionStore;
                 id<MTLRenderCommandEncoder> shrink_encoder =
                     [fx_buffer renderCommandEncoderWithDescriptor:pass];
-                // The area of the screens of the real picture, at the size of the interpolation.
                 const f32 target_w = static_cast<f32>(fx_width);
                 const f32 target_h = static_cast<f32>(fx_height);
                 const f32 layout_w = static_cast<f32>(layout.width);
                 const f32 layout_h = static_cast<f32>(layout.height);
-                EncodeRect(shrink_encoder, present_pipeline, present_samplers[0], current,
+                EncodeRect(shrink_encoder, present_pipeline, present_samplers[0], picture,
                            target_w, target_h, 0.0f, 0.0f, target_w, target_h,
                            fg_area_x / layout_w, fg_area_y / layout_h,
                            (fg_area_x + fg_area_width) / layout_w,
                            (fg_area_y + fg_area_height) / layout_h);
                 [shrink_encoder endEncoding];
+            };
+            if (shrink) {
+                // The frame before is only there already when a frame was made before that one too.
+                // After one without (dropped, left out, nothing moved), what was left here was an
+                // older frame: MetalFX got that one as the previous picture, with the motion from
+                // the frame right before.
+                if (fx_small_frame[fx_small_index] + 1 != fx_real_frame) {
+                    shrink_into(fx_small_color[fx_small_index], in_previous);
+                }
+                in_previous = fx_small_color[fx_small_index];
+                fx_small_index ^= 1;
+                in_current = fx_small_color[fx_small_index];
+                shrink_into(in_current, current);
+                fx_small_frame[fx_small_index] = fx_real_frame;
+                out = fx_small_out;
             }
             const double delta = std::clamp(fg_interval, 0.012, 0.1);
             use_fx = EncodeMetalFX(fx_buffer, in_current, in_previous, out, delta);
