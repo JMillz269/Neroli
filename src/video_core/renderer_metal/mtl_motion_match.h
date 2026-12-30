@@ -61,49 +61,85 @@ public:
     struct Before {
         const DrawUniforms* uniforms = nullptr; ///< As they were
         const DrawUniforms* expected = nullptr; ///< As they should be now (Expect)
+        bool taken = false;                     ///< Another draw of this frame is it
     };
     struct Choice {
         std::size_t index = 0; ///< Which of the draws of the frame before
         bool sure = false;     ///< Otherwise none of them fits clearly
     };
 
-    /// `before`: those of its kind in the frame before that no other draw of this frame is yet.
-    /// `camera`: how far (UniformDistance) draws move from frame to frame by the camera alone,
-    /// less than 0 when that is not known.
+    /// `before`: those of its kind in the frame before. `camera`: how far (UniformDistance) draws
+    /// move from frame to frame by the camera alone, less than 0 when that is not known.
+    ///
+    /// Only what tells them apart is compared: values that are not the same for all of them. The
+    /// registers also hold what draws before left there, a character's bones for example, which
+    /// moves but says nothing about this mesh. Of the values that differ it is the fourth of each
+    /// register, where matrices have the place: the others have how it is turned, and a wheel turns
+    /// too far in a frame for its last step to say where to. All of them when no fourth differs.
     static Choice Choose(const DrawUniforms& now, const std::vector<Before>& before, f32 camera) {
+        constexpr std::size_t VALUES = 96 * 4;
         Choice choice;
         if (before.empty()) {
             return choice;
         }
-        constexpr f32 FAR = 1.0e30f;
-        f32 best = FAR;
-        f32 second = FAR;
-        std::size_t runner_up = before.size();
-        for (std::size_t i = 0; i < before.size(); ++i) {
-            const f32 distance = UniformDistance(now, *before[i].expected, second);
-            if (distance < best) {
-                second = best;
-                runner_up = choice.index;
-                best = distance;
-                choice.index = i;
-            } else if (distance < second) {
-                second = distance;
-                runner_up = i;
+        std::array<u8, VALUES> differs{};
+        const f32* first = &(*before[0].uniforms)[0].x;
+        for (std::size_t i = 1; i < before.size(); ++i) {
+            const f32* uniforms = &(*before[i].uniforms)[0].x;
+            for (std::size_t v = 0; v < VALUES; ++v) {
+                differs[v] |= uniforms[v] != first[v] ? 1 : 0;
             }
         }
-        if (best >= FAR) {
+        std::array<u16, VALUES> compared;
+        std::size_t count = 0;
+        for (std::size_t step = 4; step > 0 && count == 0; step -= 3) {
+            for (std::size_t v = step - 1; v < VALUES; v += step) {
+                if (differs[v] != 0) {
+                    compared[count++] = static_cast<u16>(v);
+                }
+            }
+        }
+        const auto apart = [&](const DrawUniforms& a, const DrawUniforms& b) {
+            const f32* x = &a[0].x;
+            const f32* y = &b[0].x;
+            f32 sum = 0.0f;
+            for (std::size_t i = 0; i < count; ++i) {
+                const f32 off = x[compared[i]] - y[compared[i]];
+                sum += off > -1.0e6f && off < 1.0e6f ? off * off : 0.0f; // (No number: 0)
+            }
+            return sum;
+        };
+        f32 best = 1.0e30f;
+        for (std::size_t i = 0; i < before.size(); ++i) {
+            const f32 distance = before[i].taken ? 1.0e30f : apart(now, *before[i].expected);
+            if (distance < best) {
+                best = distance;
+                choice.index = i;
+            }
+        }
+        if (best >= 1.0e30f) {
             return choice;
         }
-        // As close to another one, and that is somewhere else (the same object drawn twice, a
-        // second layer of it, is not: either will do).
-        if (best > 0.25f * second &&
-            UniformDistance(*before[choice.index].expected, *before[runner_up].expected) > best) {
-            return choice;
+        // It is that one when it is much closer to where that should be than any of the others
+        // should be, those that are taken as well. One in the same place does not count (the same
+        // object drawn twice, a second layer of it): either will do.
+        const DrawUniforms& expected = *before[choice.index].expected;
+        bool alone = true;
+        choice.sure = true;
+        for (std::size_t i = 0; i < before.size() && choice.sure; ++i) {
+            const f32 distance = apart(expected, *before[i].expected);
+            if (distance > 1.0e-6f) {
+                alone = false;
+                choice.sure = best <= 0.16f * distance;
+            }
         }
-        // And it is where it was expected: much closer than to where it was, or not further off
-        // than the camera moves things.
-        choice.sure = best < 1.0e-3f || best <= camera ||
-                      best <= 0.25f * UniformDistance(now, *before[choice.index].uniforms);
+        if (alone) {
+            // There is only that place: it is where it was expected, or not further off than the
+            // camera moves things.
+            const f32 off = UniformDistance(now, expected);
+            choice.sure = off < 1.0e-3f || off <= camera ||
+                          off <= 0.25f * UniformDistance(now, *before[choice.index].uniforms);
+        }
         return choice;
     }
 

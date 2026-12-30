@@ -1175,12 +1175,13 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
                     const auto it = hw_motion_before.find(
                         Common::HashCombine(base_key, static_cast<u64>(other)));
                     if (it == hw_motion_before.end() || it->second.count != count ||
-                        it->second.taken || it->second.uniforms >= hw_uniforms_before.size() ||
+                        it->second.uniforms >= hw_uniforms_before.size() ||
                         it->second.uniforms >= hw_uniforms_expected.size()) {
                         continue;
                     }
                     twin_candidates.push_back({&hw_uniforms_before[it->second.uniforms],
-                                               &hw_uniforms_expected[it->second.uniforms]});
+                                               &hw_uniforms_expected[it->second.uniforms],
+                                               it->second.taken});
                     twin_ranges.push_back(it);
                 }
                 const MotionTwins::Choice choice =
