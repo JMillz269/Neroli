@@ -5469,6 +5469,12 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
     std::shared_ptr<const ScreenDraws> made_screens;
     if (!make_between) {
         fx_reset = true;
+        if (fg_metalfx && fx_metal4 && GameMotionCoversArea()) {
+            // The 2D mask of this frame all the same: the next made frame needs those of both its
+            // real frames. Without the first one, what MetalFX made of the 2D that moves showed
+            // where it had been, for one frame each time (the GPU behind, a dropped frame).
+            EncodeGameMotion(scheduler.CommandBuffer(), layout, false);
+        }
     }
     if (make_between && fg_metalfx && fg_prev_color >= 0) {
         constexpr std::array<f32, 5> fx_scales{1.0f, 0.5f, 0.375f, 0.25f, 0.75f};
