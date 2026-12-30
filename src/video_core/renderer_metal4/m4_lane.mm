@@ -293,7 +293,8 @@ struct Lane::Impl {
     bool WaitUntilDone(u64 serial);
     /// Runs the pending completion handlers once done_event reaches `serial`.
     void RunHandlersAt(u64 serial);
-    /// A pass that waits for all earlier work and then updates effect_fence (see
+    /// A pass that waits for all earlier work and then updates effect_fence, and holds back the
+    /// effect after it, whether that computes, copies or renders (see
     /// Lane::CommandBufferForEffect).
     void EffectBarrier();
     /// Whether `object` is new to the command buffer being recorded (and keeps it alive).
@@ -1569,8 +1570,12 @@ void Lane::Impl::RunHandlersAt(u64 serial) {
 void Lane::Impl::EffectBarrier() {
     id<MTL4ComputeCommandEncoder> encoder = [current->command_buffer computeCommandEncoder];
     encoder.label = @"Metal 4 effect inputs ready";
+    // The fragment stage as well: the spatial scaler is a render pass, and what it reads may come
+    // from an effect that updated the same fence itself. Without it the scaler could start while
+    // the frame interpolator was still writing (a barrier may name stages this encoder does not
+    // have, they count for the encoders after it).
     [encoder barrierAfterQueueStages:kAllWork
-                        beforeStages:kCopyWork
+                        beforeStages:kCopyWork | MTLStageFragment
                    visibilityOptions:MTL4VisibilityOptionDevice];
     [encoder updateFence:effect_fence afterEncoderStages:kCopyWork];
     [encoder endEncoding];
