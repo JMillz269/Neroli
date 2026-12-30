@@ -44,22 +44,6 @@ using VideoCore::SurfaceType;
 using TextureType = Pica::TexturingRegs::TextureConfig::TextureType;
 
 constexpr u64 VERTEX_BUFFER_SIZE = 32_MiB;
-
-/// How far apart the float uniforms of two draws are (squared, values out of range left out).
-f32 UniformDistance(const std::array<Common::Vec4f, 96>& a,
-                    const std::array<Common::Vec4f, 96>& b) {
-    f32 sum = 0.0f;
-    for (std::size_t r = 0; r < a.size(); ++r) {
-        for (std::size_t c = 0; c < 4; ++c) {
-            const f32 x = a[r][c];
-            const f32 y = b[r][c];
-            if (x > -1.0e6f && x < 1.0e6f && y > -1.0e6f && y < 1.0e6f) {
-                sum += (x - y) * (x - y);
-            }
-        }
-    }
-    return sum;
-}
 constexpr u64 TEXTURE_BUFFER_SIZE = 2_MiB;
 
 /// Converts the PICA RGBA color write mask (bit 0 = red) to a MTLColorWriteMask.
@@ -1120,6 +1104,9 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
             hw_motion_before.clear();
             hw_uniforms_now.clear();
             hw_uniforms_before.clear();
+            hw_uniforms_expected.clear();
+            hw_motion_draws.clear();
+            hw_motion_bases.clear();
             hw_motion_used = 0;
         }
         if (hw_motion_buffer != nil) {
@@ -1166,72 +1153,56 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
             hw_motion.count = count;
             auto before = hw_motion_before.find(draw_key);
             bool matched = before != hw_motion_before.end() && before->second.count == count;
-            bool shifted = false; ///< Took the positions of another one of its kind
-            // A mesh drawn several times (identical braziers around a room, the posts and fences
-            // of a town): when some of them are left out (out of view at some angles), the ones
-            // after them would take the positions of another one, and would be drawn far from
-            // where they are in the made frame. A draw up to MOTION_SHIFT_RANGE places before or
-            // after in the order of the frame before is taken instead, the closest one, when its
-            // uniforms are much closer to this draw's than those of the one in its place. Only
-            // nearby places, and only by far: under a fast turn, things close together can move
-            // further than the distance between them (the matching by the nearest of all made
-            // the background jitter). One place either way was not enough: turning the camera in
-            // Clock Town leaves out several posts of one kind at once, and the posts after them
-            // were drawn in a doorway 150 pixels away in every made frame.
+            bool unsure = false; ///< One of several, and none of those before clearly fits
+            u32 from = MotionTwins::NONE; ///< Which draw of the frame before it is (uniforms)
             const auto& uniforms_now = vs_pica_data.f;
-            if (drawn_before != motion_draw_counts_before.end() && drawn_before->second > 1) {
-                const auto distance_to = [&](const HardwareMotionRange& range) {
-                    return range.uniforms < hw_uniforms_before.size()
-                               ? UniformDistance(uniforms_now, hw_uniforms_before[range.uniforms])
-                               : -1.0f;
-                };
-                const f32 same = matched ? distance_to(before->second) : -1.0f;
-                if (same >= 0.0f && motion_unique_distances.size() < 8192) {
-                    motion_unique_distances.push_back(same);
+            if (drawn_before != motion_draw_counts_before.end() &&
+                (drawn_before->second > 1 || ordinal > 0)) {
+                // A mesh drawn several times: by where each of them should be by now, not by the
+                // order they are drawn in (MotionTwins).
+                if (matched && before->second.uniforms < hw_uniforms_before.size() &&
+                    motion_unique_distances.size() < 8192) {
+                    motion_unique_distances.push_back(UniformDistance(
+                        uniforms_now, hw_uniforms_before[before->second.uniforms]));
                 }
-                // Only when the draw in its own place is much further off than the camera moved
-                // (16 times the squared distance: 4 times as far). Running or turning, every
-                // draw is that much further from the frame before, and another of its kind
-                // often sits where this one was then: taking its positions gave the part of the
-                // picture almost no motion while the rest moved, and the made frames tore it
-                // into speckles (Majora's Mask 3D in Clock Town, 60000 such shifts in 10 s). A
-                // draw left out still shifts the ones after it by a whole object, much further.
-                const bool beyond_camera =
-                    motion_camera_distance < 0.0f || same > 16.0f * motion_camera_distance;
-                if (same > 0.0f && !beyond_camera) {
-                    hw_motion_shift_refused++;
-                }
-                if (same > 0.0f && beyond_camera) {
-                    auto best = hw_motion_before.end();
-                    f32 best_distance = 0.25f * same;
-                    s64 best_step = 0;
-                    for (s64 step = -MOTION_SHIFT_RANGE; step <= MOTION_SHIFT_RANGE; ++step) {
-                        const s64 other_ordinal = static_cast<s64>(ordinal) + step;
-                        if (step == 0 || other_ordinal < 0 ||
-                            other_ordinal >= static_cast<s64>(drawn_before->second)) {
-                            continue;
-                        }
-                        const auto other = hw_motion_before.find(
-                            Common::HashCombine(base_key, static_cast<u64>(other_ordinal)));
-                        if (other == hw_motion_before.end() || other->second.count != count) {
-                            continue;
-                        }
-                        const f32 distance = distance_to(other->second);
-                        if (distance >= 0.0f && distance < best_distance) {
-                            best = other;
-                            best_distance = distance;
-                            best_step = step;
-                        }
+                twin_candidates.clear();
+                twin_ranges.clear();
+                // As many places before and after its own as there may be of them out of view.
+                constexpr u32 MOST_AWAY = 48;
+                const u32 first = ordinal > MOST_AWAY ? ordinal - MOST_AWAY : 0;
+                const u32 last = std::min(drawn_before->second, ordinal + MOST_AWAY + 1);
+                for (u32 other = first; other < last; ++other) {
+                    const auto it = hw_motion_before.find(
+                        Common::HashCombine(base_key, static_cast<u64>(other)));
+                    if (it == hw_motion_before.end() || it->second.count != count ||
+                        it->second.taken || it->second.uniforms >= hw_uniforms_before.size() ||
+                        it->second.uniforms >= hw_uniforms_expected.size()) {
+                        continue;
                     }
-                    if (best != hw_motion_before.end()) {
-                        before = best;
-                        shifted = true;
-                        hw_motion_shifted++;
-                        if (best_step < -1 || best_step > 1) {
-                            hw_motion_shifted_far++;
-                        }
-                    }
+                    twin_candidates.push_back({&hw_uniforms_before[it->second.uniforms],
+                                               &hw_uniforms_expected[it->second.uniforms]});
+                    twin_ranges.push_back(it);
                 }
+                const MotionTwins::Choice choice =
+                    MotionTwins::Choose(uniforms_now, twin_candidates, motion_camera_distance);
+                hw_motion_twins++;
+                if (choice.sure) {
+                    hw_motion_reordered += twin_ranges[choice.index] != before ? 1 : 0;
+                    before = twin_ranges[choice.index];
+                    matched = true;
+                    from = before->second.uniforms;
+                } else {
+                    // New in this frame, or it cannot be told: the one in its place in the order,
+                    // if that is still free, as a guess.
+                    unsure = true;
+                    hw_motion_unsure++;
+                    matched = matched && !before->second.taken;
+                }
+                if (matched) {
+                    before->second.taken = true;
+                }
+            } else if (matched) {
+                from = before->second.uniforms;
             }
             if (!matched && moved_key != 0) {
                 before = hw_motion_before.find(moved_key);
@@ -1239,12 +1210,10 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
                 hw_motion_moved += matched ? 1 : 0;
             }
             (matched ? hw_motion_matched : hw_motion_unmatched)++;
-            // Positions of another one of its kind, or none (new in this frame): its motion is a
-            // guess, so temporal anti-aliasing takes it from this frame (VS_MOTION_UNSURE). The
-            // same place on another visit can come out either way (the game culls and orders its
-            // meshes drawn several times differently): in Majora's Mask 3D Clock Town speckled
-            // with it on one visit and not on the next.
-            if (shifted || !matched) {
+            // One of several that cannot be told, or none before it (new in this frame): its
+            // motion is a guess, so temporal anti-aliasing takes it from this frame, and frame
+            // generation shows the real frame where it does not fit (VS_MOTION_UNSURE).
+            if (unsure || !matched) {
                 hw_motion.flags |= VS_MOTION_UNSURE;
             }
             // The camera's motion: draws that cannot have taken another's positions.
@@ -1293,6 +1262,8 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
                 hw_motion_used += count;
                 const u32 uniforms_index = static_cast<u32>(hw_uniforms_now.size());
                 hw_uniforms_now.push_back(uniforms_now);
+                hw_motion_draws.push_back({.from = from});
+                hw_motion_bases.push_back(base_key);
                 hw_motion_now[draw_key] = {offset, count, data_hash, uniforms_index};
                 if (moved_key != 0) {
                     hw_motion_now[moved_key] = {offset, count, data_hash, uniforms_index};
@@ -2739,6 +2710,25 @@ void RasterizerMetal::EndMotionFrame() {
     motion_unique_distances.clear();
     std::swap(motion_before, motion_now);
     motion_now.clear();
+    // Where the meshes drawn several times should be in the next frame.
+    const auto drawn = [](const std::unordered_map<u64, u32>& counts, u64 key) {
+        const auto it = counts.find(key);
+        return it != counts.end() ? it->second : 0u;
+    };
+    for (std::size_t i = 0; i < hw_motion_draws.size(); ++i) {
+        const u32 now = drawn(motion_draw_counts, hw_motion_bases[i]);
+        const u32 before = drawn(motion_draw_counts_before, hw_motion_bases[i]);
+        hw_motion_draws[i].twin = now > 1 || before > 1;
+        hw_motion_draws[i].single = now == 1 && before == 1;
+        if (now > 1 && before == 1) {
+            // The first of them took its positions before it was known that there are more.
+            hw_motion_draws[i].from = MotionTwins::NONE;
+        }
+    }
+    MotionTwins::Expect(hw_uniforms_expected, hw_uniforms_now, hw_uniforms_before,
+                        hw_motion_draws);
+    hw_motion_draws.clear();
+    hw_motion_bases.clear();
     std::swap(hw_motion_before, hw_motion_now);
     std::swap(hw_uniforms_before, hw_uniforms_now);
     hw_uniforms_now.clear();
@@ -2758,8 +2748,7 @@ void RasterizerMetal::EndMotionFrame() {
                      hw_motion_capacity);
         }
     }
-    // Meshes drawn a different number of times than in the frame before: their draws after
-    // the change may take the positions of their neighbors (blocks of wrong motion).
+    // Meshes drawn a different number of times than in the frame before (a diagnostic).
     for (const auto& [key, draws] : motion_draw_counts) {
         const auto it = motion_draw_counts_before.find(key);
         if (it != motion_draw_counts_before.end() && it->second != draws) {
@@ -2784,19 +2773,18 @@ void RasterizerMetal::EndMotionFrame() {
                  "address); {} draws of meshes drawn a different number of times than in "
                  "the frame before; {} layers over the picture with vertices written anew "
                  "kept the motion behind them, {} more were the only ones with their texture "
-                 "and kept their own; {} draws took the positions of another one of their "
-                 "kind (some of their kind left out), {} of them from more than one place "
-                 "away; {} kept their own place (within the camera's motion)",
+                 "and kept their own; {} draws were one of several of their kind, {} of them "
+                 "at another place in the order than in the frame before, {} could not be told",
                  hw_motion_matched, hw_motion_matched + hw_motion_unmatched, hw_motion_moved,
                  motion_count_changes, hw_motion_rewritten, hw_motion_textured,
-                 hw_motion_shifted, hw_motion_shifted_far, hw_motion_shift_refused);
-        hw_motion_shift_refused = 0;
+                 hw_motion_twins, hw_motion_reordered, hw_motion_unsure);
         hw_motion_matched = hw_motion_unmatched = 0;
-        hw_motion_shifted_far = 0;
+        hw_motion_twins = 0;
+        hw_motion_reordered = 0;
         hw_motion_moved = 0;
         hw_motion_rewritten = 0;
         hw_motion_textured = 0;
-        hw_motion_shifted = 0;
+        hw_motion_unsure = 0;
         motion_count_changes = 0;
     }
     if (motion_frame % 600 == 0 &&

@@ -222,6 +222,7 @@ if (ENABLE_METAL)
         renderer_metal/mtl_frame_watch.h
         renderer_metal/mtl_instance.h
         renderer_metal/mtl_instance.mm
+        renderer_metal/mtl_motion_match.h
         renderer_metal/mtl_pipeline_cache.h
         renderer_metal/mtl_pipeline_cache.mm
         renderer_metal/mtl_rasterizer.h

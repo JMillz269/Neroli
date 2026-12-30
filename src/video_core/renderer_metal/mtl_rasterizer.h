@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "video_core/rasterizer_accelerated.h"
+#include "video_core/renderer_metal/mtl_motion_match.h"
 #include "video_core/renderer_metal/mtl_pipeline_cache.h"
 #include "video_core/renderer_metal/mtl_stream_buffer.h"
 #include "video_core/renderer_metal/mtl_texture_runtime.h"
@@ -453,28 +454,30 @@ private:
     struct HardwareMotionRange {
         u32 offset; ///< In float4s
         u32 count;
-        u64 data_hash; ///< Of the draw's vertex data
-        u32 uniforms;  ///< Its float uniforms in hw_uniforms_now / _before (~0u: none)
+        u64 data_hash;      ///< Of the draw's vertex data
+        u32 uniforms;       ///< Its float uniforms in hw_uniforms_now / _before (~0u: none)
+        bool taken = false; ///< A draw of this frame has its positions already
     };
-    /// The float uniforms of each hardware draw of this frame and of the frame before, to tell
-    /// which draw of the frame before a draw of a mesh drawn several times is (MotionMatch).
-    std::vector<std::array<Common::Vec4f, 96>> hw_uniforms_now;
-    std::vector<std::array<Common::Vec4f, 96>> hw_uniforms_before;
-    u32 hw_motion_shifted = 0; ///< Draws matched to another one of their kind in that order
-    u32 hw_motion_shifted_far = 0; ///< Of those, matched to one more than one place away
-    /// How many places before or after its own a draw of a mesh drawn several times may take
-    /// the positions of (when some of its kind were left out).
-    static constexpr s64 MOTION_SHIFT_RANGE = 4;
+    /// The float uniforms of each hardware draw of this frame and of the frame before, and where
+    /// those of the frame before should be now, to tell which of them a draw of a mesh drawn
+    /// several times is (MotionTwins).
+    std::vector<DrawUniforms> hw_uniforms_now;
+    std::vector<DrawUniforms> hw_uniforms_before;
+    std::vector<DrawUniforms> hw_uniforms_expected;
+    /// For each of hw_uniforms_now: what MotionTwins::Expect wants to know, and its key without the
+    /// count (HardwareMotionBaseKey).
+    std::vector<MotionTwins::Draw> hw_motion_draws;
+    std::vector<u64> hw_motion_bases;
+    std::vector<MotionTwins::Before> twin_candidates; ///< Of the draw being made, kept for its room
+    std::vector<std::unordered_map<u64, HardwareMotionRange>::iterator> twin_ranges;
+    u32 hw_motion_twins = 0;     ///< Draws that are one of several of their kind
+    u32 hw_motion_reordered = 0; ///< Of those, at another place in the order than before
+    u32 hw_motion_unsure = 0;    ///< and that could not be told
     /// How far (UniformDistance) the draws moved from the frame before, each measured against the
-    /// draw in its own place (those without others of their kind, and those of meshes drawn
-    /// several times before any shift): the camera's own motion this frame (three quarters of the
-    /// way up), and of the frame before, which
-    /// the draws of meshes drawn several times are measured against (shifting only for a draw
-    /// much further from the one in its own place than that). -1 when there were none.
+    /// draw in its own place: the camera's own motion this frame (three quarters of the way up),
+    /// and of the frame before, which MotionTwins measures against. -1 when there were none.
     std::vector<f32> motion_unique_distances;
     f32 motion_camera_distance = -1.0f;
-    u32 hw_motion_shift_refused = 0; ///< Shifts not taken: the draw in its place was within the
-                                     ///< camera's motion
     u32 frame_still_draws = 0; ///< Draws of this frame that did not move (FrameStill)
     u32 frame_moved_draws = 0; ///< and that did, or have no draw of the frame before
     bool frame_still = false;
