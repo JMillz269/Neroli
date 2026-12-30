@@ -500,30 +500,36 @@ fragment float4 motion_view_fs(PresentVOut in [[stage_in]], texture2d<float> mot
 // this quad maps the input's pixels to the render target's texture coordinates (rotated, maybe
 // flipped, cropped and scaled), and how they change from one pixel to the next (constant over
 // the quad) turns the one into the other.
-// Also the per-pixel 2D mask (R8): where text, menus and HUDs were drawn over the picture (the 2D
-// mark, MSL::MOTION_OVERLAY_MARK, more than MSL::MOTION_OVERLAY_THRESHOLD). Those pixels get no
-// motion, and the made frame shows the real frame there (made_overlay_fs).
+// Also the per-pixel masks (RG8). The first: where text, menus and HUDs were drawn over the picture
+// (the 2D mark, MSL::MOTION_OVERLAY_MARK, more than MSL::MOTION_OVERLAY_THRESHOLD). Those pixels
+// get no motion, and the made frame shows the real frame there (made_overlay_fs). The second: where
+// one motion cannot be right for all that shows, or is a guess (made_check_fs): layers one can see
+// through, whose pixels have their own motion or that of what is behind them, whichever shows more,
+// and draws without a sure match in the frame before (the third and the fourth channel of the
+// game's motion, see the generator's motion_output 1 and 3; with only two of them there are none).
 struct GameMotionOut {
     float2 motion [[color(0)]];
-    float mask [[color(1)]];
+    float2 mask [[color(1)]];
 };
 
 static GameMotionOut game_motion_layout(PresentVOut in, texture2d<float> motion, float2 jx,
                                         float2 jy) {
     constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);
-    const float2 m = motion.sample(nearest_sampler, in.tex_coord).rg;
+    const float4 here = motion.sample(nearest_sampler, in.tex_coord);
+    const float2 m = here.rg;
     GameMotionOut out;
     out.motion = float2(0.0f);
     // Half a pixel of the input to each side as well, so thin strokes of letters are not missed
     // when the input is smaller than the game's picture.
-    float mark = abs(m.x) > 10000.0f ? 1.0f : 0.0f;
+    bool is_2d = abs(m.x) > 10000.0f;
+    bool unsure = here.b > 0.99f || here.a > 1.02f;
     for (int i = 0; i < 4; ++i) {
         const float2 offset = ((i & 1) != 0 ? 0.5f : -0.5f) * jx + ((i & 2) != 0 ? 0.5f : -0.5f) * jy;
-        mark = max(mark, abs(motion.sample(nearest_sampler, in.tex_coord + offset).r) > 10000.0f
-                             ? 1.0f
-                             : 0.0f);
+        const float4 near = motion.sample(nearest_sampler, in.tex_coord + offset);
+        is_2d = is_2d || abs(near.r) > 10000.0f;
+        unsure = unsure || near.b > 0.99f || near.a > 1.02f;
     }
-    out.mask = mark;
+    out.mask = float2(is_2d ? 1.0f : 0.0f, unsure ? 1.0f : 0.0f);
     if (abs(m.x) > 10000.0f) {
         return out;
     }
@@ -616,13 +622,138 @@ fragment float made_cut_fs(PresentVOut in [[stage_in]], texture2d<float> now [[t
                smoothstep(0.4f, 0.5f, changed / max(points - arrived, 1.0f)));
 }
 
+// Whether a made frame can be right, one pixel for each 4x4 of the masks: how far it is off (the
+// first channel, 0 to 1), and whether something is there that one can see through, or whose motion
+// is a guess (the second, from the masks). The motion says where a pixel was in the frame before:
+//  - What a made pixel shows has to be in one of the two real frames, half its motion away. MetalFX
+//    fills in what it finds no match for with what was there before that: an old floor in a white
+//    one, for one frame.
+//  - Where the masks say so, both real frames have to look the same at the two ends of the motion.
+//    Of an item box in Mario Kart 7 a part moved with the box and the rest with the road behind it.
+//  - Elsewhere it is enough that the made pixel looks like either end: what appears from behind
+//    something is in one of the two only, and MetalFX knows how to take it from there.
+// use_fill: the masks of the frame before are there. fill_color.xy: the size of the masks.
+struct MadeBox {
+    float3 low;
+    float3 high;
+    float3 mean;
+};
+
+static MadeBox made_box(texture2d<float> picture, float2 at, float2 step) {
+    constexpr sampler linear_sampler(filter::linear, address::clamp_to_edge);
+    MadeBox box;
+    box.low = float3(1e9f);
+    box.high = float3(-1e9f);
+    box.mean = float3(0.0f);
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            const float3 color =
+                picture.sample(linear_sampler, at + float2(float(x), float(y)) * step).rgb;
+            box.low = min(box.low, color);
+            box.high = max(box.high, color);
+            box.mean += color / 9.0f;
+        }
+    }
+    return box;
+}
+
+static float made_outside(float3 color, float3 low, float3 high) {
+    const float3 d = max(max(low - color, color - high), float3(0.0f));
+    return max(d.x, max(d.y, d.z));
+}
+
+static bool made_unsure(texture2d<float> mask, float2 at, float2 step) {
+    constexpr sampler linear_sampler(filter::linear, address::clamp_to_edge);
+    float value = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        const float2 offset =
+            float2((i & 1) != 0 ? step.x : -step.x, (i & 2) != 0 ? step.y : -step.y);
+        value = max(value, mask.sample(linear_sampler, at + offset).g);
+    }
+    return value > 0.2f; // (One of the four pixels each of them looks at)
+}
+
+fragment float2 made_check_fs(PresentVOut in [[stage_in]], texture2d<float> now [[texture(0)]],
+                              texture2d<float> before [[texture(1)]],
+                              texture2d<float> made [[texture(2)]],
+                              texture2d<float> motion [[texture(3)]],
+                              texture2d<float> mask_now [[texture(4)]],
+                              texture2d<float> mask_before [[texture(5)]],
+                              constant PresentUniforms& u [[buffer(1)]]) {
+    constexpr sampler linear_sampler(filter::linear, address::clamp_to_edge);
+    const float2 size = u.fill_color.xy;
+    const float2 pixel = 1.0f / size;
+    const float2 corner = floor(in.position.xy) * 4.0f;
+    float worst = 0.0f;
+    bool any_unsure = false;
+    for (int i = 0; i < 4; ++i) {
+        const float2 at =
+            min(corner + float2((i & 1) != 0 ? 3.0f : 1.0f, (i & 2) != 0 ? 3.0f : 1.0f),
+                size - 1.0f);
+        const float2 p = at * pixel;
+        const float2 v = motion.read(uint2(at)).rg * pixel;
+        const bool unsure = made_unsure(mask_now, p, pixel) ||
+                            (u.use_fill != 0 && (made_unsure(mask_before, p, pixel) ||
+                                                 made_unsure(mask_before, p + v, pixel)));
+        any_unsure = any_unsure || unsure;
+        // The two ends of the motion of what is here in the real frame after the made one.
+        const MadeBox a = made_box(now, p, pixel);
+        const MadeBox b = made_box(before, p + v, pixel);
+        const float ends =
+            max(made_outside(a.mean, b.low, b.high), made_outside(b.mean, a.low, a.high));
+        // And what the made one shows here, half way.
+        const float3 color = made.sample(linear_sampler, p).rgb;
+        const MadeBox c = made_box(now, p - 0.5f * v, 1.5f * pixel);
+        const MadeBox d = made_box(before, p + 0.5f * v, 1.5f * pixel);
+        float off = made_outside(color, min(c.low, d.low), max(c.high, d.high));
+        if (unsure) {
+            off = max(off, ends);
+        } else {
+            off = max(off, min(ends, min(made_outside(color, c.low, c.high),
+                                         made_outside(color, d.low, d.high))));
+        }
+        worst = max(worst, off);
+    }
+    return float2(smoothstep(0.05f, 0.12f, worst), any_unsure ? 1.0f : 0.0f);
+}
+
+// How much of the real frame to show there (made_overlay_alpha_fs), from made_check_fs. Single
+// spots go (a line that moves by less than a pixel), and what one can see through is taken whole: a
+// box with some of its parts from the one frame and some from the other looks as broken as before.
+fragment float made_spread_fs(PresentVOut in [[stage_in]],
+                              texture2d<float> check [[texture(0)]]) {
+    const int2 last = int2(check.get_width(), check.get_height()) - 1;
+    const int2 here = int2(in.position.xy);
+    float sum = 0.0f;
+    float weights = 0.0f;
+    float around = 0.0f; ///< The most of the blocks around that are part of the same thing
+    bool part = false;   ///< One next to it is
+    for (int y = -3; y <= 3; ++y) {
+        for (int x = -3; x <= 3; ++x) {
+            const float2 value = check.read(uint2(clamp(here + int2(x, y), int2(0), last))).rg;
+            const int away = max(abs(x), abs(y));
+            if (away <= 2) {
+                const float weight = exp(-float(x * x + y * y) / 2.88f);
+                sum += weight * value.x;
+                weights += weight;
+            }
+            part = part || (away <= 1 && value.y > 0.5f);
+            around = max(around, value.x);
+        }
+    }
+    const float spread = smoothstep(0.12f, 0.3f, sum / weights);
+    return part ? max(spread, around) : spread;
+}
+
 fragment float made_overlay_alpha_fs(PresentVOut in [[stage_in]],
                                      texture2d<float> mask_now [[texture(0)]],
                                      texture2d<float> mask_before [[texture(1)]],
                                      texture2d<float> motion [[texture(2)]],
                                      texture2d<float> cut [[texture(3)]],
+                                     texture2d<float> misfit [[texture(4)]],
                                      constant PresentUniforms& u [[buffer(1)]]) {
     constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);
+    constexpr sampler linear_sampler(filter::linear, address::clamp_to_edge);
     const float2 size = float2(mask_now.get_width(), mask_now.get_height());
     const float2 step = 0.75f / size;
     const bool before = u.use_fill != 0;
@@ -645,6 +776,15 @@ fragment float made_overlay_alpha_fs(PresentVOut in [[stage_in]],
                 alpha = max(alpha, weight * smoothstep(0.0f, 0.5f, near));
             }
         }
+    }
+    // Where the made frame cannot be right (made_spread_fs, sharpness: there is one), here and
+    // where what is here now was in the made frame. A pixel of it is 4x4 of the masks.
+    if (u.sharpness != 0) {
+        const float2 blocks = float2(misfit.get_width(), misfit.get_height()) * 4.0f;
+        const float2 at = in.tex_coord * size;
+        const float2 v = motion.sample(nearest_sampler, in.tex_coord).rg;
+        alpha = max(alpha, max(misfit.sample(linear_sampler, at / blocks).r,
+                               misfit.sample(linear_sampler, (at - 0.5f * v) / blocks).r));
     }
     // The picture jumped (made_cut_fs, effect: there is one): the real frame everywhere.
     if (u.effect != 0) {
@@ -762,7 +902,7 @@ static TaaInputs taa_inputs(float2 uv, GameMotionOut layout, texture2d<float> mo
     out.motion = layout.motion;
     // Two channels (without temporal anti-aliasing's mark) read as an alpha of 1: no mark.
     const float w = motion.sample(nearest_sampler, uv).a;
-    out.mask = max(layout.mask, clamp(w - 1.0f, 0.0f, 1.0f));
+    out.mask = max(layout.mask.x, clamp(w - 1.0f, 0.0f, 1.0f));
     out.depth = depth_layout(uv, depth, motion, u);
     return out;
 }

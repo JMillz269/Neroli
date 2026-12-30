@@ -1358,7 +1358,7 @@ private:
     /// Diagnostic: the game's motion vectors over a screen (QualityOptions::motion_view).
     id<MTLRenderPipelineState> motion_view_pipeline = nil;
     /// Draws a screen's game motion vectors into the motion input of MetalFX, and the per-pixel
-    /// 2D mask into fx_overlay_mask.
+    /// masks into fx_overlay_mask.
     id<MTLRenderPipelineState> game_motion_pipeline = nil;
     /// The real frame over a made one where the per-pixel 2D mask has text, menus or HUDs.
     id<MTLRenderPipelineState> made_overlay_pipeline = nil;
@@ -1371,8 +1371,16 @@ private:
     /// real frame is shown in place of the made one then.
     id<MTLRenderPipelineState> made_cut_pipeline = nil;
     id<MTLTexture> fx_cut = nil;
-    /// The per-pixel 2D mask (R8, the size of the motion input) of the last two real frames that
-    /// made a frame, and which real frame (fx_real_frame) each one is of.
+    /// Where a made frame cannot be right (made_check_fs, RG8), and how much of the real frame to
+    /// show there (made_spread_fs, R8): a pixel for each 4x4 of the masks.
+    id<MTLRenderPipelineState> made_check_pipeline = nil;
+    id<MTLRenderPipelineState> made_spread_pipeline = nil;
+    id<MTLTexture> fx_check = nil;
+    id<MTLTexture> fx_misplaced = nil;
+    u32 fx_checked = 0; ///< Made frames that were checked so (log)
+    /// The per-pixel masks (RG8, the size of the motion input) of the last two real frames that
+    /// made a frame, and which real frame (fx_real_frame) each one is of. The first channel is the
+    /// 2D, the second what one can see through or whose motion is a guess.
     std::array<id<MTLTexture>, 2> fx_overlay_mask{};
     std::array<u64, 2> fx_overlay_mask_frame{~0ULL, ~0ULL};
     u32 fx_overlay_index = 0;
@@ -1442,6 +1450,12 @@ private:
     void EncodeMotionVectors(id<MTLCommandBuffer> buffer, id<MTLTexture> color,
                              id<MTLTexture> previous, bool zero,
                              const std::array<s32, 4>& covered);
+    /// Compares a frame MetalFX made with the real ones on either side (all at the size of the
+    /// interpolation): how much of the real frame to show in place of it where it cannot be right,
+    /// a pixel for each 4x4 of the masks (nil: not checked). mask_before may be nil.
+    id<MTLTexture> EncodeMadeCheck(id<MTLCommandBuffer> buffer, id<MTLTexture> now,
+                                   id<MTLTexture> before, id<MTLTexture> made,
+                                   id<MTLTexture> mask_now, id<MTLTexture> mask_before);
     void EncodeFrameGenerationDepth(const Layout::FramebufferLayout& layout);
     /// Temporal anti-aliasing of the top screen's picture (QualityOptions::temporal_aa): its
     /// texture becomes the scaler's output.
@@ -1620,6 +1634,20 @@ void RendererMetal::CompilePresentPipelines() {
         if (alpha_desc.fragmentFunction != nil) {
             made_cut_pipeline = [device newRenderPipelineStateWithDescriptor:alpha_desc error:nil];
         }
+        alpha_desc.fragmentFunction = [library newFunctionWithName:@"made_spread_fs"];
+        if (alpha_desc.fragmentFunction != nil) {
+            made_spread_pipeline =
+                [device newRenderPipelineStateWithDescriptor:alpha_desc error:nil];
+        }
+        alpha_desc.fragmentFunction = [library newFunctionWithName:@"made_check_fs"];
+        alpha_desc.colorAttachments[0].pixelFormat = MTLPixelFormatRG8Unorm;
+        if (alpha_desc.fragmentFunction != nil) {
+            made_check_pipeline =
+                [device newRenderPipelineStateWithDescriptor:alpha_desc error:nil];
+        }
+        if (made_check_pipeline == nil || made_spread_pipeline == nil) {
+            LOG_WARNING(Render, "Frame generation: no check of MetalFX's made frames (no shader)");
+        }
         if (made_overlay_pipeline == nil) {
             LOG_WARNING(Render, "Frame generation: no 2D mask pipeline ({}), text boxes skip "
                                 "the made frame instead",
@@ -1630,7 +1658,7 @@ void RendererMetal::CompilePresentPipelines() {
         motion_desc.vertexFunction = [library newFunctionWithName:@"present_vs"];
         motion_desc.fragmentFunction = [library newFunctionWithName:@"game_motion_layout_fs"];
         motion_desc.colorAttachments[0].pixelFormat = MTLPixelFormatRG16Float;
-        motion_desc.colorAttachments[1].pixelFormat = MTLPixelFormatR8Unorm;
+        motion_desc.colorAttachments[1].pixelFormat = MTLPixelFormatRG8Unorm;
         if (motion_desc.fragmentFunction != nil) {
             game_motion_pipeline = [device newRenderPipelineStateWithDescriptor:motion_desc
                                                                           error:nil];
@@ -4231,12 +4259,12 @@ void RendererMetal::EncodeGameMotion(id<MTLCommandBuffer> buffer,
         !MakeScreenVertices(vertices, screen->depth_texcoords, x, y, w, h, orientation)) {
         return;
     }
-    // The per-pixel 2D mask of this frame goes into the other of the two masks.
+    // The per-pixel masks of this frame go into the other of the two textures.
     fx_overlay_index ^= 1;
     __strong id<MTLTexture>& mask = fx_overlay_mask[fx_overlay_index];
     if (mask == nil || mask.width != fx_motion.width || mask.height != fx_motion.height) {
         MTLTextureDescriptor* desc =
-            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG8Unorm
                                                                width:fx_motion.width
                                                               height:fx_motion.height
                                                            mipmapped:NO];
@@ -4318,7 +4346,7 @@ bool RendererMetal::EncodeVideoToolboxMask(const Layout::FramebufferLayout& layo
     }
     // This frame's mask goes into the other of the two.
     const u32 index = vt_overlay_index ^ 1;
-    if (!make(vt_overlay_mask[index], MTLPixelFormatR8Unorm)) {
+    if (!make(vt_overlay_mask[index], MTLPixelFormatRG8Unorm)) {
         return false;
     }
     vt_overlay_index = index;
@@ -4410,9 +4438,82 @@ id<MTLTexture> RendererMetal::EncodeVideoToolboxOverlayAlpha() {
     [alpha setFragmentTexture:before_valid ? mask_before : mask_now atIndex:1];
     [alpha setFragmentTexture:vt_motion atIndex:2];
     [alpha setFragmentTexture:mask_now atIndex:3]; // Not looked at (no cuts found, effect is 0)
+    [alpha setFragmentTexture:mask_now atIndex:4]; // Nor this one (not checked, sharpness is 0)
     [alpha drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
     [alpha endEncoding];
     return alpha_texture;
+}
+
+id<MTLTexture> RendererMetal::EncodeMadeCheck(id<MTLCommandBuffer> buffer, id<MTLTexture> now,
+                                              id<MTLTexture> before, id<MTLTexture> made,
+                                              id<MTLTexture> mask_now,
+                                              id<MTLTexture> mask_before) {
+    if (made_check_pipeline == nil || made_spread_pipeline == nil || now == nil || before == nil ||
+        made == nil || mask_now == nil || fx_motion == nil) {
+        return nil;
+    }
+    const NSUInteger width = (mask_now.width + 3) / 4;
+    const NSUInteger height = (mask_now.height + 3) / 4;
+    const auto make = [&](__strong id<MTLTexture>& texture, MTLPixelFormat format) {
+        if (texture == nil || texture.width != width || texture.height != height) {
+            MTLTextureDescriptor* desc =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                                                   width:width
+                                                                  height:height
+                                                               mipmapped:NO];
+            desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            desc.storageMode = MTLStorageModePrivate;
+            texture = [mask_now.device newTextureWithDescriptor:desc];
+        }
+        return texture != nil;
+    };
+    if (!make(fx_check, MTLPixelFormatRG8Unorm) || !make(fx_misplaced, MTLPixelFormatR8Unorm)) {
+        return nil;
+    }
+    const f32 w = static_cast<f32>(width);
+    const f32 h = static_cast<f32>(height);
+    const std::array<ScreenRectVertex, 4> vertices{{
+        ScreenRectVertex(0.0f, 0.0f, 0.0f, 0.0f),
+        ScreenRectVertex(w, 0.0f, 1.0f, 0.0f),
+        ScreenRectVertex(0.0f, h, 0.0f, 1.0f),
+        ScreenRectVertex(w, h, 1.0f, 1.0f),
+    }};
+    const PresentUniforms uniforms = {
+        .o_resolution = {w, h, 1.0f / w, 1.0f / h},
+        .fill_color = {static_cast<f32>(mask_now.width), static_cast<f32>(mask_now.height), 0.0f,
+                       0.0f},
+        .use_fill = mask_before != nil ? 1 : 0,
+    };
+    const auto open = [&](id<MTLTexture> target, id<MTLRenderPipelineState> pipeline) {
+        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = target;
+        pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> encoder = [buffer renderCommandEncoderWithDescriptor:pass];
+        encoder.label = @"frame generation check";
+        [encoder setRenderPipelineState:pipeline];
+        [encoder setViewport:MTLViewport{0.0, 0.0, w, h, 0.0, 1.0}];
+        [encoder setVertexBytes:vertices.data()
+                         length:sizeof(ScreenRectVertex) * vertices.size()
+                        atIndex:0];
+        [encoder setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+        [encoder setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+        return encoder;
+    };
+    id<MTLRenderCommandEncoder> check = open(fx_check, made_check_pipeline);
+    [check setFragmentTexture:now atIndex:0];
+    [check setFragmentTexture:before atIndex:1];
+    [check setFragmentTexture:made atIndex:2];
+    [check setFragmentTexture:fx_motion atIndex:3];
+    [check setFragmentTexture:mask_now atIndex:4];
+    [check setFragmentTexture:mask_before != nil ? mask_before : mask_now atIndex:5];
+    [check drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    [check endEncoding];
+    id<MTLRenderCommandEncoder> spread = open(fx_misplaced, made_spread_pipeline);
+    [spread setFragmentTexture:fx_check atIndex:0];
+    [spread drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    [spread endEncoding];
+    return fx_misplaced;
 }
 
 void RendererMetal::EncodeFrameGenerationDepth(const Layout::FramebufferLayout& layout) {
@@ -5714,6 +5815,17 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                                 vertexCount:4];
                         [cut endEncoding];
                     }
+                    // In games that run at 60 FPS, the real frame also where the made one cannot
+                    // be right: item boxes, coins and ink of Mario Kart 7 flickered, as each of
+                    // them was in pieces or in another's place in every second frame. (At 30 FPS
+                    // the real frame is a larger step away and would show as an edge.)
+                    id<MTLTexture> misplaced =
+                        sixty && fx_overlay_alpha != nil
+                            ? EncodeMadeCheck(fx_buffer, in_current, in_previous,
+                                              shrink ? fx_small_out : fx_full_out, mask_now,
+                                              before_valid ? mask_before : nil)
+                            : nil;
+                    fx_checked += misplaced != nil ? 1 : 0;
                     if (fx_overlay_alpha != nil) {
                         const f32 mask_w = static_cast<f32>(mask_now.width);
                         const f32 mask_h = static_cast<f32>(mask_now.height);
@@ -5735,6 +5847,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                             .o_resolution = {mask_w, mask_h, 1.0f / mask_w, 1.0f / mask_h},
                             .use_fill = before_valid ? 1 : 0,
                             .effect = find_cuts ? 1 : 0,
+                            .sharpness = misplaced != nil ? 1 : 0,
                         };
                         [alpha setRenderPipelineState:made_overlay_alpha_pipeline];
                         [alpha setViewport:MTLViewport{0.0, 0.0, mask_w, mask_h, 0.0, 1.0}];
@@ -5752,6 +5865,8 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                                           atIndex:1];
                         [alpha setFragmentTexture:fx_motion atIndex:2];
                         [alpha setFragmentTexture:find_cuts ? fx_cut : mask_now atIndex:3];
+                        [alpha setFragmentTexture:misplaced != nil ? misplaced : mask_now
+                                          atIndex:4];
                         [alpha drawPrimitives:MTLPrimitiveTypeTriangleStrip
                                   vertexStart:0
                                   vertexCount:4];
@@ -5882,9 +5997,10 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                 if (fx_overlay_used + fx_overlay_unused >= 600) {
                     LOG_INFO(Render,
                              "Frame generation: the per-pixel 2D mask (text, menus, HUDs shown "
-                             "from the real frame) was over {} of the last {} made frames",
-                             fx_overlay_used, fx_overlay_used + fx_overlay_unused);
-                    fx_overlay_used = fx_overlay_unused = 0;
+                             "from the real frame) was over {} of the last {} made frames, {} of "
+                             "them were checked against both real frames",
+                             fx_overlay_used, fx_overlay_used + fx_overlay_unused, fx_checked);
+                    fx_overlay_used = fx_overlay_unused = fx_checked = 0;
                 }
                 if (recorder != nil) {
                     made_screens = recorder->screens;
