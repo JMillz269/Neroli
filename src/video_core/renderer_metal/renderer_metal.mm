@@ -1469,6 +1469,9 @@ private:
     /// one stage (FX_STAGE_NAMES), which is timed, and the next stage goes into a new one.
     void EndFxStage(__strong id<MTLCommandBuffer>& buffer, int stage);
     bool fx_time_stages = false; ///< This made frame's stages are timed (EndFxStage)
+    /// The same on the Metal 4 queue, where the made frame is one submit: the GPU notes the time
+    /// at the end of each stage.
+    std::shared_ptr<Metal4::StageClock> fx_stage_clock;
     std::shared_ptr<std::atomic<double>> fx_frame_start; ///< When its GPU work began
     /// When the last stage timed so far ended: a stage's command buffer starts on the GPU before
     /// the one before it is done (it waits there for its results), so each stage counts from then.
@@ -5051,11 +5054,44 @@ constexpr std::array<const char*, 5> FX_STAGE_NAMES{
     "putting the frame together"};
 std::array<std::atomic<u64>, 5> g_fx_stage_ns{};
 std::atomic<u32> g_fx_stage_frames{0};
+
+/// The stages of a frame made on the Metal 4 queue: when each ended (seconds, 0 for one it did not
+/// have), and how long the whole frame took. The first one has what the others leave.
+void NoteFxStages(const std::array<double, Metal4::STAGE_STAMPS>& ends, double whole) {
+    std::array<double, FX_STAGE_NAMES.size()> took{};
+    double before = ends[0];
+    double others = 0.0;
+    for (std::size_t i = 1; i < took.size(); i++) {
+        if (ends[i] <= 0.0) {
+            continue;
+        }
+        took[i] = ends[i] - before;
+        others += took[i];
+        before = ends[i];
+        if (took[i] < 0.0) {
+            return;
+        }
+    }
+    if (ends[0] <= 0.0 || whole <= 0.0 || others > whole) {
+        return; // The GPU did not note them, or not in order
+    }
+    took[0] = whole - others;
+    for (std::size_t i = 0; i < took.size(); i++) {
+        g_fx_stage_ns[i].fetch_add(static_cast<u64>(took[i] * 1e9), std::memory_order_relaxed);
+    }
+    g_fx_stage_frames.fetch_add(1, std::memory_order_relaxed);
+}
 } // Anonymous namespace
 
 void RendererMetal::EndFxStage(__strong id<MTLCommandBuffer>& buffer, int stage) {
-    // On the Metal 4 queue the made frame is one submit (its time in its completion handler).
-    if (!fx_time_stages || buffer == nil || fx_metal4) {
+    if (!fx_time_stages || buffer == nil) {
+        return;
+    }
+    if (fx_metal4) {
+        // The made frame stays one submit there (its time comes with its completion handler).
+        if (fx_stage_clock) {
+            scheduler.StampStage(*fx_stage_clock, static_cast<u32>(stage));
+        }
         return;
     }
     const bool first = stage == 0;
@@ -5465,6 +5501,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             fx_frame_start =
                 fx_time_stages ? std::make_shared<std::atomic<double>>(0.0) : nullptr;
             fx_stage_end = fx_time_stages ? std::make_shared<std::atomic<double>>(0.0) : nullptr;
+            fx_stage_clock = fx_time_stages && fx_metal4 ? scheduler.NewStageClock() : nullptr;
             const u32 made_slot = (fg_made_index + 1) % FG_MADE;
             id<MTLTexture> in_current = current;
             id<MTLTexture> in_previous = fg_color[fg_prev_color];
@@ -5825,6 +5862,9 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                     made_screens = recorder->screens;
                 } else {
                     [compose endEncoding];
+                }
+                if (fx_metal4) {
+                    EndFxStage(fx_buffer, 4);
                 }
             }
             if (!use_fx) {
@@ -6197,7 +6237,8 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
         // The interpolator's own buffer: the frame is shown when the GPU has made it.
         const std::shared_ptr<std::atomic<double>> frame_start = fx_frame_start;
         const std::shared_ptr<std::atomic<double>> stage_end = fx_stage_end;
-        const bool time_stages = fx_time_stages;
+        const std::shared_ptr<Metal4::StageClock> stage_clock = std::move(fx_stage_clock);
+        const bool time_stages = fx_time_stages && !fx_metal4;
         [fx_buffer addCompletedHandler:^(id<MTLCommandBuffer> done) {
           // From when its own work began: the buffer starts by waiting for the game's frame
           // (fx_event), which counts as the game's time, not as making the frame.
@@ -6228,6 +6269,9 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                                         known_end, end, std::memory_order_relaxed)) {
           }
           const double gpu_seconds = end - start;
+          if (stage_clock != nullptr) {
+              NoteFxStages(Metal4::ReadStageClock(*stage_clock), gpu_seconds);
+          }
           if (gpu_seconds > 0.0) {
               Stats().fg_ns.fetch_add(static_cast<u64>(gpu_seconds * 1e9),
                                       std::memory_order_relaxed);

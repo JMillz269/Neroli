@@ -76,6 +76,25 @@ bool LaneRequested() {
            IsSupported();
 }
 
+struct StageClock {
+    id<MTL4CounterHeap> heap = nil;
+    double seconds_per_tick = 0.0;
+};
+
+std::array<double, STAGE_STAMPS> ReadStageClock(const StageClock& clock) {
+    std::array<double, STAGE_STAMPS> result{};
+    NSData* data = [clock.heap resolveCounterRange:NSMakeRange(0, STAGE_STAMPS)];
+    std::array<MTL4TimestampHeapEntry, STAGE_STAMPS> entries{};
+    if (data == nil || data.length < sizeof(entries)) {
+        return result;
+    }
+    std::memcpy(entries.data(), data.bytes, sizeof(entries));
+    for (std::size_t i = 0; i < result.size(); i++) {
+        result[i] = static_cast<double>(entries[i].timestamp) * clock.seconds_per_tick;
+    }
+    return result;
+}
+
 struct Lane::Impl {
     /// One command buffer being recorded or in flight, with what it needs until the GPU is done.
     struct Slot {
@@ -120,6 +139,9 @@ struct Lane::Impl {
 
     // Presentation on Metal 4.
     bool presentation_next = false; ///< Lane::MarkPresentation
+
+    /// The clocks made so far (see Lane::NewStageClock).
+    std::vector<std::shared_ptr<StageClock>> stage_clocks;
 
     /// MetalFX's Metal 4 effects are made with it (see Lane::Compiler).
     id<MTL4Compiler> compiler = nil;
@@ -1637,6 +1659,42 @@ id Lane::Compiler() {
         }
     }
     return impl->compiler;
+}
+
+std::shared_ptr<StageClock> Lane::NewStageClock() {
+    for (const std::shared_ptr<StageClock>& clock : impl->stage_clocks) {
+        if (clock.use_count() == 1) {
+            // The callback that held it last is done with it.
+            std::atomic_thread_fence(std::memory_order_acquire);
+            [clock->heap invalidateCounterRange:NSMakeRange(0, STAGE_STAMPS)];
+            return clock;
+        }
+    }
+    if (impl->stage_clocks.size() >= kMaxSlots) {
+        return nullptr;
+    }
+    MTL4CounterHeapDescriptor* desc = [MTL4CounterHeapDescriptor new];
+    desc.type = MTL4CounterHeapTypeTimestamp;
+    desc.count = STAGE_STAMPS;
+    auto clock = std::make_shared<StageClock>();
+    NSError* error = nil;
+    clock->heap = [impl->device newCounterHeapWithDescriptor:desc error:&error];
+    const u64 frequency = [impl->device queryTimestampFrequency];
+    if (clock->heap == nil || frequency == 0) {
+        return nullptr;
+    }
+    clock->seconds_per_tick = 1.0 / static_cast<double>(frequency);
+    impl->stage_clocks.push_back(clock);
+    return clock;
+}
+
+void Lane::Stamp(StageClock& clock, u32 index) {
+    if (index >= STAGE_STAMPS) {
+        return;
+    }
+    Impl::Slot& slot = impl->Begin();
+    impl->UseObject(clock.heap);
+    [slot.command_buffer writeTimestampIntoHeap:clock.heap atIndex:index];
 }
 
 void Lane::MarkFrameGeneration() {

@@ -6,6 +6,7 @@
 
 #import <Metal/Metal.h>
 
+#include <array>
 #include <memory>
 #include "common/common_types.h"
 
@@ -14,6 +15,14 @@ namespace Metal4 {
 /// Whether the Metal 4 lane should run: the Metal 4 renderer is selected in the settings and the
 /// device and system can run Metal 4 (see IsSupported in renderer_metal4.h).
 bool LaneRequested();
+
+/// When the parts of a command buffer were done on the GPU (Lane::NewStageClock, Lane::Stamp).
+struct StageClock;
+constexpr std::size_t STAGE_STAMPS = 8;
+
+/// Once the GPU is done with the command buffer: the times in seconds, only good for the time
+/// between two of them, and 0 for those the GPU did not note.
+std::array<double, STAGE_STAMPS> ReadStageClock(const StageClock& clock);
 
 /**
  * A Metal 4 queue with everything needed to record on it like on a classic one.
@@ -110,6 +119,14 @@ public:
     /// present_ns), whether Submit or an event (SignalEvent, WaitForEvent) submits it. Call it
     /// before recording, with nothing recorded since the last submit.
     void MarkPresentation();
+
+    /// A clock for the command buffer being recorded, nullptr when Metal makes none. Whoever holds
+    /// on to it can read it; it is used again after that.
+    std::shared_ptr<StageClock> NewStageClock();
+
+    /// The GPU notes the time in place `index` once all the work recorded so far is done. Between
+    /// two encoders. Unlike a submit for each part, the work after it does not wait.
+    void Stamp(StageClock& clock, u32 index);
 
     /// Whether completion handlers wait for a submit (Flush submits even without work then).
     bool HasPendingHandlers() const;

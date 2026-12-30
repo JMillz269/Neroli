@@ -19,7 +19,8 @@
 
 namespace Metal4 {
 class Lane;
-}
+struct StageClock;
+} // namespace Metal4
 
 namespace Metal {
 
@@ -410,6 +411,11 @@ public:
     /// With Metal 4: what is recorded until the next Flush is a made frame of frame generation,
     /// whose GPU time is not the game's (Metal4::Lane::MarkFrameGeneration).
     void MarkMetal4FrameGeneration();
+
+    /// Times the stages of what is recorded into the Metal 4 queue (Metal4::Lane::NewStageClock,
+    /// Metal4::Lane::Stamp). Nullptr without it.
+    std::shared_ptr<Metal4::StageClock> NewStageClock();
+    void StampStage(Metal4::StageClock& clock, u32 stage);
 
 private:
     void PruneInFlight();

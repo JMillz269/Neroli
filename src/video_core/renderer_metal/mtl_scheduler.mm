@@ -692,6 +692,22 @@ id Scheduler::Metal4Compiler() {
     return m4_lane != nullptr ? m4_lane->Compiler() : nil;
 }
 
+std::shared_ptr<Metal4::StageClock> Scheduler::NewStageClock() {
+    return m4_lane != nullptr ? m4_lane->NewStageClock() : nullptr;
+}
+
+void Scheduler::StampStage(Metal4::StageClock& clock, u32 stage) {
+    if (m4_lane == nullptr) {
+        return;
+    }
+    if (render_encoder != nil || blit_encoder != nil) {
+        end_reason = "a timed stage";
+        EndPass();
+        end_reason = nullptr;
+    }
+    m4_lane->Stamp(clock, stage);
+}
+
 void Scheduler::MarkMetal4FrameGeneration() {
     if (m4_lane != nullptr) {
         m4_lane->MarkFrameGeneration();
