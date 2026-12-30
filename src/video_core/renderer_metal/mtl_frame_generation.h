@@ -57,8 +57,8 @@ private:
     bool alone = false; ///< The one before went without a made frame because of the GPU
 };
 
-/// The frames VideoToolbox is making, and how long it takes for them. Used from the emulation
-/// thread, the GPU's completion threads and VideoToolbox's.
+/// The frames VideoToolbox is making, and how long it takes for them (or MetalFX, on the GPU). Used
+/// from the emulation thread, the GPU's completion threads and VideoToolbox's.
 class InterpolationLoad {
 public:
     /// More than two would only wait behind each other: it takes them one after the other.
@@ -128,14 +128,17 @@ public:
         pending--;
         if (made) {
             const double own = now - std::max(ticket.started, last_end);
-            times[next] = {(now - ticket.started) * 1000.0, std::max(own, 0.0) * 1000.0};
-            next = (next + 1) % times.size();
-            count = std::min(count + 1, times.size());
-            report.made++;
+            Add({(now - ticket.started) * 1000.0, std::max(own, 0.0) * 1000.0});
         } else {
             report.failed++;
         }
         last_end = std::max(last_end, now);
+    }
+
+    /// MetalFX made one, which took the GPU this long.
+    void NoteGpuMade(double seconds) {
+        std::scoped_lock lock{mutex};
+        Add({seconds * 1000.0, seconds * 1000.0});
     }
 
     /// Frames were given up on, or it starts over at another size: those pending do not count any
@@ -228,6 +231,14 @@ private:
         double whole = 0.0;
         double own = 0.0;
     };
+
+    /// With the mutex held.
+    void Add(const Time& time) {
+        times[next] = time;
+        next = (next + 1) % times.size();
+        count = std::min(count + 1, times.size());
+        report.made++;
+    }
 
     static double Average(const std::vector<double>& sorted) {
         double sum = 0.0;

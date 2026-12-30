@@ -693,8 +693,8 @@ namespace {
 
 FrameGeneratorHooks g_fg_hooks;
 
-/// What VideoToolbox is making, and how long it takes. Not the renderer's: its callbacks can come
-/// after the game was closed.
+/// What VideoToolbox is making, and how long it takes (or MetalFX). Not the renderer's: the
+/// callbacks can come after the game was closed.
 InterpolationLoad g_interpolation;
 /// The time between two frames of the game frame generation goes by (seconds), for the log.
 std::atomic<double> g_interpolation_interval{0.0};
@@ -2546,8 +2546,9 @@ void RendererMetal::AdaptFrameGeneration() {
     // the game. Frames lost because the GPU was behind are not its fault: a smaller size would
     // only make the picture softer.
     const bool by_interpolation = fg_sixty && fg_for_sixty && !fg_metalfx;
+    const bool by_metalfx = fg_sixty && fg_for_sixty && fg_metalfx;
     const InterpolationLoad::Times times =
-        by_interpolation ? g_interpolation.GetTimes() : InterpolationLoad::Times{};
+        by_interpolation || by_metalfx ? g_interpolation.GetTimes() : InterpolationLoad::Times{};
     if (by_interpolation && times.count > 0) {
         budget_ms *= 2.0;
         frame_ms = times.own_average;
@@ -2562,6 +2563,10 @@ void RendererMetal::AdaptFrameGeneration() {
     // a 16.7 ms budget with no frame lost.
     bool behind = (frame_ms > budget_ms * 0.8 && dropped >= 2) || losing;
     bool ahead = frame_ms < budget_ms * 0.45 && dropped == 0;
+    if (by_metalfx && dropped >= 2 && times.p95 > budget_ms) {
+        // One in twenty takes longer than from one refresh to the next, which the average hides.
+        behind = true;
+    }
     bool smaller_helps = true;
     const u32 frames_lost =
         by_interpolation ? lost.busy + lost.gpu_behind + dropped : dropped;
@@ -6273,6 +6278,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
               NoteFxStages(Metal4::ReadStageClock(*stage_clock), gpu_seconds);
           }
           if (gpu_seconds > 0.0) {
+              g_interpolation.NoteGpuMade(gpu_seconds);
               Stats().fg_ns.fetch_add(static_cast<u64>(gpu_seconds * 1e9),
                                       std::memory_order_relaxed);
               Stats().adapt_fg_ns.fetch_add(static_cast<u64>(gpu_seconds * 1e9),
@@ -7342,15 +7348,22 @@ const QualityOptions& GetQualityOptions() {
 
 std::string TakeFrameGenerationSummary() {
     const InterpolationLoad::Report report = g_interpolation.TakeReport();
+    const InterpolationLoad::Times times = g_interpolation.GetTimes();
     if (report.pictures == 0) {
         // Made by MetalFX, or none at all.
-        return report.gpu_behind == 0
-                   ? std::string{}
-                   : fmt::format("{} frames of the game were shown without a made one because the "
-                                 "GPU was behind",
-                                 report.gpu_behind);
+        if (report.made == 0 && report.gpu_behind == 0) {
+            return {};
+        }
+        return fmt::format(
+            "MetalFX made {} frames; {} left out because the GPU was behind, {} game frames "
+            "dropped. {:.1f} ms of the GPU for one (of the last {} 95% within {:.1f}, 99% within "
+            "{:.1f}, longest {:.1f}, with {:.1f} between two frames of the game), and the display "
+            "got it {:.1f} ms after the game's frame (longest {:.1f})",
+            report.made, report.gpu_behind, report.dropped, times.average, times.count, times.p95,
+            times.p99, times.longest,
+            g_interpolation_interval.load(std::memory_order_relaxed) * 1000.0,
+            report.shown > 0 ? report.shown_sum / report.shown : 0.0, report.shown_longest);
     }
-    const InterpolationLoad::Times times = g_interpolation.GetTimes();
     return fmt::format(
         "VideoToolbox made {} frames{}; {} left out because the GPU was behind, {} because "
         "VideoToolbox still had two, {} game frames dropped. After the game's frame the GPU needed "
