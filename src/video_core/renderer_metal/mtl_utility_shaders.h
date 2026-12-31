@@ -704,6 +704,99 @@ static float made_color_gap(float3 a, float3 b) {
     return max(d.r, max(d.g, d.b));
 }
 
+// Shared by the low-resolution check and the full-resolution repair. Motion
+// points from current to previous. The two samples at p +/- shift must belong
+// to the same surface, except where only one frame sees the background.
+struct MadeWarp {
+    float2 shift;
+    float old_weight; // 0 or 1 for one visible endpoint, 0.5 for both
+    bool valid;
+};
+
+static bool made_in_bounds(float2 p, float2 shift) {
+    return all(abs(shift) < min(p, 1.0f - p)) && all(abs(shift) <= 0.125f);
+}
+
+static MadeWarp made_warp(texture2d<float> motion, texture2d<float> z_now,
+                          texture2d<float> z_before, float2 size, float2 p, float2 v,
+                          float current_z, float old_z) {
+    constexpr sampler nearest_s(filter::nearest, address::clamp_to_edge);
+    const float2 half_pixel = 0.5f / size;
+    const float edge = made_depth_gap(current_z, old_z);
+    if (edge > 0.5f && old_z > current_z) {
+        // At a trailing edge p already sees the background. Look for motion
+        // on the departing foreground, then verify that it actually covers p
+        // halfway through the move. Never average vectors across the edge.
+        const float reach = max(4.0f, 0.05f * min(size.x, size.y));
+        float2 best = p;
+        float error = abs(current_z - old_z);
+        for (int ring = 0; ring < 3; ++ring) {
+            const float2 radius = (reach * float(1 << ring) * 0.25f) / size;
+            for (int i = 0; i < 4; ++i) {
+                const float sign_value = (i & 1) != 0 ? 1.0f : -1.0f;
+                const float2 offset =
+                    (i & 2) != 0 ? float2(radius.x, 0.0f) : float2(0.0f, radius.y);
+                const float2 pos = p + sign_value * offset;
+                const float diff = abs(z_now.sample(nearest_s, pos).r - old_z);
+                if (diff < error) {
+                    error = diff;
+                    best = pos;
+                }
+            }
+            if (error < 0.035f * max(old_z, 0.002f)) {
+                break;
+            }
+        }
+        const float2 other = motion.sample(nearest_s, best).rg;
+        const float2 shift = other * half_pixel;
+        if (dot(other, other) > 1.0f && made_in_bounds(p, shift)) {
+            const float2 q = p - shift;
+            const float2 residual = motion.sample(nearest_s, q).rg - other;
+            const float z = z_now.sample(nearest_s, q).r;
+            if (dot(residual, residual) <= 4.0f && z > current_z &&
+                made_depth_gap(z, old_z) < 0.5f &&
+                made_depth_gap(z, z_before.sample(nearest_s, p + shift).r) < 0.5f) {
+                return MadeWarp{shift, 0.5f, true};
+            }
+        }
+    }
+    const float2 shift = v * half_pixel;
+    const MadeWarp unknown = {float2(0.0f), 0.0f, false};
+    if (!made_in_bounds(p, shift)) {
+        return unknown;
+    }
+    const float2 q = p - shift;
+    const float2 source_v = motion.sample(nearest_s, q).rg;
+    const float2 residual = source_v - v;
+    const float z = z_now.sample(nearest_s, q).r;
+    if (dot(residual, residual) > 4.0f) {
+        // Leading edge: the foreground hasn't reached p yet. The motion
+        // just outside it can locate the background visible only before.
+        const float2 bg = source_v * half_pixel;
+        if (edge > 0.5f && current_z > old_z && made_in_bounds(p, bg) &&
+            made_depth_gap(z, old_z) < 0.5f &&
+            made_depth_gap(z, z_before.sample(nearest_s, p + bg).r) < 0.5f) {
+            return MadeWarp{bg, 1.0f, true};
+        }
+        return unknown;
+    }
+    const float prior_z = z_before.sample(nearest_s, p + shift).r;
+    if (made_depth_gap(z, prior_z) < 0.5f) {
+        return MadeWarp{shift, 0.5f, true};
+    }
+    if (prior_z > z && made_depth_gap(z, current_z) < 0.5f) {
+        // Newly exposed background. The old sample belongs to its occluder.
+        return MadeWarp{shift, 0.0f, true};
+    }
+    return unknown;
+}
+
+static float made_support(MadeWarp warp, float3 cur, float3 old) {
+    return warp.old_weight == 0.5f
+               ? 1.0f - smoothstep(0.045f, 0.15f, made_color_gap(cur, old))
+               : 1.0f;
+}
+
 fragment float2 made_check_fs(PresentVOut in [[stage_in]], texture2d<float> now [[texture(0)]],
                               texture2d<float> before [[texture(1)]],
                               texture2d<float> made [[texture(2)]],
@@ -723,7 +816,9 @@ fragment float2 made_check_fs(PresentVOut in [[stage_in]], texture2d<float> now 
         const float2 at =
             min(corner + float2((i & 1) != 0 ? 3.0f : 1.0f, (i & 2) != 0 ? 3.0f : 1.0f),
                 size - 1.0f);
-        const float2 p = at * pixel;
+        // Paired depth and motion are read by integer texel index. Compare
+        // the color at that texel's center, away from the adjacent surface.
+        const float2 p = (u.effect == 2 ? at + 0.5f : at) * pixel;
         if (u.effect != 0) {
             // A bad vector can bring a distant copy of the character into a stationary
             // background. Check the same location without trusting that vector. Only
@@ -737,29 +832,22 @@ fragment float2 made_check_fs(PresentVOut in [[stage_in]], texture2d<float> now 
             const float off = made_outside(color, min(a.low, b.low), max(a.high, b.high));
             worst = max(worst, agreement * off);
             if (u.effect == 2) {
-                // A moving silhouette changes depth at a fixed screen position.
-                // Check the actual midpoint against both motion-aligned endpoints.
+                // A rotating shield can keep nearly constant depth while its
+                // texture moves. Check both that case and moving silhouettes.
                 const uint2 pos = uint2(at);
-                const float edge = made_depth_gap(z_now.read(pos).r, z_before.read(pos).r);
+                const float current_z = z_now.read(pos).r;
+                const float old_z = z_before.read(pos).r;
                 const float2 v = motion.read(pos).rg;
-                const float2 shift = 0.5f * v * pixel;
-                if (edge > 0.0f && all(abs(shift) < min(p, 1.0f - p)) &&
-                    all(abs(v) <= size * 0.25f)) {
-                    const float2 q = p - shift;
-                    const float2 r = p + shift;
-                    const float3 cur = now.sample(linear_sampler, q).rgb;
-                    const float3 old = before.sample(linear_sampler, r).rgb;
-                    const uint2 last = uint2(size) - 1u;
-                    const uint2 qi = min(uint2(q * size), last);
-                    const uint2 ri = min(uint2(r * size), last);
-                    const float mismatch = made_depth_gap(z_now.read(qi).r, z_before.read(ri).r);
-                    const float2 residual = motion.read(qi).rg - v;
-                    const float conflict =
-                        max(mismatch, smoothstep(1.0f, 9.0f, dot(residual, residual)));
-                    const float error = min(made_color_gap(color, cur), made_color_gap(color, old));
-                    // Preserve plausible samples of either visible layer. When
-                    // neither fits, flag the block for full-resolution repair.
-                    worst = max(worst, edge * error * mix(0.7f, 1.0f, conflict));
+                if (dot(v, v) > 1.0f || made_depth_gap(current_z, old_z) > 0.0f) {
+                    const MadeWarp warp =
+                        made_warp(motion, z_now, z_before, size, p, v, current_z, old_z);
+                    if (warp.valid) {
+                        const float3 cur = now.sample(linear_sampler, p - warp.shift).rgb;
+                        const float3 old = before.sample(linear_sampler, p + warp.shift).rgb;
+                        const float3 expected = mix(cur, old, warp.old_weight);
+                        const float error = made_color_gap(color, expected);
+                        worst = max(worst, error * made_support(warp, cur, old));
+                    }
                 }
             }
             continue;
@@ -906,9 +994,35 @@ fragment float4 made_repair_fs(PresentVOut in [[stage_in]], texture2d<float> now
     if (hud >= amount) {
         return float4(real, alpha);
     }
-    // Motion points from current to previous in input pixels. Reject vectors
-    // crossing a silhouette or leaving the screen instead of clamping to an edge.
+    // Motion points from current to previous in input pixels.
     const float2 v = motion.sample(nearest_s, p).rg;
+    if (u.effect != 0) {
+        const float current_z = z_now.sample(nearest_s, p).r;
+        const float old_z = z_before.sample(nearest_s, p).r;
+        const MadeWarp warp = made_warp(motion, z_now, z_before, size, p, v, current_z, old_z);
+        if (!warp.valid) {
+            // Keep the stationary-background fix for stray vectors only if
+            // both real frames independently agree here in color and depth.
+            const float3 prior = before.sample(linear_s, uv).rgb;
+            const float stable = (1.0f - made_depth_gap(current_z, old_z)) *
+                                 (1.0f - smoothstep(0.01f, 0.04f, made_color_gap(real, prior)));
+            return float4(real, mix(hud, alpha, stable));
+        }
+        // Uncertain 3D coverage stays with MetalFX. Pasting an unwarped
+        // patch of the next frame here splits moving objects in two.
+        if (overlay.sample(linear_s, p - warp.shift).r > 0.1f ||
+            overlay.sample(linear_s, p + warp.shift).r > 0.1f) {
+            return float4(real, hud);
+        }
+        const float2 offset = warp.shift * u.fill_color.zw;
+        const float3 cur = now.sample(linear_s, uv - offset).rgb;
+        const float3 old = before.sample(linear_s, uv + offset).rgb;
+        const float weight = (alpha - hud) * made_support(warp, cur, old);
+        const float coverage = hud + weight;
+        const float3 midpoint = mix(cur, old, warp.old_weight);
+        return float4(mix(real, midpoint, weight / max(coverage, 0.0001f)), coverage);
+    }
+    // Without a consecutive depth pair keep the original color-only repair.
     const float2 half_step = 0.5f * v / size;
     const float2 q = p - half_step;
     const float2 r = p + half_step;
@@ -923,20 +1037,6 @@ fragment float4 made_repair_fs(PresentVOut in [[stage_in]], texture2d<float> now
     const float2 offset = half_step * u.fill_color.zw;
     const float3 a = now.sample(linear_s, uv - offset).rgb;
     const float3 b = before.sample(linear_s, uv + offset).rgb;
-    if (u.effect != 0) {
-        const float current_z = z_now.sample(nearest_s, q).r;
-        const float old_z = z_before.sample(nearest_s, r).r;
-        const float gap = made_depth_gap(current_z, old_z);
-        if (gap > 0.0f) {
-            // The older sample may be an occluder hiding newly exposed geometry.
-            // Use only the current layer, back-warped to the midpoint, if the
-            // motion also maps q to r and q is on the same surface as p.
-            const float same = 1.0f - made_depth_gap(current_z, z_now.sample(nearest_s, p).r);
-            const float support = same * (1.0f - smoothstep(0.25f, 4.0f, dot(mismatch, mismatch)));
-            const float coverage = (alpha - hud) / max(alpha, 0.01f);
-            return float4(mix(real, a, coverage * support), alpha);
-        }
-    }
     const float confidence = 1.0f - smoothstep(0.045f, 0.15f, made_color_gap(a, b));
     const float weight = confidence * (alpha - hud) / max(alpha, 0.01f);
     return float4(mix(real, 0.5f * (a + b), weight), alpha);
