@@ -4526,6 +4526,7 @@ id<MTLTexture> RendererMetal::EncodeMadeCheck(id<MTLCommandBuffer> buffer, id<MT
         .fill_color = {static_cast<f32>(mask_now.width), static_cast<f32>(mask_now.height), 0.0f,
                        0.0f},
         .use_fill = mask_before != nil ? 1 : 0,
+        .effect = fg_sixty && fg_for_sixty ? 0 : 1,
     };
     const auto open = [&](id<MTLTexture> target, id<MTLRenderPipelineState> pipeline) {
         MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -5882,12 +5883,10 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                                 vertexCount:4];
                         [cut endEncoding];
                     }
-                    // In games that run at 60 FPS, the real frame also where the made one cannot
-                    // be right: item boxes, coins and ink of Mario Kart 7 flickered, as each of
-                    // them was in pieces or in another's place in every second frame. (At 30 FPS
-                    // the real frame is a larger step away and would show as an edge.)
+                    // At 30 FPS the endpoints are farther apart. Use the conservative
+                    // check in made_check_fs to avoid outlining moving objects.
                     id<MTLTexture> misplaced =
-                        sixty && fx_overlay_alpha != nil
+                        fx_overlay_alpha != nil
                             ? EncodeMadeCheck(fx_buffer, in_current, in_previous,
                                               shrink ? fx_small_out : fx_full_out, mask_now,
                                               before_valid ? mask_before : nil)

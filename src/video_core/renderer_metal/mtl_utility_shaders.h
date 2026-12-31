@@ -691,6 +691,20 @@ fragment float2 made_check_fs(PresentVOut in [[stage_in]], texture2d<float> now 
             min(corner + float2((i & 1) != 0 ? 3.0f : 1.0f, (i & 2) != 0 ? 3.0f : 1.0f),
                 size - 1.0f);
         const float2 p = at * pixel;
+        if (u.effect != 0) {
+            // A bad vector can bring a distant copy of the character into a stationary
+            // background. Check the same location without trusting that vector. Only
+            // reject colors outside both neighborhoods where the endpoints agree.
+            const MadeBox a = made_box(now, p, 1.5f * pixel);
+            const MadeBox b = made_box(before, p, 1.5f * pixel);
+            const float3 delta = abs(a.mean - b.mean);
+            const float agreement =
+                1.0f - smoothstep(0.04f, 0.12f, max(delta.r, max(delta.g, delta.b)));
+            const float3 color = made.sample(linear_sampler, p).rgb;
+            const float off = made_outside(color, min(a.low, b.low), max(a.high, b.high));
+            worst = max(worst, agreement * off);
+            continue;
+        }
         const float2 v = motion.read(uint2(at)).rg * pixel;
         const bool unsure = made_unsure(mask_now, p, pixel) ||
                             (u.use_fill != 0 && (made_unsure(mask_before, p, pixel) ||
