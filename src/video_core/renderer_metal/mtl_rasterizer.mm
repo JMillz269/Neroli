@@ -1939,7 +1939,7 @@ void RasterizerMetal::FlushAll() {
 
 void RasterizerMetal::FlushRegion(PAddr addr, u32 size) {
     const ReadbackReason reason{size <= 8 ? "CPU access to GPU memory" : "memory transfer (GSP)"};
-    res_cache.FlushRegion(addr, size);
+    res_cache.FlushRegion(addr, size, {}, /*local_depth_read=*/true);
 }
 
 void RasterizerMetal::InvalidateRegion(PAddr addr, u32 size) {

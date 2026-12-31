@@ -114,6 +114,7 @@ RasterizerCache<T>::~RasterizerCache() {
 
 template <class T>
 void RasterizerCache<T>::TickFrame() {
+    local_depth_reads = 0;
     custom_tex_manager.TickFrame();
     RunGarbageCollector();
 
@@ -1689,7 +1690,8 @@ void RasterizerCache<T>::ClearAll(bool flush) {
 }
 
 template <class T>
-void RasterizerCache<T>::FlushRegion(PAddr addr, u32 size, SurfaceId flush_surface_id) {
+void RasterizerCache<T>::FlushRegion(PAddr addr, u32 size, SurfaceId flush_surface_id,
+                                     bool local_depth_read) {
     if (size == 0) [[unlikely]] {
         return;
     }
@@ -1708,8 +1710,23 @@ void RasterizerCache<T>::FlushRegion(PAddr addr, u32 size, SurfaceId flush_surfa
         // Small sizes imply that this most likely comes from the cpu, flush the entire region
         // the point is to avoid thousands of small writes every frame if the cpu decides to
         // access that region, anything higher than 8 you're guaranteed it comes from a service
-        const auto interval = size <= 8 ? region : region & flush_interval;
+        auto interval = size <= 8 ? region : region & flush_interval;
         Surface& surface = slot_surfaces[surface_id];
+        // A CPU depth probe can otherwise force a full scaled depth resolve. Read eight
+        // adjacent Morton tiles together so nearby probes share the same synchronous copy.
+        // Keep the whole-region policy for scans, split ownership and boundary crossings.
+        if (local_depth_read && size <= 8 && local_depth_reads < 4 && surface.is_tiled &&
+            surface.pixel_format == PixelFormat::D24S8 && surface.levels == 1 &&
+            surface.stride == surface.width && surface.width % 64 == 0 &&
+            surface.height % 8 == 0 && addr >= surface.addr) {
+            constexpr u32 block_bytes = 64 * 8 * 4;
+            const PAddr start = surface.addr + Common::AlignDown(addr - surface.addr, block_bytes);
+            if (start >= region.lower() && start < region.upper() &&
+                region.upper() - start >= block_bytes && addr - start <= block_bytes - size) {
+                interval = SurfaceInterval(start, start + block_bytes);
+                ++local_depth_reads;
+            }
+        }
         ASSERT_MSG(surface.IsRegionValid(interval), "Region owner has invalid regions");
 
         const DebugScope scope{runtime, Common::Vec4f{0.f, 0.f, 0.f, 1.f},

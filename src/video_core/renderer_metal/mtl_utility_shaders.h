@@ -513,7 +513,7 @@ struct GameMotionOut {
 };
 
 static GameMotionOut game_motion_layout(PresentVOut in, texture2d<float> motion, float2 jx,
-                                        float2 jy) {
+                                        float2 jy, bool validate) {
     constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);
     const float4 here = motion.sample(nearest_sampler, in.tex_coord);
     const float2 m = here.rg;
@@ -523,9 +523,18 @@ static GameMotionOut game_motion_layout(PresentVOut in, texture2d<float> motion,
     // when the input is smaller than the game's picture.
     bool is_2d = abs(m.x) > 10000.0f;
     bool unsure = here.b > 0.99f || here.a > 1.02f;
+    float nearest_error = 1e20f;
+    int neighbors = 0;
     for (int i = 0; i < 4; ++i) {
         const float2 offset = ((i & 1) != 0 ? 0.5f : -0.5f) * jx + ((i & 2) != 0 ? 0.5f : -0.5f) * jy;
         const float4 near = motion.sample(nearest_sampler, in.tex_coord + offset);
+        // Reuse the mask taps. At a silhouette even one nearby vector supporting
+        // the center is enough. Never average foreground and background motion.
+        if (validate && all(abs(near.rg) < 10000.0f)) {
+            const float2 error = near.rg - m;
+            nearest_error = min(nearest_error, dot(error, error));
+            ++neighbors;
+        }
         is_2d = is_2d || abs(near.r) > 10000.0f;
         unsure = unsure || near.b > 0.99f || near.a > 1.02f;
     }
@@ -534,6 +543,16 @@ static GameMotionOut game_motion_layout(PresentVOut in, texture2d<float> motion,
         return out;
     }
     const float2 duv = m / float2(motion.get_width(), motion.get_height());
+    if (validate) {
+        const float2 previous = in.tex_coord + duv;
+        // A newly exposed pixel has no previous sample. Also reject isolated
+        // jumps (>8 source pixels and >half the motion) with no local support.
+        const bool isolated = neighbors >= 3 && nearest_error > max(64.0f, 0.25f * dot(m, m));
+        if (!all(previous >= 0.0f) || !all(previous <= 1.0f) || isolated) {
+            out.mask.y = 1.0f;
+            return out;
+        }
+    }
     // Solve jx * d.x + jy * d.y = duv for the move d in pixels of the input.
     const float det = jx.x * jy.y - jy.x * jx.y;
     if (abs(det) < 1e-12f) {
@@ -546,7 +565,7 @@ static GameMotionOut game_motion_layout(PresentVOut in, texture2d<float> motion,
 
 fragment GameMotionOut game_motion_layout_fs(PresentVOut in [[stage_in]],
                                              texture2d<float> motion [[texture(0)]]) {
-    return game_motion_layout(in, motion, dfdx(in.tex_coord), dfdy(in.tex_coord));
+    return game_motion_layout(in, motion, dfdx(in.tex_coord), dfdy(in.tex_coord), true);
 }
 
 // The per-pixel 2D mask over a made frame: where the real frame after it or the one before it
@@ -986,7 +1005,7 @@ fragment TaaInputs taa_inputs_fs(PresentVOut in [[stage_in]], texture2d<float> m
                                  texture2d<float> depth [[texture(1)]],
                                  constant PresentUniforms& u [[buffer(1)]]) {
     return taa_inputs(in.tex_coord,
-                      game_motion_layout(in, motion, dfdx(in.tex_coord), dfdy(in.tex_coord)),
+                      game_motion_layout(in, motion, dfdx(in.tex_coord), dfdy(in.tex_coord), false),
                       motion, depth, u);
 }
 
@@ -998,8 +1017,8 @@ fragment TaaInputsPicture taa_inputs_picture_fs(PresentVOut in [[stage_in]],
                                                 constant PresentUniforms& u [[buffer(1)]]) {
     const TaaInputs inputs =
         taa_inputs(in.tex_coord,
-                   game_motion_layout(in, motion, dfdx(in.tex_coord), dfdy(in.tex_coord)), motion,
-                   depth, u);
+                   game_motion_layout(in, motion, dfdx(in.tex_coord), dfdy(in.tex_coord), false),
+                   motion, depth, u);
     TaaInputsPicture out;
     out.motion = inputs.motion;
     out.mask = inputs.mask;

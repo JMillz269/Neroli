@@ -1862,14 +1862,25 @@ void Scheduler::Wait(u64 tick) {
     }
     // The last tick the GPU is done with now.
     u64 done_tick = tick;
-    while (!lane_ticks.empty() && lane_ticks.front().first <= tick) {
-        if (!m4_lane->WaitFor(lane_ticks.front().second)) {
-            // The GPU is stuck. The tick stays in flight: nothing takes it for done (IsFree) until
-            // it is, see PruneInFlight.
-            done_tick = lane_ticks.front().first - 1;
-            break;
+    // One monotonically increasing event covers the lane. Wait once for the last
+    // required submit, without waking the emulation thread for each earlier serial.
+    const auto after = std::upper_bound(lane_ticks.begin(), lane_ticks.end(), tick,
+                                        [](u64 value, const auto& item) {
+                                            return value < item.first;
+                                        });
+    if (after != lane_ticks.begin()) {
+        if (m4_lane->WaitFor((after - 1)->second)) {
+            lane_ticks.erase(lane_ticks.begin(), after);
+        } else {
+            // A timed-out wait may still have completed part of the prefix.
+            while (!lane_ticks.empty() && lane_ticks.front().first <= tick &&
+                   m4_lane->IsDone(lane_ticks.front().second)) {
+                lane_ticks.pop_front();
+            }
+            if (!lane_ticks.empty() && lane_ticks.front().first <= tick) {
+                done_tick = lane_ticks.front().first - 1;
+            }
         }
-        lane_ticks.pop_front();
     }
     const auto waited = std::chrono::steady_clock::now() - wait_start;
     GpuStats& stats = Stats();

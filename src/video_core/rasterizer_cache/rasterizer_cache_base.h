@@ -131,7 +131,8 @@ public:
     SurfaceRect_Tuple GetTexCopySurface(const SurfaceParams& params);
 
     /// Write any cached resources overlapping the region back to memory (if dirty)
-    void FlushRegion(PAddr addr, u32 size, SurfaceId flush_surface = {});
+    void FlushRegion(PAddr addr, u32 size, SurfaceId flush_surface = {},
+                     bool local_depth_read = false);
 
     /// Mark region as being invalidated by region_owner (nullptr if 3DS memory)
     void InvalidateRegion(PAddr addr, u32 size, SurfaceId region_owner = {});
@@ -421,6 +422,7 @@ private:
     Common::SlotVector<Sampler> slot_samplers;
     Common::SlotVector<Framebuffer> slot_framebuffers;
     SurfaceMap dirty_regions;
+    u32 local_depth_reads{}; ///< Bound fragmentation when a game scans the buffer.
     PageMap cached_pages;
     u32 resolution_scale_factor;
     u8 sample_count;
