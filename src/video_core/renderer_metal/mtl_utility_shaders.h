@@ -575,7 +575,8 @@ fragment GameMotionOut game_motion_layout_fs(PresentVOut in [[stage_in]],
 // Also next to the 2D, where the picture moves: MetalFX takes a made pixel from the real frames
 // half its motion away to either side, and where that is the 2D it made a copy of it there, moved
 // by the scene's motion (a second, broken A button beside the one of Majora's Mask while the
-// camera turns). Those pixels show the real frame as well, fading out to the motion's full length.
+// camera turns). With paired depth these pixels request midpoint repair. The other paths
+// show the real frame there, fading out to the motion's full length.
 // How much of the real frame each pixel shows is worked out at the size of the masks (that of
 // the interpolation's input) by made_overlay_alpha_fs, and made_overlay_fs only looks it up for
 // each pixel of the screen.
@@ -920,13 +921,15 @@ fragment float made_spread_fs(PresentVOut in [[stage_in]],
     return part ? max(spread, around) : spread;
 }
 
-fragment float made_overlay_alpha_fs(PresentVOut in [[stage_in]],
-                                     texture2d<float> mask_now [[texture(0)]],
-                                     texture2d<float> mask_before [[texture(1)]],
-                                     texture2d<float> motion [[texture(2)]],
-                                     texture2d<float> cut [[texture(3)]],
-                                     texture2d<float> misfit [[texture(4)]],
-                                     constant PresentUniforms& u [[buffer(1)]]) {
+// R is the original expanded coverage (also used by the single-channel paths).
+// G keeps only direct HUD coverage and cuts for the paired-depth repair.
+fragment float2 made_overlay_alpha_fs(PresentVOut in [[stage_in]],
+                                      texture2d<float> mask_now [[texture(0)]],
+                                      texture2d<float> mask_before [[texture(1)]],
+                                      texture2d<float> motion [[texture(2)]],
+                                      texture2d<float> cut [[texture(3)]],
+                                      texture2d<float> misfit [[texture(4)]],
+                                      constant PresentUniforms& u [[buffer(1)]]) {
     constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);
     constexpr sampler linear_sampler(filter::linear, address::clamp_to_edge);
     const float2 size = float2(mask_now.get_width(), mask_now.get_height());
@@ -937,7 +940,8 @@ fragment float made_overlay_alpha_fs(PresentVOut in [[stage_in]],
         const float2 offset = float2((i & 1) != 0 ? step.x : -step.x, (i & 2) != 0 ? step.y : -step.y);
         m = max(m, made_overlay_mask(mask_now, mask_before, before, in.tex_coord + offset));
     }
-    float alpha = smoothstep(0.0f, 0.5f, m);
+    const float hud = smoothstep(0.0f, 0.5f, m);
+    float alpha = hud;
     if (alpha < 0.99f) {
         // The motion of this pixel (pixels of the motion input, the mask's size), to either side.
         const float2 d = motion.sample(nearest_sampler, in.tex_coord).rg / size;
@@ -962,10 +966,8 @@ fragment float made_overlay_alpha_fs(PresentVOut in [[stage_in]],
                                misfit.sample(linear_sampler, (at - 0.5f * v) / blocks).r));
     }
     // The picture jumped (made_cut_fs, effect: there is one): the real frame everywhere.
-    if (u.effect != 0) {
-        alpha = max(alpha, cut.sample(nearest_sampler, float2(0.5f)).r);
-    }
-    return alpha;
+    const float jump = u.effect != 0 ? cut.sample(nearest_sampler, float2(0.5f)).r : 0.0f;
+    return max(float2(alpha, hud), float2(jump));
 }
 
 // Immediate 30-to-60 composition only. HUD and cuts retain their real-frame
@@ -983,15 +985,19 @@ fragment float4 made_repair_fs(PresentVOut in [[stage_in]], texture2d<float> now
     const float2 p = in.tex_coord;
     const float2 size = float2(motion.get_width(), motion.get_height());
     const float2 blocks = 4.0f * float2(repair.get_width(), repair.get_height());
-    const float hud = overlay.sample(linear_s, p).r;
+    const bool separate_hud = u.effect == 2;
+    const float2 mask = overlay.sample(linear_s, p).rg;
+    const float hud = separate_hud ? mask.g : mask.r;
     const float amount = repair.sample(linear_s, p * size / blocks).r;
-    const float alpha = max(hud, amount);
+    // Only the HUD itself must advance to the next real frame. Use its
+    // motion-expanded border as a request to reconstruct the scene instead.
+    const float alpha = max(mask.r, amount);
     if (alpha < 0.01f) {
         discard_fragment();
     }
     const float2 uv = u.fill_color.xy + p * u.fill_color.zw;
     const float3 real = now.sample(linear_s, uv).rgb;
-    if (hud >= amount) {
+    if (hud >= alpha) {
         return float4(real, alpha);
     }
     // Motion points from current to previous in input pixels.
@@ -999,19 +1005,41 @@ fragment float4 made_repair_fs(PresentVOut in [[stage_in]], texture2d<float> now
     if (u.effect != 0) {
         const float current_z = z_now.sample(nearest_s, p).r;
         const float old_z = z_before.sample(nearest_s, p).r;
-        const MadeWarp warp = made_warp(motion, z_now, z_before, size, p, v, current_z, old_z);
+        MadeWarp warp = made_warp(motion, z_now, z_before, size, p, v, current_z, old_z);
+        if (separate_hud && (warp.valid || mask.r > hud)) {
+            // Motion is zero under the HUD, so a covered current endpoint can
+            // invalidate an otherwise good warp. Try the visible endpoint at
+            // half the local motion, but only on the same depth layer.
+            const float2 shift = warp.valid ? warp.shift : 0.5f * v / size;
+            if (!made_in_bounds(p, shift)) {
+                return float4(real, hud);
+            }
+            const bool covered_now = overlay.sample(linear_s, p - shift).g > 0.1f;
+            const bool covered_before = overlay.sample(linear_s, p + shift).g > 0.1f;
+            if (covered_now || covered_before) {
+                if (covered_now && !covered_before && (!warp.valid || warp.old_weight > 0.0f) &&
+                    made_depth_gap(current_z, z_before.sample(nearest_s, p + shift).r) < 0.5f) {
+                    warp = MadeWarp{shift, 1.0f, true};
+                } else if (covered_before && !covered_now && warp.valid && warp.old_weight < 1.0f &&
+                           made_depth_gap(current_z, z_now.sample(nearest_s, p - shift).r) < 0.5f) {
+                    warp = MadeWarp{shift, 0.0f, true};
+                } else {
+                    return float4(real, hud);
+                }
+            }
+        }
         if (!warp.valid) {
             // Keep the stationary-background fix for stray vectors only if
             // both real frames independently agree here in color and depth.
             const float3 prior = before.sample(linear_s, uv).rgb;
             const float stable = (1.0f - made_depth_gap(current_z, old_z)) *
                                  (1.0f - smoothstep(0.01f, 0.04f, made_color_gap(real, prior)));
-            return float4(real, mix(hud, alpha, stable));
+            return float4(real, mix(hud, max(hud, amount), stable));
         }
         // Uncertain 3D coverage stays with MetalFX. Pasting an unwarped
         // patch of the next frame here splits moving objects in two.
-        if (overlay.sample(linear_s, p - warp.shift).r > 0.1f ||
-            overlay.sample(linear_s, p + warp.shift).r > 0.1f) {
+        if (!separate_hud && (overlay.sample(linear_s, p - warp.shift).r > 0.1f ||
+                              overlay.sample(linear_s, p + warp.shift).r > 0.1f)) {
             return float4(real, hud);
         }
         const float2 offset = warp.shift * u.fill_color.zw;

@@ -1374,6 +1374,8 @@ private:
     /// How much of the real frame each pixel of a made one shows (R8, the masks' size), from the
     /// 2D masks and the motion (made_overlay_alpha_fs), which made_overlay_pipeline looks up.
     id<MTLRenderPipelineState> made_overlay_alpha_pipeline = nil;
+    /// For immediate 30-to-60 repair, also keep the HUD coverage before motion expansion.
+    id<MTLRenderPipelineState> made_repair_alpha_pipeline = nil;
     /// One for each made frame that may still wait for the display, as in fg_made.
     std::array<id<MTLTexture>, FG_MADE> fx_overlay_alphas{};
     /// Whether the picture jumped between two real frames (made_cut_fs, one pixel, fx_cut): the
@@ -1386,6 +1388,7 @@ private:
     id<MTLRenderPipelineState> made_spread_pipeline = nil;
     id<MTLTexture> fx_check = nil;
     id<MTLTexture> fx_misplaced = nil;
+    u32 fx_hud_repaired = 0; ///< Made frames using separate HUD coverage in midpoint repair
     u32 fx_depth_checked = 0; ///< Subset checked with both depth images
     u32 fx_checked = 0; ///< Made frames that were checked so (log)
     /// The per-pixel masks (RG8, the size of the motion input) of the last two real frames that
@@ -1650,6 +1653,15 @@ void RendererMetal::CompilePresentPipelines() {
         }
         if (made_overlay_alpha_pipeline == nil) {
             made_overlay_pipeline = nil; // The one cannot work without the other
+        }
+        if (made_overlay_alpha_pipeline != nil && made_repair_pipeline != nil) {
+            alpha_desc.colorAttachments[0].pixelFormat = MTLPixelFormatRG8Unorm;
+            made_repair_alpha_pipeline =
+                [device newRenderPipelineStateWithDescriptor:alpha_desc error:nil];
+            alpha_desc.colorAttachments[0].pixelFormat = MTLPixelFormatR8Unorm;
+            if (made_repair_alpha_pipeline == nil) {
+                LOG_WARNING(Render, "Separate HUD mask unavailable, using combined coverage");
+            }
         }
         alpha_desc.fragmentFunction = [library newFunctionWithName:@"made_cut_fs"];
         if (alpha_desc.fragmentFunction != nil) {
@@ -5859,14 +5871,20 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                     mask_before != nil &&
                     fx_overlay_mask_frame[fx_overlay_index ^ 1] + 1 == fx_real_frame;
                 bool overlay_alpha = false;
+                // Keep the format stable across cuts and missing depth pairs.
+                const bool separate_hud = !sixty && !on_display && fx_previous_depth != nil &&
+                                          made_repair_alpha_pipeline != nil;
                 id<MTLTexture> repair = nil;
                 __strong id<MTLTexture>& fx_overlay_alpha = fx_overlay_alphas[made_slot];
                 if (fx_overlay_now && mask_now != nil && fx_motion != nil &&
                     made_overlay_pipeline != nil && made_overlay_alpha_pipeline != nil) {
+                    const MTLPixelFormat format =
+                        separate_hud ? MTLPixelFormatRG8Unorm : MTLPixelFormatR8Unorm;
                     if (fx_overlay_alpha == nil || fx_overlay_alpha.width != mask_now.width ||
-                        fx_overlay_alpha.height != mask_now.height) {
+                        fx_overlay_alpha.height != mask_now.height ||
+                        fx_overlay_alpha.pixelFormat != format) {
                         MTLTextureDescriptor* desc = [MTLTextureDescriptor
-                            texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+                            texture2DDescriptorWithPixelFormat:format
                                                          width:mask_now.width
                                                         height:mask_now.height
                                                      mipmapped:NO];
@@ -5961,7 +5979,8 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                             .effect = find_cuts ? 1 : 0,
                             .sharpness = misplaced != nil && repair == nil ? 1 : 0,
                         };
-                        [alpha setRenderPipelineState:made_overlay_alpha_pipeline];
+                        [alpha setRenderPipelineState:(separate_hud ? made_repair_alpha_pipeline
+                                                                    : made_overlay_alpha_pipeline)];
                         [alpha setViewport:MTLViewport{0.0, 0.0, mask_w, mask_h, 0.0, 1.0}];
                         [alpha setVertexBytes:mask_vertices.data()
                                        length:sizeof(ScreenRectVertex) * mask_vertices.size()
@@ -6090,11 +6109,12 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                                          1.0f / full_height},
                         .fill_color = {fg_area_x / full_width, fg_area_y / full_height,
                                        fg_area_width / full_width, fg_area_height / full_height},
-                        .effect = fx_depth_pair ? 1 : 0,
+                        .effect = fx_depth_pair ? (separate_hud ? 2 : 1) : 0,
                     };
                     [compose setRenderPipelineState:(repair != nil ? made_repair_pipeline
                                                                    : made_overlay_pipeline)];
                     if (repair != nil) {
+                        fx_hud_repaired += separate_hud && fx_depth_pair ? 1 : 0;
                         [compose setFragmentTexture:fg_color[fg_prev_color] atIndex:2];
                         [compose setFragmentTexture:fx_motion atIndex:3];
                         [compose setFragmentTexture:repair atIndex:4];
@@ -6120,9 +6140,11 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                     LOG_INFO(Render,
                              "Frame generation: the per-pixel 2D mask (text, menus, HUDs shown "
                              "from the real frame) was over {} of the last {} made frames, {} of "
-                             "them were checked against both real frames ({} with paired depth)",
+                             "them were checked against both real frames ({} with paired depth), "
+                             "{} used separate HUD coverage",
                              fx_overlay_used, fx_overlay_used + fx_overlay_unused, fx_checked,
-                             fx_depth_checked);
+                             fx_depth_checked, fx_hud_repaired);
+                    fx_hud_repaired = 0;
                     fx_overlay_used = fx_overlay_unused = fx_checked = fx_depth_checked = 0;
                 }
                 if (recorder != nil) {
