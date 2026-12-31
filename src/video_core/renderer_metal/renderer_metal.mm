@@ -1184,6 +1184,7 @@ private:
         std::atomic<u32> epoch{0};
         /// Made frames that failed in a row: when the interpolation rejects every frame, stop.
         std::atomic<u32> failures{0};
+        std::atomic<bool> reset_history{false};
         /// When the last real frame is set to reach the screen (CACurrentMediaTime), which spaces
         /// the frames after it evenly.
         std::atomic<double> last_real_time{0.0};
@@ -1273,6 +1274,7 @@ private:
     /// The method the resources were made for (MetalFX's interpolator needs shader writes on the
     /// made frames), and the color picture of the previous real frame.
     bool fg_metalfx{false};
+    bool fg_prev_has_planes{}; ///< Only VideoToolbox populates the YCbCr slots.
     int fg_prev_color{-1};
     // MetalFX frame interpolation (the other method of frame generation). The objects are used
     // through the Objective-C runtime (selectors and key-value coding), so the code does not
@@ -5369,7 +5371,8 @@ bool RendererMetal::EncodeMetalFX(__strong id<MTLCommandBuffer>& buffer, id<MTLT
         id target = fx_metal4 ? scheduler.Metal4CommandBufferForEffect(fx_scaler) : buffer;
         ((void (*)(id, SEL, id))objc_msgSend)(fx_scaler, encode, target);
         frame_color = scaled;
-        frame_previous = scaled_previous;
+        // The 1:1 scaler skipped the seed frame. Its input has the same size and format.
+        frame_previous = fx_reset ? previous : scaled_previous;
         EndFxStage(buffer, 1);
     }
 
@@ -5511,6 +5514,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                                 "giving it up",
                         (now_s - since) * 1000.0);
             GiveUpOnFrames(true);
+            fg_prev = -1;
             fg_order->failures.fetch_add(30, std::memory_order_relaxed);
         } else {
             Stats().fg_skipped.fetch_add(1, std::memory_order_relaxed);
@@ -5644,6 +5648,11 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
     id<MTLCommandBuffer> fx_buffer = nil;
     /// The made frame written down for the display link to put together, instead of a picture.
     std::shared_ptr<const ScreenDraws> made_screens;
+    if (fg_order->reset_history.exchange(false, std::memory_order_relaxed)) {
+        fx_reset = true;
+        fx_small_frame = {~0ULL, ~0ULL};
+        fx_luma_frame = ~0ULL;
+    }
     if (!make_between) {
         fx_reset = true;
         if (fg_metalfx && fx_metal4 && GameMotionCoversArea()) {
@@ -6078,10 +6087,18 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
         }
     }
 
+    // MetalFX skips YCbCr conversion. On fallback, show one real frame while
+    // filling the first VideoToolbox input, then resume interpolation.
+    const bool make_vt = !use_fx && make_between && fg_prev_has_planes;
+    fg_prev_has_planes = !use_fx;
+    if (!use_fx) {
+        fx_reset = true;
+    }
+
     // The VideoToolbox frame's 2D mask: the real frame over it where there is text, a menu or a
     // HUD (drawn in show).
     id<MTLTexture> vt_alpha = nil;
-    if (!use_fx && make_between && vt_mask) {
+    if (make_vt && vt_mask) {
         vt_alpha = EncodeVideoToolboxOverlayAlpha();
         (vt_alpha != nil ? vt_overlay_used : vt_overlay_unused)++;
         if (vt_overlay_used + vt_overlay_unused >= 600) {
@@ -6152,7 +6169,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
     fg_made_index = (fg_made_index + 1) % FG_MADE;
     // (Not for a frame the display link puts together, and none is needed without a made one.)
     id<MTLTexture> made_texture =
-        make_between && !made_screens ? MadePicture(fg_made_index) : nil;
+        (use_fx || make_vt) && !made_screens ? MadePicture(fg_made_index) : nil;
     id<MTLRenderPipelineState> color_pipeline = present_pipeline;
     id<MTLSamplerState> color_sampler = present_samplers[0];
     id<MTLRenderPipelineState> ycbcr_pipeline = fg_from_ycbcr;
@@ -6162,7 +6179,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
 #if AZAHAR_HAS_METALFX
     // A VideoToolbox frame while MetalFX frame interpolation is chosen (it could not make this
     // one): its upscaler is made the first time it is needed.
-    if (!use_fx && make_between && !fg_upscale_tried) {
+    if (make_vt && !fg_upscale_tried) {
         PrepareFrameGenerationUpscaler();
     }
     id<MTLFXSpatialScaler> scaler = fg_upscale.scaler;
@@ -6442,6 +6459,14 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
         const std::shared_ptr<Metal4::StageClock> stage_clock = std::move(fx_stage_clock);
         const bool time_stages = fx_time_stages && !fx_metal4;
         [fx_buffer addCompletedHandler:^(id<MTLCommandBuffer> done) {
+          if (done.status != MTLCommandBufferStatusCompleted) {
+              if (order->epoch.load(std::memory_order_acquire) == epoch) {
+                  order->reset_history.store(true, std::memory_order_relaxed);
+                  order->failures.fetch_add(1, std::memory_order_relaxed);
+              }
+              deliver([show] { (*show)(false); });
+              return;
+          }
           // From when its own work began: the buffer starts by waiting for the game's frame
           // (fx_event), which counts as the game's time, not as making the frame.
           const double end = done.GPUEndTime;
@@ -6511,10 +6536,10 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
           return;
       }
       const double picture_done = CACurrentMediaTime();
-      if (make_between || !by_metalfx) {
+      if (make_vt || !by_metalfx) {
           g_interpolation.NotePicture(picture_done - arrived); // One for VideoToolbox
       }
-      if (!make_between) {
+      if (!make_vt) {
           deliver([show] { (*show)(false); });
           return;
       }
