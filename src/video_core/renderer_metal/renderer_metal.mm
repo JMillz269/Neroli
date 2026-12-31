@@ -1289,6 +1289,9 @@ private:
     bool fx_metal4_refused = false;
     std::array<id<MTLTexture>, 2> fx_scaled{};
     id<MTLTexture> fx_depth = nil;
+    id<MTLTexture> fx_previous_depth = nil;
+    u64 fx_depth_frame = 0;
+    bool fx_depth_pair = false;
     /// Temporal anti-aliasing of the top screen (QualityOptions::temporal_aa): a MetalFX temporal
     /// scaler at 1:1 over its picture, with the game's depth and motion laid out like the picture
     /// and the 2D mask as its reactive mask (ApplyTemporalAA).
@@ -1383,6 +1386,7 @@ private:
     id<MTLRenderPipelineState> made_spread_pipeline = nil;
     id<MTLTexture> fx_check = nil;
     id<MTLTexture> fx_misplaced = nil;
+    u32 fx_depth_checked = 0; ///< Subset checked with both depth images
     u32 fx_checked = 0; ///< Made frames that were checked so (log)
     /// The per-pixel masks (RG8, the size of the motion input) of the last two real frames that
     /// made a frame, and which real frame (fx_real_frame) each one is of. The first channel is the
@@ -3676,6 +3680,9 @@ bool RendererMetal::PrepareMetalFX(u32 layout_width, u32 layout_height, f32 area
     fx_scaler = nil;
     fx_scaled = {};
     fx_depth = nil;
+    fx_previous_depth = nil;
+    fx_depth_frame = 0;
+    fx_depth_real = fx_depth_pair = false;
     fx_motion = nil;
     fx_luma = {};
     fx_luma16 = {};
@@ -3930,6 +3937,13 @@ bool RendererMetal::PrepareMetalFX(u32 layout_width, u32 layout_height, f32 area
         if (fx_full_out == nil) {
             return false;
         }
+    }
+    // Alternate render targets on the same ordered Metal 4 lane. No depth copy
+    // or CPU fence. Allocation failure leaves the single-depth path available.
+    if (fx_metal4 && !fg_for_sixty && GetQualityOptions().frame_generation_depth &&
+        made_repair_pipeline != nil) {
+        depth_desc.pixelFormat = fx_depth.pixelFormat;
+        fx_previous_depth = [device newTextureWithDescriptor:depth_desc];
     }
     fx_interpolator = interpolator;
     fx_failed = false;
@@ -4534,7 +4548,7 @@ id<MTLTexture> RendererMetal::EncodeMadeCheck(id<MTLCommandBuffer> buffer, id<MT
         .fill_color = {static_cast<f32>(mask_now.width), static_cast<f32>(mask_now.height), 0.0f,
                        0.0f},
         .use_fill = mask_before != nil ? 1 : 0,
-        .effect = fg_sixty && fg_for_sixty ? 0 : 1,
+        .effect = fg_sixty && fg_for_sixty ? 0 : (fx_depth_pair ? 2 : 1),
     };
     const auto open = [&](id<MTLTexture> target, id<MTLRenderPipelineState> pipeline) {
         MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -4559,6 +4573,8 @@ id<MTLTexture> RendererMetal::EncodeMadeCheck(id<MTLCommandBuffer> buffer, id<MT
     [check setFragmentTexture:fx_motion atIndex:3];
     [check setFragmentTexture:mask_now atIndex:4];
     [check setFragmentTexture:mask_before != nil ? mask_before : mask_now atIndex:5];
+    [check setFragmentTexture:fx_depth atIndex:6];
+    [check setFragmentTexture:fx_depth_pair ? fx_previous_depth : fx_depth atIndex:7];
     [check drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
     [check endEncoding];
     id<MTLRenderCommandEncoder> spread = open(fx_misplaced, made_spread_pipeline);
@@ -4584,6 +4600,15 @@ void RendererMetal::EncodeFrameGenerationDepth(const Layout::FramebufferLayout& 
                      fx_depth_with, fx_depth_with + fx_depth_without);
             fx_depth_with = fx_depth_without = 0;
         }
+    }
+    const bool consecutive = !fx_reset && fx_depth_frame != 0 &&
+                             fx_depth_frame + 1 == fx_real_frame;
+    fx_depth_pair = false;
+    fx_depth_frame = 0;
+    if (screen != nullptr && fx_previous_depth != nil) {
+        id<MTLTexture> prior = fx_depth;
+        fx_depth = fx_previous_depth;
+        fx_previous_depth = prior;
     }
     if (screen == nullptr && !fx_depth_real) {
         return; // Already one value everywhere
@@ -4621,6 +4646,12 @@ void RendererMetal::EncodeFrameGenerationDepth(const Layout::FramebufferLayout& 
                                                    : Layout::DisplayOrientation::Portrait;
         std::array<ScreenRectVertex, 4> vertices;
         if (MakeScreenVertices(vertices, screen->depth_texcoords, x, y, w, h, orientation)) {
+            // Only pair actual display-transfer snapshots with matching motion.
+            if (encoder != nil && fx_previous_depth != nil && screen->picture != 0 &&
+                screen->motion != nil) {
+                fx_depth_frame = fx_real_frame;
+                fx_depth_pair = consecutive;
+            }
             // The depth of layers drawn over the picture without writing depth (a fairy), kept
             // in the motion of the same picture (MetalFSConfig::motion_output 3).
             const bool layers = screen->motion != nil &&
@@ -5901,6 +5932,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                                               before_valid ? mask_before : nil)
                             : nil;
                     fx_checked += misplaced != nil ? 1 : 0;
+                    fx_depth_checked += misplaced != nil && fx_depth_pair ? 1 : 0;
                     // The display recorder cannot retain shared motion/check textures.
                     // Only repair during immediate composition, keeping HUD/cut alpha separate.
                     if (!sixty && !on_display && made_repair_pipeline != nil) {
@@ -6058,6 +6090,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                                          1.0f / full_height},
                         .fill_color = {fg_area_x / full_width, fg_area_y / full_height,
                                        fg_area_width / full_width, fg_area_height / full_height},
+                        .effect = fx_depth_pair ? 1 : 0,
                     };
                     [compose setRenderPipelineState:(repair != nil ? made_repair_pipeline
                                                                    : made_overlay_pipeline)];
@@ -6065,6 +6098,9 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                         [compose setFragmentTexture:fg_color[fg_prev_color] atIndex:2];
                         [compose setFragmentTexture:fx_motion atIndex:3];
                         [compose setFragmentTexture:repair atIndex:4];
+                        [compose setFragmentTexture:fx_depth atIndex:5];
+                        [compose setFragmentTexture:fx_depth_pair ? fx_previous_depth : fx_depth
+                                            atIndex:6];
                     }
                     [compose setViewport:MTLViewport{0.0, 0.0, full_width, full_height, 0.0, 1.0}];
                     [compose setVertexBytes:vertices.data()
@@ -6084,9 +6120,10 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                     LOG_INFO(Render,
                              "Frame generation: the per-pixel 2D mask (text, menus, HUDs shown "
                              "from the real frame) was over {} of the last {} made frames, {} of "
-                             "them were checked against both real frames",
-                             fx_overlay_used, fx_overlay_used + fx_overlay_unused, fx_checked);
-                    fx_overlay_used = fx_overlay_unused = fx_checked = 0;
+                             "them were checked against both real frames ({} with paired depth)",
+                             fx_overlay_used, fx_overlay_used + fx_overlay_unused, fx_checked,
+                             fx_depth_checked);
+                    fx_overlay_used = fx_overlay_unused = fx_checked = fx_depth_checked = 0;
                 }
                 if (recorder != nil) {
                     made_screens = recorder->screens;

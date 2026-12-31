@@ -692,12 +692,26 @@ static bool made_unsure(texture2d<float> mask, float2 at, float2 step) {
     return value > 0.2f; // (One of the four pixels each of them looks at)
 }
 
+// Layout depth is normalized with nearer values larger. A relative threshold
+// keeps distant geometry useful, with a floor for half-precision rounding.
+static float made_depth_gap(float a, float b) {
+    const float scale = max(0.002f, max(a, b));
+    return smoothstep(0.035f, 0.14f, abs(a - b) / scale);
+}
+
+static float made_color_gap(float3 a, float3 b) {
+    const float3 d = abs(a - b);
+    return max(d.r, max(d.g, d.b));
+}
+
 fragment float2 made_check_fs(PresentVOut in [[stage_in]], texture2d<float> now [[texture(0)]],
                               texture2d<float> before [[texture(1)]],
                               texture2d<float> made [[texture(2)]],
                               texture2d<float> motion [[texture(3)]],
                               texture2d<float> mask_now [[texture(4)]],
                               texture2d<float> mask_before [[texture(5)]],
+                              texture2d<float> z_now [[texture(6)]],
+                              texture2d<float> z_before [[texture(7)]],
                               constant PresentUniforms& u [[buffer(1)]]) {
     constexpr sampler linear_sampler(filter::linear, address::clamp_to_edge);
     const float2 size = u.fill_color.xy;
@@ -722,6 +736,32 @@ fragment float2 made_check_fs(PresentVOut in [[stage_in]], texture2d<float> now 
             const float3 color = made.sample(linear_sampler, p).rgb;
             const float off = made_outside(color, min(a.low, b.low), max(a.high, b.high));
             worst = max(worst, agreement * off);
+            if (u.effect == 2) {
+                // A moving silhouette changes depth at a fixed screen position.
+                // Check the actual midpoint against both motion-aligned endpoints.
+                const uint2 pos = uint2(at);
+                const float edge = made_depth_gap(z_now.read(pos).r, z_before.read(pos).r);
+                const float2 v = motion.read(pos).rg;
+                const float2 shift = 0.5f * v * pixel;
+                if (edge > 0.0f && all(abs(shift) < min(p, 1.0f - p)) &&
+                    all(abs(v) <= size * 0.25f)) {
+                    const float2 q = p - shift;
+                    const float2 r = p + shift;
+                    const float3 cur = now.sample(linear_sampler, q).rgb;
+                    const float3 old = before.sample(linear_sampler, r).rgb;
+                    const uint2 last = uint2(size) - 1u;
+                    const uint2 qi = min(uint2(q * size), last);
+                    const uint2 ri = min(uint2(r * size), last);
+                    const float mismatch = made_depth_gap(z_now.read(qi).r, z_before.read(ri).r);
+                    const float2 residual = motion.read(qi).rg - v;
+                    const float conflict =
+                        max(mismatch, smoothstep(1.0f, 9.0f, dot(residual, residual)));
+                    const float error = min(made_color_gap(color, cur), made_color_gap(color, old));
+                    // Preserve plausible samples of either visible layer. When
+                    // neither fits, flag the block for full-resolution repair.
+                    worst = max(worst, edge * error * mix(0.7f, 1.0f, conflict));
+                }
+            }
             continue;
         }
         const float2 v = motion.read(uint2(at)).rg * pixel;
@@ -847,6 +887,8 @@ fragment float4 made_repair_fs(PresentVOut in [[stage_in]], texture2d<float> now
                                texture2d<float> before [[texture(2)]],
                                texture2d<float> motion [[texture(3)]],
                                texture2d<float> repair [[texture(4)]],
+                               texture2d<float> z_now [[texture(5)]],
+                               texture2d<float> z_before [[texture(6)]],
                                constant PresentUniforms& u [[buffer(1)]]) {
     constexpr sampler linear_s(filter::linear, address::clamp_to_edge);
     constexpr sampler nearest_s(filter::nearest, address::clamp_to_edge);
@@ -881,8 +923,21 @@ fragment float4 made_repair_fs(PresentVOut in [[stage_in]], texture2d<float> now
     const float2 offset = half_step * u.fill_color.zw;
     const float3 a = now.sample(linear_s, uv - offset).rgb;
     const float3 b = before.sample(linear_s, uv + offset).rgb;
-    const float3 delta = abs(a - b);
-    const float confidence = 1.0f - smoothstep(0.045f, 0.15f, max(delta.r, max(delta.g, delta.b)));
+    if (u.effect != 0) {
+        const float current_z = z_now.sample(nearest_s, q).r;
+        const float old_z = z_before.sample(nearest_s, r).r;
+        const float gap = made_depth_gap(current_z, old_z);
+        if (gap > 0.0f) {
+            // The older sample may be an occluder hiding newly exposed geometry.
+            // Use only the current layer, back-warped to the midpoint, if the
+            // motion also maps q to r and q is on the same surface as p.
+            const float same = 1.0f - made_depth_gap(current_z, z_now.sample(nearest_s, p).r);
+            const float support = same * (1.0f - smoothstep(0.25f, 4.0f, dot(mismatch, mismatch)));
+            const float coverage = (alpha - hud) / max(alpha, 0.01f);
+            return float4(mix(real, a, coverage * support), alpha);
+        }
+    }
+    const float confidence = 1.0f - smoothstep(0.045f, 0.15f, made_color_gap(a, b));
     const float weight = confidence * (alpha - hud) / max(alpha, 0.01f);
     return float4(mix(real, 0.5f * (a + b), weight), alpha);
 }
