@@ -735,13 +735,27 @@ fragment float2 made_check_fs(PresentVOut in [[stage_in]], texture2d<float> now 
 // spots go (a line that moves by less than a pixel), and what one can see through is taken whole: a
 // box with some of its parts from the one frame and some from the other looks as broken as before.
 fragment float made_spread_fs(PresentVOut in [[stage_in]],
-                              texture2d<float> check [[texture(0)]]) {
+                              texture2d<float> check [[texture(0)]],
+                              constant PresentUniforms& u [[buffer(1)]]) {
     const int2 last = int2(check.get_width(), check.get_height()) - 1;
     const int2 here = int2(in.position.xy);
     float sum = 0.0f;
     float weights = 0.0f;
     float around = 0.0f; ///< The most of the blocks around that are part of the same thing
     bool part = false;   ///< One next to it is
+    // The stable-background check never sets the unsure bit, so its outer ring
+    // cannot affect the result. A fixed 5x5 filter also avoids per-tap exp().
+    if (u.effect != 0) {
+        constexpr float taps[3] = {1.0f, 0.7066483f, 0.2493522f};
+        for (int y = -2; y <= 2; ++y) {
+            for (int x = -2; x <= 2; ++x) {
+                const float w = taps[abs(x)] * taps[abs(y)];
+                sum += w * check.read(uint2(clamp(here + int2(x, y), int2(0), last))).r;
+                weights += w;
+            }
+        }
+        return smoothstep(0.12f, 0.3f, sum / weights);
+    }
     for (int y = -3; y <= 3; ++y) {
         for (int x = -3; x <= 3; ++x) {
             const float2 value = check.read(uint2(clamp(here + int2(x, y), int2(0), last))).rg;
@@ -805,6 +819,53 @@ fragment float made_overlay_alpha_fs(PresentVOut in [[stage_in]],
         alpha = max(alpha, cut.sample(nearest_sampler, float2(0.5f)).r);
     }
     return alpha;
+}
+
+// Immediate 30-to-60 composition only. HUD and cuts retain their real-frame
+// coverage. For suspect 3D pixels, reconstruct halfway in full-resolution color.
+fragment float4 made_repair_fs(PresentVOut in [[stage_in]], texture2d<float> now [[texture(0)]],
+                               texture2d<float> overlay [[texture(1)]],
+                               texture2d<float> before [[texture(2)]],
+                               texture2d<float> motion [[texture(3)]],
+                               texture2d<float> repair [[texture(4)]],
+                               constant PresentUniforms& u [[buffer(1)]]) {
+    constexpr sampler linear_s(filter::linear, address::clamp_to_edge);
+    constexpr sampler nearest_s(filter::nearest, address::clamp_to_edge);
+    const float2 p = in.tex_coord;
+    const float2 size = float2(motion.get_width(), motion.get_height());
+    const float2 blocks = 4.0f * float2(repair.get_width(), repair.get_height());
+    const float hud = overlay.sample(linear_s, p).r;
+    const float amount = repair.sample(linear_s, p * size / blocks).r;
+    const float alpha = max(hud, amount);
+    if (alpha < 0.01f) {
+        discard_fragment();
+    }
+    const float2 uv = u.fill_color.xy + p * u.fill_color.zw;
+    const float3 real = now.sample(linear_s, uv).rgb;
+    if (hud >= amount) {
+        return float4(real, alpha);
+    }
+    // Motion points from current to previous in input pixels. Reject vectors
+    // crossing a silhouette or leaving the screen instead of clamping to an edge.
+    const float2 v = motion.sample(nearest_s, p).rg;
+    const float2 half_step = 0.5f * v / size;
+    const float2 q = p - half_step;
+    const float2 r = p + half_step;
+    if (!all(abs(half_step) <= min(p, 1.0f - p)) || any(abs(v) > size * 0.25f)) {
+        return float4(real, alpha);
+    }
+    const float2 mismatch = motion.sample(nearest_s, q).rg - v;
+    if (dot(mismatch, mismatch) > 4.0f || overlay.sample(linear_s, q).r > 0.1f ||
+        overlay.sample(linear_s, r).r > 0.1f) {
+        return float4(real, alpha);
+    }
+    const float2 offset = half_step * u.fill_color.zw;
+    const float3 a = now.sample(linear_s, uv - offset).rgb;
+    const float3 b = before.sample(linear_s, uv + offset).rgb;
+    const float3 delta = abs(a - b);
+    const float confidence = 1.0f - smoothstep(0.045f, 0.15f, max(delta.r, max(delta.g, delta.b)));
+    const float weight = confidence * (alpha - hud) / max(alpha, 0.01f);
+    return float4(mix(real, 0.5f * (a + b), weight), alpha);
 }
 
 fragment float4 made_overlay_fs(PresentVOut in [[stage_in]], texture2d<float> real [[texture(0)]],

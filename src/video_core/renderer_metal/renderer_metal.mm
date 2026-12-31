@@ -1367,6 +1367,7 @@ private:
     id<MTLRenderPipelineState> game_motion_pipeline = nil;
     /// The real frame over a made one where the per-pixel 2D mask has text, menus or HUDs.
     id<MTLRenderPipelineState> made_overlay_pipeline = nil;
+    id<MTLRenderPipelineState> made_repair_pipeline = nil;
     /// How much of the real frame each pixel of a made one shows (R8, the masks' size), from the
     /// 2D masks and the motion (made_overlay_alpha_fs), which made_overlay_pipeline looks up.
     id<MTLRenderPipelineState> made_overlay_alpha_pipeline = nil;
@@ -1621,6 +1622,13 @@ void RendererMetal::CompilePresentPipelines() {
         desc.fragmentFunction = [library newFunctionWithName:@"motion_view_fs"];
         if (desc.fragmentFunction != nil) {
             motion_view_pipeline = [device newRenderPipelineStateWithDescriptor:desc error:nil];
+        }
+        desc.fragmentFunction = [library newFunctionWithName:@"made_repair_fs"];
+        if (desc.fragmentFunction != nil) {
+            made_repair_pipeline = [device newRenderPipelineStateWithDescriptor:desc error:nil];
+        }
+        if (made_repair_pipeline == nil) {
+            LOG_WARNING(Render, "Midpoint repair unavailable, using real-frame correction");
         }
         desc.fragmentFunction = [library newFunctionWithName:@"made_overlay_fs"];
         NSError* overlay_error = nil;
@@ -5820,6 +5828,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                     mask_before != nil &&
                     fx_overlay_mask_frame[fx_overlay_index ^ 1] + 1 == fx_real_frame;
                 bool overlay_alpha = false;
+                id<MTLTexture> repair = nil;
                 __strong id<MTLTexture>& fx_overlay_alpha = fx_overlay_alphas[made_slot];
                 if (fx_overlay_now && mask_now != nil && fx_motion != nil &&
                     made_overlay_pipeline != nil && made_overlay_alpha_pipeline != nil) {
@@ -5892,6 +5901,11 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                                               before_valid ? mask_before : nil)
                             : nil;
                     fx_checked += misplaced != nil ? 1 : 0;
+                    // The display recorder cannot retain shared motion/check textures.
+                    // Only repair during immediate composition, keeping HUD/cut alpha separate.
+                    if (!sixty && !on_display && made_repair_pipeline != nil) {
+                        repair = misplaced;
+                    }
                     if (fx_overlay_alpha != nil) {
                         const f32 mask_w = static_cast<f32>(mask_now.width);
                         const f32 mask_h = static_cast<f32>(mask_now.height);
@@ -5913,7 +5927,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                             .o_resolution = {mask_w, mask_h, 1.0f / mask_w, 1.0f / mask_h},
                             .use_fill = before_valid ? 1 : 0,
                             .effect = find_cuts ? 1 : 0,
-                            .sharpness = misplaced != nil ? 1 : 0,
+                            .sharpness = misplaced != nil && repair == nil ? 1 : 0,
                         };
                         [alpha setRenderPipelineState:made_overlay_alpha_pipeline];
                         [alpha setViewport:MTLViewport{0.0, 0.0, mask_w, mask_h, 0.0, 1.0}];
@@ -6045,7 +6059,13 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                         .fill_color = {fg_area_x / full_width, fg_area_y / full_height,
                                        fg_area_width / full_width, fg_area_height / full_height},
                     };
-                    [compose setRenderPipelineState:made_overlay_pipeline];
+                    [compose setRenderPipelineState:(repair != nil ? made_repair_pipeline
+                                                                   : made_overlay_pipeline)];
+                    if (repair != nil) {
+                        [compose setFragmentTexture:fg_color[fg_prev_color] atIndex:2];
+                        [compose setFragmentTexture:fx_motion atIndex:3];
+                        [compose setFragmentTexture:repair atIndex:4];
+                    }
                     [compose setViewport:MTLViewport{0.0, 0.0, full_width, full_height, 0.0, 1.0}];
                     [compose setVertexBytes:vertices.data()
                                      length:sizeof(ScreenRectVertex) * vertices.size()
