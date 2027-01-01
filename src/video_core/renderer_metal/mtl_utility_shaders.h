@@ -1000,8 +1000,8 @@ static MadeGap made_gap(texture2d<float> motion, texture2d<float> flags, texture
                         texture2d<float> z_before, float2 size, float2 p, float4 bounds) {
     constexpr sampler nearest_s(filter::nearest, address::clamp_to_edge);
     const MadeGap none = {float2(0.0f), false, false, false, float2(0.0f), float2(0.0f), false};
-    const float2 v = motion.sample(nearest_s, p).rg;
-    if (dot(v, v) <= 4.0f || flags.sample(nearest_s, p).g > 0.5f) {
+    float2 v = motion.sample(nearest_s, p).rg;
+    if (flags.sample(nearest_s, p).g > 0.5f) {
         return none;
     }
     const float current_z = z_now.sample(nearest_s, p).r;
@@ -1012,6 +1012,27 @@ static MadeGap made_gap(texture2d<float> motion, texture2d<float> flags, texture
     if (made_nearer(old_z, current_z) &&
         made_clear(motion, flags, z_now, z_before, size, p, p, current_z)) {
         limit = current_z;
+    }
+    // At the leading edge the nearer surface is at p in the current frame, but
+    // not yet by the midpoint. The background is at p in the frame before, and
+    // just beside the edge in the current one, with its motion.
+    float ground = current_z;
+    if (made_nearer(current_z, old_z) &&
+        !made_covers(motion, flags, z_now, size, p, p, old_z)) {
+        for (int i = 0; i < 8; ++i) {
+            const float side = ((i & 1) != 0 ? 1.0f : -1.0f) * (i < 4 ? 3.0f : 8.0f);
+            const float2 near = p + ((i & 2) != 0 ? float2(0.0f, side) : float2(side, 0.0f)) / size;
+            if (made_depth_gap(z_now.sample(nearest_s, near).r, old_z) < 0.5f &&
+                flags.sample(nearest_s, near).g <= 0.5f) {
+                v = motion.sample(nearest_s, near).rg;
+                limit = old_z;
+                ground = old_z;
+                break;
+            }
+        }
+    }
+    if (dot(v, v) <= 4.0f) {
+        return none;
     }
     const float2 shift = 0.5f * v / size;
     const float2 q = p - shift;
@@ -1046,17 +1067,21 @@ static MadeGap made_gap(texture2d<float> motion, texture2d<float> flags, texture
         return none;
     }
     // The endpoint that still shows the background has it where it belongs.
-    // With neither, the current frame at p itself: it is the background too,
-    // off by half its motion, for one made frame and only inside the gap.
+    // With neither, p itself in the frame that shows the background there: off
+    // by half its motion, for one made frame and only inside the gap.
     const float2 residual = motion.sample(nearest_s, q).rg - v;
     if (now_inside && !hit_now && dot(residual, residual) <= 4.0f) {
         return MadeGap{-shift, false, hit_now, hit_old, at_now - p, at_old - p, true};
     }
     if (old_inside && !hit_old &&
-        made_depth_gap(z_before.sample(nearest_s, r).r, current_z) < 0.5f) {
+        made_depth_gap(z_before.sample(nearest_s, r).r, ground) < 0.5f) {
         return MadeGap{shift, true, hit_now, hit_old, at_now - p, at_old - p, true};
     }
-    return MadeGap{float2(0.0f), false, hit_now, hit_old, at_now - p, at_old - p, true};
+    // At the center of the texel whose depth says so: the picture is finer, and
+    // the edge of a texel can already show the surface beside it.
+    const float2 center = (floor(p * size) + 0.5f) / size;
+    return MadeGap{center - p,  made_nearer(current_z, ground), hit_now, hit_old,
+                   at_now - p, at_old - p, true};
 }
 
 // How much of the surface in the way shows in the made color, instead of the
