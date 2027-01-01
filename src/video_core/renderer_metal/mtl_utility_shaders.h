@@ -1451,8 +1451,12 @@ fragment float4 made_repair_fs(PresentVOut in [[stage_in]], texture2d<float> now
                     }
                     confidence *= (1.0f - smoothstep(0.25f, 4.0f, error2)) * (1.0f - depth_error);
                 }
-            } else if (warp.old_weight != 0.5f && u.use_fill != 0 && edge > 0.9f &&
-                       amount > 0.1f && hud == 0.0f) {
+            } else if (warp.old_weight != 0.5f && u.use_fill != 0 &&
+                       (warp.old_weight == 0.0f || edge > 0.9f) && amount > 0.1f && hud == 0.0f) {
+                // A pan can put background at p in both frames while the
+                // previous projected endpoint hits a nearer object. For a
+                // current-only warp let made_reveal test the projected depths
+                // and require independent support from nearby background.
                 confidence = made_reveal(motion, motion_flags, z_now, z_before, overlay, p,
                                          warp.shift, size, bounds, warp.old_weight == 1.0f,
                                          made.sample(linear_s, p).rgb, cur, old);
