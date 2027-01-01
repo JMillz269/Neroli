@@ -1825,6 +1825,9 @@ private:
             _state = AZEmulationStateRunning;
             // Do not count the time spent paused in the speed.
             [[maybe_unused]] const auto discarded = system.GetAndResetPerfStats();
+            // The next display FPS window also starts now. Discard the
+            // partial Metal sample from before the pause.
+            (void)Metal::TakeFrameStats();
             last_stats_time = StatsClock::now();
             power.Restart();
             continue; // What was set while paused comes before the next frame
