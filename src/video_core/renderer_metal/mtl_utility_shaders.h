@@ -773,6 +773,10 @@ static MadeWarp made_foreground(texture2d<float> motion, texture2d<float> z_now,
             const float sign_value = (i & 1) != 0 ? 1.0f : -1.0f;
             const float2 offset = (i & 2) != 0 ? float2(radius.x, 0.0f) : float2(0.0f, radius.y);
             const float2 pos = p + sign_value * offset;
+            // A clamped edge texel is not a foreground sample at this offset.
+            if (!all(abs(pos - 0.5f) <= 0.5f - 0.5f / size)) {
+                continue;
+            }
             const float z = z_now.sample(nearest_s, pos).r;
             if (z <= current_z || made_depth_gap(z, current_z) <= 0.5f ||
                 (trailing && made_depth_gap(z, old_z) >= 0.5f)) {
@@ -1042,17 +1046,20 @@ fragment float2 made_overlay_alpha_fs(PresentVOut in [[stage_in]],
     return max(float2(alpha, hud), float2(jump));
 }
 
-// With no reliable motion, constrain only colors outside both real frames.
-// Keep the generated position and detail inside their range. Never clamp
-// across a depth discontinuity or import an unwarped patch of a moving edge.
-static float4 made_limit(float3 color, float3 real, float3 prior, float depth_gap,
-                         float hud, float amount) {
-    const float3 limited = clamp(color, min(real, prior), max(real, prior));
-    const float error = made_color_gap(color, limited);
-    const float weight = max(0.0f, amount - hud) * (1.0f - depth_gap) *
-                         smoothstep(0.05f, 0.12f, error);
-    const float coverage = hud + weight;
-    return float4(mix(real, limited, weight / max(coverage, 0.0001f)), coverage);
+// The depth pair belongs to the top screen, which may end inside the
+// rounded interpolation area. Both projected sample footprints must fit.
+// Fade the 3D correction over the last few input texels to avoid a hard seam.
+static float made_border_support(float2 p, float2 shift, float2 size, float4 bounds) {
+    const float2 margin = (min(p - bounds.xy, bounds.zw - p) - abs(shift)) * size;
+    return smoothstep(0.5f, 3.0f, min(margin.x, margin.y));
+}
+
+// A coarse block flags possible errors, not every pixel in the block. Only
+// correct colors outside the range of the two motion-aligned samples. At a
+// moving tip the unshifted samples can both show the background.
+static float made_limit(float3 color, float3 cur, float3 old) {
+    const float3 limited = clamp(color, min(cur, old), max(cur, old));
+    return smoothstep(0.04f, 0.12f, made_color_gap(color, limited));
 }
 
 // Immediate 30-to-60 composition only. HUD and cuts retain their real-frame
@@ -1065,7 +1072,9 @@ fragment float4 made_repair_fs(PresentVOut in [[stage_in]], texture2d<float> now
                                texture2d<float> z_now [[texture(5)]],
                                texture2d<float> z_before [[texture(6)]],
                                texture2d<float> made [[texture(7)]],
-                               constant PresentUniforms& u [[buffer(1)]]) {
+                               texture2d<float> motion_flags [[texture(8)]],
+                               constant PresentUniforms& u [[buffer(1)]],
+                               constant float4& bounds [[buffer(2)]]) {
     constexpr sampler linear_s(filter::linear, address::clamp_to_edge);
     constexpr sampler nearest_s(filter::nearest, address::clamp_to_edge);
     const float2 p = in.tex_coord;
@@ -1106,7 +1115,11 @@ fragment float4 made_repair_fs(PresentVOut in [[stage_in]], texture2d<float> now
                 for (int i = 0; i < 4; ++i) {
                     const float2 d = float2((i & 1) != 0 ? 2.0f : -2.0f,
                                             (i & 2) != 0 ? 2.0f : -2.0f);
-                    const float2 other = motion.sample(nearest_s, p + d / size).rg;
+                    const float2 neighbor = p + d / size;
+                    if (made_border_support(neighbor, float2(0.0f), size, bounds) <= 0.0f) {
+                        continue;
+                    }
+                    const float2 other = motion.sample(nearest_s, neighbor).rg;
                     if (dot(other, other) > 1.0f) {
                         warp = made_candidate(motion, z_now, z_before, size, p, other, current_z);
                         if (warp.valid) {
@@ -1116,17 +1129,21 @@ fragment float4 made_repair_fs(PresentVOut in [[stage_in]], texture2d<float> now
                 }
             }
         }
+        float border = 1.0f;
+        bool hud_endpoint = false;
         if (separate_hud && (warp.valid || mask.r > hud)) {
             // Motion is zero under the HUD, so a covered current endpoint can
             // invalidate an otherwise good warp. Try the visible endpoint at
             // half the local motion, but only on the same depth layer.
             const float2 shift = warp.valid ? warp.shift : 0.5f * v / size;
-            if (!made_in_bounds(p, shift)) {
+            border = made_border_support(p, shift, size, bounds);
+            if (!made_in_bounds(p, shift) || border <= 0.0f) {
                 return float4(real, hud);
             }
             const bool covered_now = overlay.sample(linear_s, p - shift).g > 0.1f;
             const bool covered_before = overlay.sample(linear_s, p + shift).g > 0.1f;
             if (covered_now || covered_before) {
+                hud_endpoint = true;
                 if (covered_now && !covered_before && (!warp.valid || warp.old_weight > 0.0f) &&
                     made_depth_gap(current_z, z_before.sample(nearest_s, p + shift).r) < 0.5f) {
                     warp = MadeWarp{shift, 1.0f, true};
@@ -1139,10 +1156,10 @@ fragment float4 made_repair_fs(PresentVOut in [[stage_in]], texture2d<float> now
             }
         }
         if (!warp.valid) {
-            const float3 prior = before.sample(linear_s, uv).rgb;
             if (separate_hud) {
-                return made_limit(made.sample(linear_s, p).rgb, real, prior, edge, hud, amount);
+                return float4(real, hud);
             }
+            const float3 prior = before.sample(linear_s, uv).rgb;
             const float stable =
                 (1.0f - edge) * (1.0f - smoothstep(0.01f, 0.04f, made_color_gap(real, prior)));
             return float4(real, mix(hud, max(hud, amount), stable));
@@ -1157,11 +1174,36 @@ fragment float4 made_repair_fs(PresentVOut in [[stage_in]], texture2d<float> now
         const float3 cur = now.sample(linear_s, uv - offset).rgb;
         const float3 old = before.sample(linear_s, uv + offset).rgb;
         const float support = made_support(warp, cur, old);
-        if (separate_hud && support <= 0.0f && amount > hud) {
-            return made_limit(made.sample(linear_s, p).rgb, real, before.sample(linear_s, uv).rgb,
-                              edge, hud, amount);
+        float weight = (alpha - hud) * support;
+        if (separate_hud && !hud_endpoint && amount > mask.r) {
+            // Keep the HUD expansion separate. A trace of expanded coverage
+            // must not give the entire 3D repair block full confidence.
+            const float expanded = (mask.r - hud) * support;
+            float confidence = 0.0f;
+            // One visible surface is enough for a HUD edge, but moving
+            // geometry needs two consistent projections.
+            if (warp.old_weight == 0.5f && support > 0.0f) {
+                const float2 q = p - warp.shift;
+                const float2 r = p + warp.shift;
+                // With game vectors, zero can also mean a rejected match.
+                if (u.use_fill == 0 || motion_flags.sample(nearest_s, q).g <= 0.5f) {
+                    confidence = made_limit(made.sample(linear_s, p).rgb, cur, old);
+                }
+                if (confidence > 0.0f) {
+                    // A filtered vector that disagrees with the warp indicates
+                    // mixed surfaces at the silhouette. Keep depth point-sampled
+                    // so that the R32Float fallback needs no filter support.
+                    const float2 residual =
+                        motion.sample(linear_s, q).rg - 2.0f * warp.shift * size;
+                    const float depth_error = made_depth_gap(z_now.sample(nearest_s, q).r,
+                                                             z_before.sample(nearest_s, r).r);
+                    confidence *= (1.0f - smoothstep(0.25f, 4.0f, dot(residual, residual))) *
+                                  (1.0f - depth_error);
+                }
+            }
+            weight = mix(expanded, weight, confidence);
         }
-        const float weight = (alpha - hud) * support;
+        weight *= border;
         const float coverage = hud + weight;
         const float3 midpoint = mix(cur, old, warp.old_weight);
         return float4(mix(real, midpoint, weight / max(coverage, 0.0001f)), coverage);

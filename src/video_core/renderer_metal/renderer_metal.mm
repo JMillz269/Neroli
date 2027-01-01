@@ -6247,6 +6247,8 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                                          1.0f / full_height},
                         .fill_color = {fg_area_x / full_width, fg_area_y / full_height,
                                        fg_area_width / full_width, fg_area_height / full_height},
+                        // Only game vectors carry the matching uncertainty in mask_now.g.
+                        .use_fill = fx_motion_from_game ? 1 : 0,
                         .effect = fx_depth_pair ? (separate_hud ? 2 : 1) : 0,
                     };
                     [compose setRenderPipelineState:(repair != nil ? made_repair_pipeline
@@ -6260,6 +6262,16 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                         [compose setFragmentTexture:fx_depth_pair ? fx_previous_depth : fx_depth
                                             atIndex:6];
                         [compose setFragmentTexture:made_source atIndex:7];
+                        [compose setFragmentTexture:mask_now atIndex:8];
+                        // Exclude padding and the bottom screen from depth-based repair.
+                        f32 x, y, w, h;
+                        Layout::DisplayOrientation orientation;
+                        std::array<f32, 4> bounds{};
+                        if (TopScreenRect(layout, 1.0f, 1.0f, x, y, w, h, orientation)) {
+                            bounds = {std::max(x, 0.0f), std::max(y, 0.0f),
+                                      std::min(x + w, 1.0f), std::min(y + h, 1.0f)};
+                        }
+                        [compose setFragmentBytes:bounds.data() length:sizeof(bounds) atIndex:2];
                     }
                     [compose setViewport:MTLViewport{0.0, 0.0, full_width, full_height, 0.0, 1.0}];
                     [compose setVertexBytes:vertices.data()
