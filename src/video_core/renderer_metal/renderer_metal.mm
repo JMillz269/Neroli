@@ -1101,7 +1101,7 @@ private:
     std::chrono::steady_clock::time_point ahead_window{};
     u64 ahead_wait_ns{};
     u32 ahead_frames{};
-    u32 ahead_slow_frames{};
+    double ahead_time_scale{}; ///< Wall time over emulated time, summed over the frames
     u32 ahead_slow_seconds{};
     // Pictures with draws left out, kept back (HoldPicture).
     bool HoldPicture();
@@ -7611,10 +7611,8 @@ void RendererMetal::AdaptFramesAhead() {
         return;
     }
     ahead_frames++;
-    // Slower than the 3DS: this frame took more wall time than the emulated time it covers.
-    if (system.perf_stats->GetLastFrameTimeScale() > 1.03) {
-        ahead_slow_frames++;
-    }
+    // The wall time of the frames against the emulated time they cover.
+    ahead_time_scale += system.perf_stats->GetLastFrameTimeScale();
     const auto now = std::chrono::steady_clock::now();
     if (ahead_window.time_since_epoch().count() == 0) {
         ahead_window = now;
@@ -7623,25 +7621,29 @@ void RendererMetal::AdaptFramesAhead() {
     if (now - ahead_window < std::chrono::seconds{1}) {
         return;
     }
-    // Held back by the waits: most frames late while a quarter of a frame (of the 3DS's 59.8 Hz)
-    // or more went to waiting for the GPU on average. A loading screen is slow without waiting,
-    // a game that keeps up waits without being slow.
+    // Held back by the waits: more than 5% slower than the 3DS over the second while a quarter of a
+    // frame (of the 3DS's 59.8 Hz) or more went to waiting for the GPU on average. A loading screen
+    // is slow without waiting, a game that keeps up waits without being slow.
     constexpr double kFrameMs = 1000.0 / 59.83;
     const double wait_ms = static_cast<double>(ahead_wait_ns) / 1e6 / ahead_frames;
-    const bool slow = ahead_slow_frames * 2 > ahead_frames;
+    // By the average, not by how many frames were late: a game at 30 FPS waits in every other
+    // refresh, and with no more than half of them late Majora's Mask 3D stayed at 67% speed for
+    // 30 s (GPU clock lowered, 19 ms a frame).
+    const double scale = ahead_time_scale / ahead_frames;
+    const bool slow = scale > 1.05;
     ahead_slow_seconds = slow && wait_ms > kFrameMs * 0.25 ? ahead_slow_seconds + 1 : 0;
     if (ahead_slow_seconds >= 3) {
         two_frames_ahead = true;
         LOG_INFO(Render,
                  "Wait for GPU Each Frame: waiting for the GPU held the game back for 3 s ({:.1f} "
-                 "ms a frame, {} of {} frames late), it now runs two frames ahead of the GPU "
-                 "until the game is closed",
-                 wait_ms, ahead_slow_frames, ahead_frames);
+                 "ms a frame, at {:.0f}% speed), it now runs two frames ahead of the GPU until "
+                 "the game is closed",
+                 wait_ms, 100.0 / scale);
     }
     ahead_window = now;
     ahead_wait_ns = 0;
     ahead_frames = 0;
-    ahead_slow_frames = 0;
+    ahead_time_scale = 0.0;
 }
 
 bool RendererMetal::HoldPicture() {

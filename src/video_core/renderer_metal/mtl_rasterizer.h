@@ -178,6 +178,7 @@ private:
         Pica::Shader::Generator::MSL::VSVertexLayout layout{};
         Pica::Shader::Generator::VSPicaUniformData pica_data{};
         Pica::Shader::Generator::MSL::VSHardwareMotion hw_motion{};
+        u64 kind = 0; ///< HardwareMotionBaseKey: the draws of one mesh
     };
     std::vector<RedrawDraw> redraw_draws;
     id<MTLTexture> redraw_color = nil;
@@ -190,6 +191,7 @@ private:
         u32 moved = 0;    ///< Drawn half way
         u32 still = 0;    ///< Hardware draws with no positions of the frame before
         u32 software = 0; ///< Software path draws (drawn where they are)
+        u32 guessed = 0;  ///< Of those drawn half way, by their place in the order
         u32 not_ready = 0;
     } redraw_stats;
 

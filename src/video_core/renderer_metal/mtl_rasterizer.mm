@@ -1646,6 +1646,7 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
             record.layout = hw_draw->layout;
             record.pica_data = vs_pica_data;
             record.hw_motion = hw_motion;
+            record.kind = HardwareMotionBaseKey(hw_motion.count);
             record.hw_motion.viewport = {
                 static_cast<f32>(mtl_viewport.width * 0.5),
                 static_cast<f32>(mtl_viewport.height * 0.5),
@@ -3050,6 +3051,22 @@ void RasterizerMetal::EncodeRedraw(id<MTLTexture> color, id<MTLTexture> depth) {
             if (record.motion) {
                 // The same positions read, none written.
                 MSL::VSHardwareMotion motion = record.hw_motion;
+                // One of several of a mesh that cannot be told apart reads the positions of the
+                // one in its place in the order. With as many of them as in the frame before
+                // (all of this frame's are counted by now) the order has most likely not
+                // changed, and where it has, they were too close to tell apart: half way from
+                // that one rather than not moved at all, which stutters between real frames.
+                constexpr u32 GUESS = MSL::VS_MOTION_READ | MSL::VS_MOTION_UNSURE;
+                if ((motion.flags & (GUESS | MSL::VS_MOTION_NONE)) == GUESS) {
+                    const auto now = motion_draw_counts.find(record.kind);
+                    const auto before = motion_draw_counts_before.find(record.kind);
+                    if (now != motion_draw_counts.end() &&
+                        before != motion_draw_counts_before.end() &&
+                        now->second == before->second) {
+                        motion.flags &= ~MSL::VS_MOTION_UNSURE;
+                        redraw_stats.guessed++;
+                    }
+                }
                 moved = (motion.flags & (MSL::VS_MOTION_READ | MSL::VS_MOTION_NONE |
                                          MSL::VS_MOTION_UNSURE)) == MSL::VS_MOTION_READ;
                 motion.flags = (motion.flags & ~MSL::VS_MOTION_WRITE) | MSL::VS_MOTION_MIDPOINT;
@@ -3103,11 +3120,12 @@ void RasterizerMetal::EncodeRedraw(id<MTLTexture> color, id<MTLTexture> depth) {
     redraw_stats.draws += drawn;
     if (redraw_stats.pictures >= 120) {
         LOG_INFO(Render,
-                 "Redraw preview: {} pictures, {} draws: {} drawn half way, {} with no positions "
-                 "of the frame before, {} on the software path, {} more left out while their "
-                 "pipeline was built",
-                 redraw_stats.pictures, redraw_stats.draws, redraw_stats.moved, redraw_stats.still,
-                 redraw_stats.software, redraw_stats.not_ready);
+                 "Redraw preview: {} pictures, {} draws: {} drawn half way ({} of them by their "
+                 "place in the order), {} with no positions of the frame before, {} on the "
+                 "software path, {} more left out while their pipeline was built",
+                 redraw_stats.pictures, redraw_stats.draws, redraw_stats.moved,
+                 redraw_stats.guessed, redraw_stats.still, redraw_stats.software,
+                 redraw_stats.not_ready);
         redraw_stats = {};
     }
 }
