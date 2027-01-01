@@ -6121,6 +6121,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                         [compose setFragmentTexture:fx_depth atIndex:5];
                         [compose setFragmentTexture:fx_depth_pair ? fx_previous_depth : fx_depth
                                             atIndex:6];
+                        [compose setFragmentTexture:made_source atIndex:7];
                     }
                     [compose setViewport:MTLViewport{0.0, 0.0, full_width, full_height, 0.0, 1.0}];
                     [compose setVertexBytes:vertices.data()
