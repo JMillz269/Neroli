@@ -105,6 +105,8 @@ typedef NS_ENUM(NSInteger, AZPortraitLayoutOption) {
 @property(nonatomic) NSInteger taaSharpness;
 /// Diagnostic: the game's motion vectors drawn over the top screen.
 @property(nonatomic) BOOL showGameMotion;
+/// Display raw and finished MetalFX frames together for screen recording.
+@property(nonatomic) BOOL compareMetalFXFrames;
 /// Highest refresh rate of the display (UIScreen.maximumFramesPerSecond).
 @property(nonatomic) NSInteger displayRefreshRate;
 /// Display Refresh Rate is Automatic: with display sync and without frame generation the display

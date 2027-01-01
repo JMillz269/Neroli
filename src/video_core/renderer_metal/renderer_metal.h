@@ -250,6 +250,8 @@ struct QualityOptions {
     bool game_motion = false;
     /// Diagnostic: the game's motion vectors drawn over the top screen as colors.
     bool motion_view = false;
+    /// Display the raw interpolator output beside the finished 30-to-60 frame.
+    bool compare_metalfx_frames = false;
     /// Temporal jitter: the 3D picture shifts by less than a pixel each frame (another place of
     /// a sequence of 8), as a temporal scaler needs it. The game's motion vectors leave it out.
     /// Alone it makes the picture tremble; a test until the temporal scaler uses it.

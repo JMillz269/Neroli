@@ -322,6 +322,9 @@ final class AppSettings: ObservableObject {
     @Published var taaSharpness: Int { didSet { save(taaSharpness, "taaSharpness") } }
     /// Diagnostic: the game's motion vectors over the top screen.
     @Published var showGameMotion: Bool { didSet { save(showGameMotion, "showGameMotion") } }
+    @Published var compareMetalFXFrames: Bool {
+        didSet { save(compareMetalFXFrames, "compareMetalFXFrames") }
+    }
     @Published var frameGenerationMetalFX: Bool {
         didSet { save(frameGenerationMetalFX, "frameGenerationMetalFX") }
     }
@@ -586,6 +589,7 @@ final class AppSettings: ObservableObject {
         useMetal4 = value("useMetal4", false)
         taaSharpness = value("taaSharpness", 50)
         showGameMotion = value("showGameMotion", false)
+        compareMetalFXFrames = value("compareMetalFXFrames", false)
         frameGenerationAllGames = value("frameGenerationAllGames", false)
         shaderWaitMs = value("shaderWaitMs", 2)
         fastShaderMath = value("fastShaderMath", true)
@@ -771,6 +775,7 @@ final class AppSettings: ObservableObject {
         config.useMetal4 = useMetal4
         config.taaSharpness = taaSharpness
         config.showGameMotion = showGameMotion
+        config.compareMetalFXFrames = compareMetalFXFrames
         // The rate the display really runs at: the one chosen in the settings (never above what the
         // screen can do), or the fastest the screen can do with Automatic. The renderer paces
         // frames to its refreshes and decides from it whether 60 FPS games can be interpolated.

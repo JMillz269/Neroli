@@ -1084,6 +1084,7 @@ private:
                           (quality.temporal_aa || quality.frame_generation > 0 ||
                            configuration.showGameMotion || configuration.temporalJitter);
     quality.motion_view = configuration.gameMotion && configuration.showGameMotion;
+    quality.compare_metalfx_frames = configuration.compareMetalFXFrames && metalfx_frames;
     quality.shader_wait_us = static_cast<u32>(std::clamp<NSInteger>(configuration.shaderWaitMs, 0, 16)) * 1000;
     quality.max_anisotropy = static_cast<int>(configuration.anisotropy);
     Metal::SetQualityOptions(quality);

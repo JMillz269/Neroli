@@ -1268,9 +1268,13 @@ private:
     std::array<id<MTLTexture>, FG_COLORS_60> fg_color{};
     /// Made frames composed at full size, for display-driven pacing.
     std::array<id<MTLTexture>, FG_MADE> fg_made{};
+    // Diagnostic copies live as long as their matching made pictures in the pacer.
+    std::array<id<MTLTexture>, FG_MADE> fx_raw_frames{};
+    bool fx_comparison_logged = false;
     u32 fg_made_index{};
     /// One of them, made now if it is not there yet (PrepareFrameGenerationResources).
     id<MTLTexture> MadePicture(u32 index);
+    std::shared_ptr<const ScreenDraws> CompareFrames(id<MTLTexture> raw, id<MTLTexture> finished);
     /// The method the resources were made for (MetalFX's interpolator needs shader writes on the
     /// made frames), and the color picture of the previous real frame.
     bool fg_metalfx{false};
@@ -3602,6 +3606,8 @@ bool RendererMetal::PrepareFrameGenerationResources() {
         }
     }
     fg_made.fill(nil);
+    fx_raw_frames.fill(nil);
+    fx_comparison_logged = false;
 #if AZAHAR_HAS_METALFX
     fx_upscale_outputs.fill(nil);
 #endif
@@ -3625,6 +3631,53 @@ bool RendererMetal::PrepareFrameGenerationResources() {
     }
 #endif
     return true;
+}
+
+// Record two quads for the existing display pass. Only the interpolator output
+// needs a copy. The completed frame already lives in its own slot. For a real
+// frame both panels sample the same area so the layout stays stable in motion.
+std::shared_ptr<const ScreenDraws> RendererMetal::CompareFrames(id<MTLTexture> raw,
+                                                                id<MTLTexture> finished) {
+    AzaharScreenRecorder* recorder = [AzaharScreenRecorder new];
+    recorder->screens = std::make_shared<ScreenDraws>();
+    recorder->screens->background = MTLClearColorMake(0, 0, 0, 1);
+    const f32 width = static_cast<f32>(fg_layout_width);
+    const f32 height = static_cast<f32>(fg_layout_height);
+    const bool horizontal = width * fg_area_height >= height * fg_area_width;
+    const f32 dx = horizontal ? width * 0.5f : 0.0f;
+    const f32 dy = horizontal ? 0.0f : height * 0.5f;
+    const f32 scale = std::min((width - dx) / fg_area_width, (height - dy) / fg_area_height);
+    const f32 w = fg_area_width * scale;
+    const f32 h = fg_area_height * scale;
+    const f32 x = (width - dx - w) * 0.5f;
+    const f32 y = (height - dy - h) * 0.5f;
+    for (int i = 0; i < 2; ++i) {
+        const bool source = i == 0 && raw != nil;
+        EncodeRect((id<MTLRenderCommandEncoder>)(id)recorder, present_pipeline, present_samplers[0],
+                   source ? raw : finished, width, height, x + i * dx, y + i * dy, w, h,
+                   source ? 0.0f : fg_area_x / width, source ? 0.0f : fg_area_y / height,
+                   source ? 1.0f : (fg_area_x + fg_area_width) / width,
+                   source ? 1.0f : (fg_area_y + fg_area_height) / height);
+    }
+    if (raw != nil) {
+        // A small cyan tick identifies generated frames even when both views
+        // look alike. The preceding draw already bound the pipeline and sampler.
+        const f32 cx = width * 0.5f;
+        const f32 unit = std::min(width, height) * 0.01f;
+        const std::array<ScreenRectVertex, 4> tick{{
+            ScreenRectVertex(cx - 2 * unit, unit, 0, 0),
+            ScreenRectVertex(cx + 2 * unit, unit, 1, 0),
+            ScreenRectVertex(cx - 2 * unit, 2 * unit, 0, 1),
+            ScreenRectVertex(cx + 2 * unit, 2 * unit, 1, 1),
+        }};
+        const PresentUniforms uniforms = {
+            .o_resolution = {width, height, 1.0f / width, 1.0f / height},
+            .fill_color = {0.0f, 0.9f, 1.0f, 1.0f},
+            .use_fill = 1,
+        };
+        DrawQuad((id<MTLRenderCommandEncoder>)(id)recorder, tick, finished, uniforms);
+    }
+    return recorder->screens;
 }
 
 id<MTLTexture> RendererMetal::MadePicture(u32 index) {
@@ -5759,6 +5812,8 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
     id<MTLCommandBuffer> fx_buffer = nil;
     /// The made frame written down for the display link to put together, instead of a picture.
     std::shared_ptr<const ScreenDraws> made_screens;
+    const bool compare = !sixty && paced && fg_metalfx && GetQualityOptions().compare_metalfx_frames;
+    id<MTLTexture> raw_frame = nil;
     if (fg_order->reset_history.exchange(false, std::memory_order_relaxed)) {
         fx_reset = true;
         fx_small_frame = {~0ULL, ~0ULL};
@@ -5853,6 +5908,30 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             use_fx = EncodeMetalFX(fx_buffer, in_current, in_previous, out, delta);
             if (use_fx) {
                 EndFxStage(fx_buffer, 2);
+            }
+            if (use_fx && compare && fx_metal4) {
+                // Capture before spatial scaling and repair. The shared MetalFX
+                // output may be overwritten before the display link runs.
+                __strong id<MTLTexture>& slot = fx_raw_frames[made_slot];
+                if (slot == nil || slot.width != out.width || slot.height != out.height ||
+                    slot.pixelFormat != out.pixelFormat) {
+                    MTLTextureDescriptor* raw_desc = [MTLTextureDescriptor
+                        texture2DDescriptorWithPixelFormat:out.pixelFormat
+                                                     width:out.width
+                                                    height:out.height
+                                                 mipmapped:NO];
+                    raw_desc.usage = MTLTextureUsageShaderRead;
+                    raw_desc.storageMode = MTLStorageModePrivate;
+                    slot = [out.device newTextureWithDescriptor:raw_desc];
+                }
+                if (slot != nil) {
+                    id<MTLBlitCommandEncoder> capture = [fx_buffer blitCommandEncoder];
+                    if (capture != nil) {
+                        [capture copyFromTexture:out toTexture:slot];
+                        [capture endEncoding];
+                        raw_frame = slot;
+                    }
+                }
             }
             id<MTLTexture> made_source = shrink ? fx_small_out : fx_full_out;
             bool on_display = false;
@@ -6312,6 +6391,21 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
     // (Not for a frame the display link puts together, and none is needed without a made one.)
     id<MTLTexture> made_texture =
         (use_fx || make_vt) && !made_screens ? MadePicture(fg_made_index) : nil;
+    std::shared_ptr<const ScreenDraws> real_screens;
+    if (compare && fx_metal4 && !make_vt && (!use_fx || (raw_frame != nil && made_texture != nil))) {
+        if (use_fx) {
+            made_screens = CompareFrames(raw_frame, made_texture);
+            if (!fx_comparison_logged) {
+                LOG_INFO(Render, "MetalFX comparison: raw {}x{} first, finished frame second. "
+                                 "Game motion enabled {}, optical flow enabled {}, game depth enabled {}",
+                         raw_frame.width, raw_frame.height, GetQualityOptions().game_motion,
+                         GetQualityOptions().frame_generation_flow,
+                         GetQualityOptions().frame_generation_depth);
+                fx_comparison_logged = true;
+            }
+        }
+        real_screens = CompareFrames(nil, current);
+    }
     id<MTLRenderPipelineState> color_pipeline = present_pipeline;
     id<MTLSamplerState> color_sampler = present_samplers[0];
     id<MTLRenderPipelineState> ycbcr_pipeline = fg_from_ycbcr;
@@ -6347,7 +6441,9 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             made = made && (made_screens != nullptr || made_texture != nil);
             DisplayPacer::Frame between{made_texture, width, height, nil, 0};
             between.screens = made_screens;
-            pacer->Push(made ? &between : nullptr, {current, width, height, nil, 0}, interval);
+            DisplayPacer::Frame real{current, width, height, nil, 0};
+            real.screens = real_screens;
+            pacer->Push(made ? &between : nullptr, std::move(real), interval);
             return;
         }
         // With the Metal 4 renderer on frame generation's own Metal 4 lane (this runs one frame
