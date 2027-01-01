@@ -59,6 +59,7 @@
     config.antiAliasing = 0;
     config.waitForGPU = YES;
     config.gpuPassTiming = NO;
+    config.redrawPreview = NO;
     config.gpuCostProbe = NO;
     config.temporalJitter = NO;
     config.taaJitterPercent = 100;

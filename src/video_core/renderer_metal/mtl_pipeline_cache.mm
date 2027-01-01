@@ -669,7 +669,7 @@ PipelineCache::ShaderHandle PipelineCache::UseVertexShader(const Pica::RegsInter
                                    static_cast<u64>(half_interpolants),
                                    static_cast<u64>(fragment_quaternion_fix));
     if (motion) {
-        hash = Common::HashCombine(hash, 0x3071'0700'0000'0e00ULL);
+        hash = Common::HashCombine(hash, 0x3071'0700'0000'0e01ULL);
     }
     // The program is made for the values of the bool uniforms its flow control tests, which do
     // not change within a draw (with Draw Optimizations): its branches are then constants for

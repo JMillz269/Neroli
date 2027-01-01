@@ -142,6 +142,61 @@ private:
      */
     bool Draw(HardwareDraw* hw_draw = nullptr);
 
+    /// A draw of the frame, kept to be made once more for the in-between picture. Textures and
+    /// buffers are read again when it is replayed, as they are then.
+    struct RedrawDraw {
+        id<MTLTexture> color = nil; ///< nil for a draw that only touches depth and stencil
+        id<MTLTexture> depth = nil;
+        u64 depth_clears = 0; ///< Scheduler::DepthClears of `depth` at the draw
+        PipelineKey key{};
+        PipelineCache::ShaderHandle vertex;
+        PipelineCache::ShaderHandle fragment;
+        id<MTLDepthStencilState> depth_stencil = nil;
+        MTLWinding winding{};
+        MTLCullMode cull{};
+        u32 stencil_reference = 0;
+        std::array<f32, 4> blend_color{};
+        MTLViewport viewport{};
+        MTLScissorRect scissor{};
+        bool depth_in_vs = false;
+        Pica::Shader::Generator::MSL::VSDepthData depth_data{};
+        Pica::Shader::Generator::VSUniformData vs_data{};
+        Pica::Shader::Generator::FSUniformData fs_data{};
+        std::array<id<MTLTexture>, 10> textures{};
+        std::array<id<MTLSamplerState>, 10> samplers{};
+        bool hardware = false;
+        bool indexed = false;
+        bool direct = false;
+        bool strip = false;
+        bool motion = false;
+        u32 vertex_offset = 0; ///< Software path: where its vertices are
+        u32 data_offset = 0;   ///< Hardware path
+        u32 index_offset = 0;
+        u32 num_vertices = 0;
+        u32 first_vertex = 0;
+        u32 vertex_count = 0;
+        Pica::Shader::Generator::MSL::VSVertexLayout layout{};
+        Pica::Shader::Generator::VSPicaUniformData pica_data{};
+        Pica::Shader::Generator::MSL::VSHardwareMotion hw_motion{};
+    };
+    std::vector<RedrawDraw> redraw_draws;
+    id<MTLTexture> redraw_color = nil;
+    id<MTLTexture> redraw_depth = nil;
+    id<MTLDepthStencilState> redraw_no_depth = nil;
+    /// Since the last log line.
+    struct RedrawStats {
+        u32 pictures = 0;
+        u32 draws = 0;
+        u32 moved = 0;    ///< Drawn half way
+        u32 still = 0;    ///< Hardware draws with no positions of the frame before
+        u32 software = 0; ///< Software path draws (drawn where they are)
+        u32 not_ready = 0;
+    } redraw_stats;
+
+    /// Draws the recorded draws of the picture in `color` (depth `depth`) again, half way from the
+    /// frame before, and puts the result into `color` in place of the picture.
+    void EncodeRedraw(id<MTLTexture> color, id<MTLTexture> depth);
+
 private:
     Scheduler& scheduler;
     TextureRuntime runtime;

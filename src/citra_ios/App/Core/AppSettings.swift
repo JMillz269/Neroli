@@ -362,6 +362,7 @@ final class AppSettings: ObservableObject {
     @Published var waitForGPU: Bool { didSet { save(waitForGPU, "waitForGPU") } }
     /// GPU timestamps per render pass in the log (diagnostic).
     @Published var gpuPassTiming: Bool { didSet { save(gpuPassTiming, "gpuPassTiming") } }
+    @Published var redrawPreview: Bool { didSet { save(redrawPreview, "redrawPreview") } }
     /// Diagnostic: leaves out one group of draws after another, see AZConfiguration.
     @Published var gpuCostProbe: Bool { didSet { save(gpuCostProbe, "gpuCostProbe") } }
     /// Diagnostic: the 3D picture shifts by less than a pixel each frame (for a temporal scaler).
@@ -614,6 +615,7 @@ final class AppSettings: ObservableObject {
         antiAliasing = value("antiAliasing", 0)
         waitForGPU = value("waitForGPU", true)
         gpuPassTiming = value("gpuPassTiming", false)
+        redrawPreview = value("redrawPreview", false)
         gpuCostProbe = value("gpuCostProbe", false)
         temporalJitter = value("temporalJitter", false)
         dumpShaders = value("dumpShaders", false)
@@ -812,6 +814,7 @@ final class AppSettings: ObservableObject {
         config.antiAliasing = antiAliasing
         config.waitForGPU = waitForGPU
         config.gpuPassTiming = gpuPassTiming
+        config.redrawPreview = redrawPreview
         config.gpuCostProbe = gpuCostProbe
         config.temporalJitter = temporalJitter
         config.dumpShaders = dumpShaders

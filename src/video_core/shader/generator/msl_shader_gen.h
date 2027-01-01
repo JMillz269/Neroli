@@ -283,6 +283,10 @@ constexpr u32 VS_MOTION_NONE = 4;
 /// Its motion is a guess (the positions of another draw of its kind, or none, see
 /// RasterizerMetal): marked for temporal anti-aliasing's reactive mask (motion_before.w).
 constexpr u32 VS_MOTION_UNSURE = 8;
+/// Draw the vertex half way between the position it had in the frame before and this one (the
+/// in-between picture, see RasterizerMetal::EncodeRedraw). With VS_MOTION_READ; draws whose
+/// motion is not known (VS_MOTION_NONE, VS_MOTION_UNSURE) stay where they are.
+constexpr u32 VS_MOTION_MIDPOINT = 16;
 
 /**
  * Generates a hardware vertex shader from the PICA vertex shader program. Returns an empty string

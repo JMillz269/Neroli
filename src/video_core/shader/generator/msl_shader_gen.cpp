@@ -2790,6 +2790,12 @@ vertex VSOutput {}(uint vid [[vertex_id]], constant VSUniforms& vs [[buffer({})]
     // Without the temporal jitter of the fragment's position, see GenerateTrivialVertexShader.
     out.motion_before.xy += float2(vs_depth.jitter.x * motion.viewport.x,
                                    -vs_depth.jitter.y * motion.viewport.y) * prev_clip.w;
+    // The in-between picture (VS_MOTION_MIDPOINT): only positions read for this very draw
+    // (flags 2, without 4 and 8) are moved.
+    if ((motion.flags & 16u) != 0u && (motion.flags & 14u) == 2u) {
+        out.position = (prev_clip + clip_pos) * 0.5f;
+        out.position.xy += vs_depth.jitter * out.position.w;
+    }
     if ((motion.flags & 4u) != 0u) {
         // No motion of its own known (VS_MOTION_NONE): a layer keeps the one behind it.
         out.motion_before = float4(0.0f);

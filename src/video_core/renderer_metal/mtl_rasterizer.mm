@@ -1094,8 +1094,10 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
     // again each frame (its pixels keep the motion behind them all the same).
     const bool hw_covering_layer = hw_draw != nullptr && covering_layer;
     const bool hw_layer = motion_output == 3 || hw_covering_layer;
+    // The in-between picture moves every draw it can, also those without motion of their own.
+    const bool redraw = GetQualityOptions().redraw_preview && !shadow_rendering;
     if (hw_draw != nullptr && hw_draw->motion &&
-        (motion_output == 1 || motion_output == 3 || hw_covering_layer)) {
+        (motion_output == 1 || motion_output == 3 || hw_covering_layer || redraw)) {
         using namespace Pica::Shader::Generator::MSL;
         const u32 count =
             hw_draw->vertex_info.vs_input_index_max - hw_draw->vertex_info.vs_input_index_min + 1;
@@ -1595,6 +1597,62 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
         }
     };
     draw();
+    if (redraw && redraw_draws.size() < 3000) {
+        RedrawDraw& record = redraw_draws.emplace_back();
+        record.color = framebuffer->Attachment(SurfaceType::Color);
+        record.depth = framebuffer->Attachment(SurfaceType::Depth);
+        record.depth_clears = record.depth != nil ? scheduler.DepthClears(record.depth) : 0;
+        // Without the motion attachment, and its fragment shader without the outputs for it.
+        record.key = key;
+        record.key.motion = 0;
+        record.key.motion_wide = 0;
+        record.key.samples = 0;
+        if (!traits.no_fragment) {
+            record.fragment =
+                pipeline_cache.UseFragmentShader(regs, user_config, has_color, has_depth, 0, false);
+            record.key.fs_hash = PipelineCache::HashOf(record.fragment);
+        }
+        record.vertex = hw_draw ? hw_draw->vertex : pipeline_cache.TrivialVertexShader(false);
+        record.key.vs_hash = PipelineCache::HashOf(record.vertex);
+        record.depth_stencil = depth_stencil;
+        record.winding = winding;
+        record.cull = cull;
+        record.stencil_reference = stencil_reference;
+        record.blend_color = blend_color_array;
+        record.viewport = mtl_viewport;
+        record.scissor = mtl_scissor;
+        record.depth_in_vs = depth_in_vs;
+        record.depth_data = depth_data;
+        record.depth_data.jitter_x = 0.0f;
+        record.depth_data.jitter_y = 0.0f;
+        record.vs_data = vs_data;
+        record.fs_data = fs_data;
+        for (u32 slot = 0; slot < texture_bindings.size(); slot++) {
+            record.textures[slot] = texture_bindings[slot].texture;
+            record.samplers[slot] = texture_bindings[slot].sampler;
+        }
+        record.vertex_offset = vertex_offset;
+        record.vertex_count = vertex_count;
+        if (hw_draw) {
+            record.hardware = true;
+            record.indexed = hw_draw->is_indexed;
+            record.direct = hw_draw->direct;
+            record.strip = hw_draw->strip;
+            record.motion = hw_draw->motion;
+            record.data_offset = hw_draw->data_offset;
+            record.index_offset = hw_draw->layout.index_offset;
+            record.num_vertices = regs.pipeline.num_vertices;
+            record.first_vertex = regs.pipeline.vertex_offset;
+            record.layout = hw_draw->layout;
+            record.pica_data = vs_pica_data;
+            record.hw_motion = hw_motion;
+            record.hw_motion.viewport = {
+                static_cast<f32>(mtl_viewport.width * 0.5),
+                static_cast<f32>(mtl_viewport.height * 0.5),
+                static_cast<f32>(mtl_viewport.originX + mtl_viewport.width * 0.5),
+                static_cast<f32>(mtl_viewport.originY + mtl_viewport.height * 0.5)};
+        }
+    }
     // The other placements of a wrapped viewport: the same draw at another place.
     for (std::size_t i = 1; i < placements.size(); ++i) {
         const auto& [other, scissor] = placements[i];
@@ -2432,8 +2490,9 @@ RasterizerMetal::ShownPicture RasterizerMetal::FindShownPicture(PAddr framebuffe
 
 bool RasterizerMetal::CollectMotion() const {
     const auto& options = GetQualityOptions();
-    return options.game_motion || (frame_generation_mask && options.frame_generation > 0 &&
-                                   options.frame_generation_metalfx);
+    return options.game_motion || options.redraw_preview ||
+           (frame_generation_mask && options.frame_generation > 0 &&
+            options.frame_generation_metalfx);
 }
 
 bool RasterizerMetal::SnapshotsWanted() const {
@@ -2827,6 +2886,232 @@ void RasterizerMetal::EndMotionFrame() {
     }
 }
 
+void RasterizerMetal::EncodeRedraw(id<MTLTexture> color, id<MTLTexture> depth) {
+    using namespace Pica::Shader::Generator;
+    if (color == nil || depth == nil || redraw_draws.empty()) {
+        return;
+    }
+    id<MTLDevice> device = vertex_buffer.Handle().device;
+    const auto twin = [device](id<MTLTexture> of, __strong id<MTLTexture>& texture) {
+        if (texture != nil && texture.width == of.width && texture.height == of.height &&
+            texture.pixelFormat == of.pixelFormat) {
+            return;
+        }
+        MTLTextureDescriptor* descriptor =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:of.pixelFormat
+                                                               width:of.width
+                                                              height:of.height
+                                                           mipmapped:NO];
+        descriptor.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        descriptor.storageMode = MTLStorageModePrivate;
+        texture = [device newTextureWithDescriptor:descriptor];
+    };
+    twin(color, redraw_color);
+    twin(depth, redraw_depth);
+    if (redraw_color == nil || redraw_depth == nil) {
+        return;
+    }
+    if (redraw_no_depth == nil) {
+        MTLDepthStencilDescriptor* descriptor = [MTLDepthStencilDescriptor new];
+        descriptor.depthCompareFunction = MTLCompareFunctionAlways;
+        descriptor.depthWriteEnabled = NO;
+        redraw_no_depth = [device newDepthStencilStateWithDescriptor:descriptor];
+    }
+    const bool has_stencil = depth.pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
+    // The far end of the depth: what the depth tests of this picture start from.
+    double far_depth = 1.0;
+    for (const auto& candidate : depth_candidates) {
+        if (candidate.depth == depth && candidate.greater > candidate.less) {
+            far_depth = 0.0;
+        }
+    }
+
+    id<MTLRenderCommandEncoder> encoder = nil;
+    u64 cleared = 0;
+    u32 drawn = 0;
+    for (const RedrawDraw& record : redraw_draws) {
+        const bool into_picture = record.color == color || record.color == nil;
+        if (!into_picture || (record.depth != depth && record.depth != nil) ||
+            (record.color == nil && record.depth == nil)) {
+            continue;
+        }
+        PipelineKey key = record.key;
+        key.color_format = static_cast<u32>(color.pixelFormat);
+        key.depth_format = static_cast<u32>(depth.pixelFormat);
+        key.stencil_format =
+            static_cast<u32>(has_stencil ? depth.pixelFormat : MTLPixelFormatInvalid);
+        if (record.color == nil) {
+            key.write_mask = static_cast<u8>(MTLColorWriteMaskNone);
+            key.blend_enable = 0;
+        }
+        id<MTLRenderPipelineState> pipeline =
+            pipeline_cache.GetPipeline(key, record.vertex, record.fragment, false);
+        if (pipeline == nil) {
+            redraw_stats.not_ready++;
+            continue;
+        }
+        // The game cleared its depth buffer between these draws (the other eye's picture, or a
+        // layer drawn over the scene): so does the in-between picture.
+        const bool clear_depth =
+            encoder != nil && record.depth != nil && record.depth_clears != cleared;
+        if (encoder == nil || clear_depth) {
+            MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            pass.colorAttachments[0].texture = redraw_color;
+            pass.colorAttachments[0].loadAction =
+                encoder == nil ? MTLLoadActionClear : MTLLoadActionLoad;
+            pass.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+            pass.depthAttachment.texture = redraw_depth;
+            pass.depthAttachment.loadAction = MTLLoadActionClear;
+            pass.depthAttachment.clearDepth = far_depth;
+            pass.depthAttachment.storeAction = MTLStoreActionStore;
+            if (has_stencil) {
+                pass.stencilAttachment.texture = redraw_depth;
+                pass.stencilAttachment.loadAction = MTLLoadActionClear;
+                pass.stencilAttachment.clearStencil = 0;
+                pass.stencilAttachment.storeAction = MTLStoreActionStore;
+            }
+            encoder = scheduler.BeginRendering(pass);
+            [encoder setFragmentBuffer:texture_lf_buffer.Handle()
+                                offset:0
+                               atIndex:MSL::FS_BUFFER_LUT_LF];
+            [encoder setFragmentBuffer:texture_buffer.Handle()
+                                offset:0
+                               atIndex:MSL::FS_BUFFER_LUT_RG];
+            [encoder setFragmentBuffer:texture_buffer.Handle()
+                                offset:0
+                               atIndex:MSL::FS_BUFFER_LUT_RGBA];
+            if (lut_texture != nil) {
+                [encoder setFragmentTexture:lut_texture atIndex:MSL::FS_TEXTURE_LIGHTING_LUT];
+            }
+        }
+        if (record.depth != nil) {
+            cleared = record.depth_clears;
+        }
+
+        [encoder setRenderPipelineState:pipeline];
+        [encoder setDepthStencilState:record.depth != nil ? record.depth_stencil : redraw_no_depth];
+        [encoder setFrontFacingWinding:record.winding];
+        [encoder setCullMode:record.cull];
+        [encoder setStencilReferenceValue:record.stencil_reference];
+        [encoder setBlendColorRed:record.blend_color[0]
+                            green:record.blend_color[1]
+                             blue:record.blend_color[2]
+                            alpha:record.blend_color[3]];
+        [encoder setViewport:record.viewport];
+        [encoder setScissorRect:record.scissor];
+        [encoder
+            setDepthClipMode:record.depth_in_vs ? MTLDepthClipModeClamp : MTLDepthClipModeClip];
+        [encoder setVertexBytes:&record.depth_data
+                         length:sizeof(record.depth_data)
+                        atIndex:MSL::VS_BUFFER_DEPTH];
+        [encoder setVertexBytes:&record.vs_data
+                         length:sizeof(record.vs_data)
+                        atIndex:MSL::VS_BUFFER_UNIFORMS];
+        [encoder setFragmentBytes:&record.fs_data
+                           length:sizeof(record.fs_data)
+                          atIndex:MSL::FS_BUFFER_UNIFORMS];
+        for (u32 slot = 0; slot < record.textures.size(); slot++) {
+            if (record.textures[slot] != nil) {
+                [encoder setFragmentTexture:record.textures[slot] atIndex:slot];
+            }
+        }
+        if (record.samplers[MSL::FS_TEXTURE_0] != nil) {
+            [encoder setFragmentSamplerState:record.samplers[MSL::FS_TEXTURE_0]
+                                     atIndex:MSL::FS_SAMPLER_0];
+        }
+        if (record.samplers[MSL::FS_TEXTURE_1] != nil) {
+            [encoder setFragmentSamplerState:record.samplers[MSL::FS_TEXTURE_1]
+                                     atIndex:MSL::FS_SAMPLER_1];
+        }
+        if (record.samplers[MSL::FS_TEXTURE_2] != nil) {
+            [encoder setFragmentSamplerState:record.samplers[MSL::FS_TEXTURE_2]
+                                     atIndex:MSL::FS_SAMPLER_2];
+        }
+        if (!record.hardware) {
+            [encoder setVertexBuffer:vertex_buffer.Handle()
+                              offset:record.vertex_offset
+                             atIndex:MSL::VS_BUFFER_VERTEX_BASE];
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle
+                        vertexStart:0
+                        vertexCount:record.vertex_count];
+            redraw_stats.software++;
+        } else {
+            [encoder setVertexBuffer:vertex_buffer.Handle()
+                              offset:record.data_offset
+                             atIndex:MSL::VS_BUFFER_VERTEX_DATA];
+            [encoder setVertexBytes:&record.layout
+                             length:sizeof(record.layout)
+                            atIndex:MSL::VS_BUFFER_VERTEX_LAYOUT];
+            [encoder setVertexBytes:&record.pica_data
+                             length:sizeof(record.pica_data)
+                            atIndex:MSL::VS_BUFFER_PICA_UNIFORMS];
+            bool moved = false;
+            if (record.motion) {
+                // The same positions read, none written.
+                MSL::VSHardwareMotion motion = record.hw_motion;
+                moved = (motion.flags & (MSL::VS_MOTION_READ | MSL::VS_MOTION_NONE |
+                                         MSL::VS_MOTION_UNSURE)) == MSL::VS_MOTION_READ;
+                motion.flags = (motion.flags & ~MSL::VS_MOTION_WRITE) | MSL::VS_MOTION_MIDPOINT;
+                [encoder setVertexBytes:&motion
+                                 length:sizeof(motion)
+                                atIndex:MSL::VS_BUFFER_MOTION_VIEWPORT];
+                [encoder setVertexBuffer:hw_motion_buffer != nil ? hw_motion_buffer
+                                                                 : vertex_buffer.Handle()
+                                  offset:0
+                                 atIndex:MSL::VS_BUFFER_MOTION_POSITIONS];
+            }
+            (moved ? redraw_stats.moved : redraw_stats.still)++;
+            if (!record.direct) {
+                [encoder drawPrimitives:MTLPrimitiveTypeTriangle
+                            vertexStart:0
+                            vertexCount:record.vertex_count];
+            } else {
+                const MTLPrimitiveType primitive =
+                    record.strip ? MTLPrimitiveTypeTriangleStrip : MTLPrimitiveTypeTriangle;
+                if (record.indexed) {
+                    [encoder drawIndexedPrimitives:primitive
+                                        indexCount:record.num_vertices
+                                         indexType:MTLIndexTypeUInt16
+                                       indexBuffer:vertex_buffer.Handle()
+                                 indexBufferOffset:record.data_offset + record.index_offset];
+                } else {
+                    [encoder drawPrimitives:primitive
+                                vertexStart:record.first_vertex
+                                vertexCount:record.num_vertices];
+                }
+            }
+        }
+        drawn++;
+    }
+    if (drawn == 0) {
+        return;
+    }
+    // In place of the picture, for the copy to the screen that follows.
+    [scheduler.BlitEncoder() copyFromTexture:redraw_color
+                                 sourceSlice:0
+                                 sourceLevel:0
+                                sourceOrigin:MTLOriginMake(0, 0, 0)
+                                  sourceSize:MTLSizeMake(color.width, color.height, 1)
+                                   toTexture:color
+                            destinationSlice:0
+                            destinationLevel:0
+                           destinationOrigin:MTLOriginMake(0, 0, 0)];
+    scheduler.NoteWritten(color, "redraw preview");
+
+    redraw_stats.pictures++;
+    redraw_stats.draws += drawn;
+    if (redraw_stats.pictures >= 120) {
+        LOG_INFO(Render,
+                 "Redraw preview: {} pictures, {} draws: {} drawn half way, {} with no positions "
+                 "of the frame before, {} on the software path, {} more left out while their "
+                 "pipeline was built",
+                 redraw_stats.pictures, redraw_stats.draws, redraw_stats.moved, redraw_stats.still,
+                 redraw_stats.software, redraw_stats.not_ready);
+        redraw_stats = {};
+    }
+}
+
 void RasterizerMetal::EndPicture() {
     frame_jitter = temporal_jitter;
     picture_frame++;
@@ -2921,6 +3206,11 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
     // into the next frame of motion, in the same place in each.
     const bool picture_ends = top_picture;
     if (picture_ends) {
+        // Before the copy that takes the picture to the screen.
+        if (GetQualityOptions().redraw_preview) {
+            EncodeRedraw(best->color, best->depth);
+        }
+        redraw_draws.clear();
         EndPicture();
     }
     if (top_picture) {

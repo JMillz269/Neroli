@@ -1032,6 +1032,7 @@ private:
     quality.defer_clears = configuration.deferClears;
     quality.wait_for_gpu = configuration.waitForGPU;
     quality.gpu_pass_timing = configuration.gpuPassTiming;
+    quality.redraw_preview = configuration.redrawPreview;
     quality.cost_probe = configuration.gpuCostProbe;
     // Temporal anti-aliasing takes the jittered picture and the game's motion. MetalFX Temporal
     // upscaling is temporal anti-aliasing at the size the top screen is shown at.
