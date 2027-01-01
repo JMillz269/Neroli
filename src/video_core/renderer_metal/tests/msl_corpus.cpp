@@ -312,6 +312,8 @@ int main(int argc, char** argv) {
         metal_config.motion_output = static_cast<u8>(rng() % 4);
         metal_config.motion_contribution = static_cast<u8>(rng() % 5);
         metal_config.motion_untested = (rng() % 2) == 0;
+        metal_config.capture_hud_background =
+            metal_config.has_color_attachment && metal_config.motion_output == 3 && (i % 2) == 0;
 
         Write(out_dir, "fs_random_" + std::to_string(i) + ".metal",
               MSL::GenerateFragmentShader(config, user, profile, metal_config));
@@ -324,6 +326,15 @@ int main(int argc, char** argv) {
         const FSConfig config{regs};
         Write(out_dir, "fs_default.metal",
               MSL::GenerateFragmentShader(config, {}, profile, MSL::MetalFSConfig{}));
+
+        // Always compile the pre-HUD color fetch, even with a small random corpus.
+        MSL::MetalFSConfig hud{};
+        hud.has_depth_attachment = false;
+        hud.motion_output = 3;
+        hud.motion_untested = true;
+        hud.capture_hud_background = true;
+        Write(out_dir, "fs_hud_background.metal",
+              MSL::GenerateFragmentShader(config, {}, profile, hud));
     }
 
     // Hardware vertex shaders translated from random PICA programs.

@@ -117,7 +117,8 @@ public:
     /// seen before. Compilation happens when a pipeline using it is built.
     ShaderHandle UseFragmentShader(const Pica::RegsInternal& regs,
                                    const Pica::Shader::UserConfig& user, bool has_color_attachment,
-                                   bool has_depth_attachment, u8 motion_output = 0);
+                                   bool has_depth_attachment, u8 motion_output = 0,
+                                   bool capture_hud_background = false);
 
     /**
      * Returns the hardware vertex program translated from the current PICA vertex shader. Returns

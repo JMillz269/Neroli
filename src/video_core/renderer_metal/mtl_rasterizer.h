@@ -51,6 +51,7 @@ struct ScreenInfo {
     /// was in the frame before, in normalized device coordinates of the buffer it was drawn in),
     /// laid out like `depth` (`depth_texcoords`); nil when not known.
     id<MTLTexture> motion = nil;
+    bool hud_background = false; ///< This motion snapshot may carry pre-HUD color.
     /// The color buffer the game drew the screen's 3D picture in (with `depth`), nil when not
     /// known: temporal anti-aliasing jitters only the draws into it.
     id<MTLTexture> scene_color = nil;
@@ -225,6 +226,7 @@ private:
         u32 draws = 0;
         id<MTLTexture> motion = nil; ///< Copy of the motion vectors, when the game's are on
         bool has_motion = false;
+        bool hud_background = false;
         id<MTLTexture> scene_color = nil; ///< The color buffer the picture was drawn in
         std::array<f32, 2> jitter{}; ///< The temporal jitter it was drawn with
         u64 picture = 0;             ///< Which picture it is (a new number at each fresh copy)
@@ -249,8 +251,9 @@ public:
     bool EndOverlayFrame();
     // HUD marks share the game's motion attachment. Collect it for slow MetalFX games
     // even when optical flow supplies the vectors passed to the interpolator.
-    void SetFrameGenerationMask(bool enabled) {
+    void SetFrameGenerationMask(bool enabled, bool capture_background) {
         frame_generation_mask = enabled;
+        capture_hud_background = enabled && capture_background;
     }
     bool CollectMotion() const;
     /// The picture a screen shows from `framebuffer`: a number of its own (each display transfer
@@ -411,6 +414,7 @@ private:
     /// (60 times a second), a game at 30 FPS draws a new frame at every other one.
     u32 draws_this_frame = 0;
     bool frame_generation_mask = false;
+    bool capture_hud_background = false;
 
     // The game's motion vectors (QualityOptions::game_motion), software vertex path.
     /// The motion texture of a color buffer (RG16Float, its size), cleared once a frame.
@@ -430,6 +434,7 @@ private:
         /// that is over the picture (text, menus, HUDs) and gets the 2D mark, 2D drawn before it
         /// is a background (a sky).
         u64 scene_frame = ~0ULL;
+        u64 background_frame = ~0ULL; ///< Draws with pre-HUD capture on this target.
         /// The last frame 2D was drawn into it without depth while it was not a 3D scene's color
         /// buffer, but the size of one (Majora's Mask draws its HUD into another buffer than the
         /// 3D scene's, the one the screen shows). Its motion then holds the 2D mark of that 2D

@@ -580,6 +580,29 @@ fragment GameMotionOut game_motion_layout_fs(PresentVOut in [[stage_in]],
     return game_motion_layout(in, motion, dfdx(in.tex_coord), dfdy(in.tex_coord), true, false);
 }
 
+// Second draw in the existing downsample pass. Only replace the first HUD
+// fragment's pixels, using the same five nearest taps as game_motion_layout.
+// Interpolating the packed tag itself would mix it with neighboring vectors.
+fragment float4 hud_background_fs(PresentVOut in [[stage_in]],
+                                   texture2d<float> motion [[texture(0)]]) {
+    constexpr sampler nearest_s(filter::nearest, address::clamp_to_edge);
+    const float2 dx = 0.5f * dfdx(in.tex_coord);
+    const float2 dy = 0.5f * dfdy(in.tex_coord);
+    for (int i = 0; i < 5; ++i) {
+        const float2 offset = i == 0 ? float2(0.0f)
+                                     : ((i & 1) != 0 ? dx : -dx) + ((i & 2) != 0 ? dy : -dy);
+        const float3 tag = motion.sample(nearest_s, in.tex_coord + offset).rgb;
+        if (tag.r <= -32768.0f && tag.r >= -49152.0f && tag.b <= -1.0f && tag.b >= -2.0f) {
+            return float4((-tag.r - 32768.0f) / 16384.0f, tag.g, -tag.b - 1.0f, 1.0f);
+        }
+        if (abs(tag.r) > 10000.0f) {
+            break; // Mask only. A later layer invalidated the saved color.
+        }
+    }
+    discard_fragment();
+    return float4(0.0f);
+}
+
 // Keep the same HUD footprint without writing into the optical flow texture.
 fragment float2 hud_mask_fs(PresentVOut in [[stage_in]], texture2d<float> motion [[texture(0)]]) {
     return game_motion_layout(in, motion, dfdx(in.tex_coord), dfdy(in.tex_coord), false, false).mask;

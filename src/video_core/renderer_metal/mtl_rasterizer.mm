@@ -533,6 +533,7 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
     id<MTLTexture> motion_texture = nil;
     bool motion_clear = false;
     bool motion_pass = false;
+    bool separate_hud_target = false;
     bool over_scene = false; ///< Drawn after this frame's 3D scene into the same color buffer
     if (CollectMotion() && has_color && !has_depth && !write_depth_fb &&
         !shadow_rendering && pipeline_cache.MotionVertexShaderReady()) {
@@ -567,6 +568,7 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
                 probe.motion_clear = motion_clear;
                 motion_pass = motion_texture != nil && scheduler.PassHasMotion(probe);
                 MotionTexture& entry = motion_textures[(__bridge void*)probe.color];
+                separate_hud_target = true;
                 entry.hud_frame = motion_frame;
                 entry.address = fb_regs.GetColorBufferPhysicalAddress();
                 over_scene = true;
@@ -870,8 +872,13 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
         // A new picture of the top screen's 3D this frame (EndOverlayFrame).
         drew_jitter_target |= IsSource(top_sources, fb_regs.GetColorBufferPhysicalAddress());
     }
-    const auto fragment = pipeline_cache.UseFragmentShader(regs, user_config, has_color, has_depth,
-                                                           motion_output);
+    // Capture only on the scene target. A separate HUD buffer may contain
+    // transparent black underneath its text, and an MSAA resolve mixes tags.
+    const bool capture_hud = motion_output == 3 && capture_hud_background &&
+                             !separate_hud_target && framebuffer->Target().samples <= 1 &&
+                             motion_texture.pixelFormat == MTLPixelFormatRGBA16Float;
+    const auto fragment = pipeline_cache.UseFragmentShader(
+        regs, user_config, has_color, has_depth, motion_output, capture_hud);
     const bool vertex_depth = pipeline_cache.UsesVertexDepth(regs, has_depth);
     const bool conservative_depth = pipeline_cache.ConservativeWDepth(regs, has_depth) != 0;
     const auto& vertex =
@@ -1351,10 +1358,16 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
             return true;
         }
     }
-    if (motion_clear && motion_texture != nil && scheduler.ActiveTarget() != nullptr &&
-        scheduler.ActiveTarget()->motion == motion_texture) {
-        motion_textures[(__bridge void*)framebuffer->Attachment(SurfaceType::Color)]
-            .cleared_frame = motion_frame;
+    if ((motion_clear || capture_hud) && motion_texture != nil &&
+        scheduler.ActiveTarget() != nullptr && scheduler.ActiveTarget()->motion == motion_texture) {
+        auto& entry = motion_textures[(__bridge void*)framebuffer->Attachment(SurfaceType::Color)];
+        if (motion_clear) {
+            entry.cleared_frame = motion_frame;
+            entry.background_frame = ~0ULL;
+        }
+        if (capture_hud) {
+            entry.background_frame = motion_frame;
+        }
     }
     if (scheduler.EncoderGeneration() != bound_generation) {
         bound_generation = scheduler.EncoderGeneration();
@@ -3045,16 +3058,23 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
             }
             // The motion vectors of the same picture, copied as they are.
             id<MTLTexture> motion_source = nil;
+            bool hud_background = false;
             if (best != nullptr) {
                 const auto it = motion_textures.find((__bridge void*)best->color);
                 if (it != motion_textures.end() && it->second.cleared_frame == motion_frame &&
                     !(it->second.hardware_seen && it->second.hardware_frame == motion_frame)) {
                     motion_source = it->second.texture;
+                    // Depth selection can use an aspect-ratio match. A scene
+                    // color sample must be from the exact transfer source.
+                    hud_background = best->address == input &&
+                                     it->second.background_frame == motion_frame;
                 }
             } else if (again->has_motion) {
                 motion_source = again->motion;
+                hud_background = again->hud_background;
             }
             slot->has_motion = false;
+            slot->hud_background = false;
             if (best != nullptr && top_picture && CollectMotion()) {
                 // Logged when the reason the top screen's picture has (no) motion changes.
                 const auto it = motion_textures.find((__bridge void*)best->color);
@@ -3117,6 +3137,8 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
                                                        toTexture:slot->motion];
                     }
                     slot->has_motion = true;
+                    // An independently composited buffer has no reliable underlay.
+                    slot->hud_background = hud_background && marks == nil;
                 }
             }
             // What this copy wrote over is gone: a snapshot there no longer is a picture on a
@@ -3155,6 +3177,7 @@ void RasterizerMetal::FindScreenDepth(ScreenInfo& screen_info, PAddr framebuffer
                                       bool covers_surface) {
     screen_info.depth = nil;
     screen_info.motion = nil;
+    screen_info.hud_background = false;
     screen_info.scene_color = nil;
     screen_info.jitter = {};
     screen_info.picture = 0;
@@ -3187,6 +3210,7 @@ void RasterizerMetal::FindScreenDepth(ScreenInfo& screen_info, PAddr framebuffer
         const DepthSnapshot& snapshot = *found;
         depth = snapshot.texture;
         screen_info.motion = snapshot.has_motion ? snapshot.motion : nil;
+        screen_info.hud_background = snapshot.hud_background;
         screen_info.scene_color = snapshot.scene_color;
         screen_info.jitter = snapshot.jitter;
         screen_info.picture = snapshot.picture;

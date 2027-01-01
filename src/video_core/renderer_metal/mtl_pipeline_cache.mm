@@ -509,7 +509,8 @@ PipelineCache::ShaderHandle PipelineCache::UseFragmentShader(const Pica::RegsInt
                                                              const Pica::Shader::UserConfig& user,
                                                              bool has_color_attachment,
                                                              bool has_depth_attachment,
-                                                             u8 motion_output) {
+                                                             u8 motion_output,
+                                                             bool capture_hud_background) {
     const Pica::Shader::FSConfig fs_config{regs, true, accurate_color_truncation};
     MSL::MetalFSConfig metal_config{};
     // The game's motion vectors only go with a color attachment (and not into shadow maps).
@@ -592,6 +593,10 @@ PipelineCache::ShaderHandle PipelineCache::UseFragmentShader(const Pica::RegsInt
         }
     }
     if (metal_config.motion_output == 3) {
+        metal_config.capture_hud_background = capture_hud_background;
+        if (capture_hud_background) {
+            hash = Common::HashCombine(hash, 0x3071'0700'0000'0e01ULL);
+        }
         // How much a pixel of the layer shows, by the draw's blending (motion_contribution).
         using Factor = Pica::FramebufferRegs::BlendFactor;
         const auto& output_merger = regs.framebuffer.output_merger;

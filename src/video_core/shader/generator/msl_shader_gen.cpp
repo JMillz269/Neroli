@@ -485,6 +485,10 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
             }
         }
         if (metal.motion_output == 3) {
+            // Logic ops and emulated blending already request this attachment.
+            if (metal.capture_hud_background && !use_framebuffer_fetch) {
+                out += ",\n    float4 dest_color [[color(0)]]";
+            }
             // The motion already under the layer: kept as it is where the layer marks itself for
             // temporal anti-aliasing (see the see-through case below).
             out += ",\n    float4 motion_dest [[color(1)]]";
@@ -570,15 +574,36 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
                        "motion_shown > 0.25f && dot(motion_own, motion_own) < 0.25f)";
             }
             out += ";\n";
-            out += fmt::format(R"(    if (motion_flat) {{
-        // Flat 2D (text, menus, HUDs): the 2D mark where it shows.
-        result.motion = float4({:.1f}f, 0.0f, 0.0f, motion_shown > 0.004f ? 1.0f : 0.0f);
-    }} else if (motion_shown >= 0.5f && in.motion_before.z > 1e-6f) {{
+            out += "    if (motion_flat) {\n";
+            if (metal.capture_hud_background) {
+                // The first visible HUD fragment sees the world in color(0). Later
+                // text, borders and translucent layers must keep that first sample.
+                // Alpha is the motion blend weight. A negative x is still a HUD
+                // mark (abs(x) > 10000), with 512 half-float steps for red. Keep
+                // blue negative so depth_layout never treats it as sprite depth.
+                out += R"(        const bool first = abs(motion_dest.x) < 10000.0f;
+        const float3 scene = clamp(dest_color.rgb, 0.0f, 1.0f);
+        result.motion = float4(-32768.0f - 16384.0f * scene.r, scene.g, -1.0f - scene.b,
+                               first && motion_shown > 0.004f ? 1.0f : 0.0f);
+)";
+                // A later translucent 3D draw invalidates the saved scene.
+                // Preserve the ordinary mask until an opaque draw replaces it.
+                out += fmt::format(R"(    }} else if (motion_shown > 0.02f && motion_shown < 0.996f &&
+               abs(motion_dest.x) > 10000.0f) {{
+        result.motion = float4({:.1f}f, 0.0f, 0.0f, 1.0f);
+)", MOTION_OVERLAY_MARK);
+            } else {
+                out += fmt::format("        result.motion = float4({:.1f}f, 0.0f, 0.0f, "
+                                   "motion_shown > 0.004f ? 1.0f : 0.0f);\n",
+                                   MOTION_OVERLAY_MARK);
+            }
+            out += fmt::format(R"(    }} else if (motion_shown >= 0.5f && in.motion_before.z > 1e-6f) {{
         // A 3D layer where it hides what is behind it (a fairy, a sprite): its own motion, and
         // its depth (1 + depth: it writes none of its own into the depth buffer, and frame
         // generation took it for the wall behind it).
         result.motion = float4(motion_own, 1.0f + {}, 1.0f);
-    }} else if (motion_shown > 0.02f && abs(motion_dest.x) < 10000.0f) {{
+)", write_fragment_depth ? "result.depth" : "in.position.z");
+            out += R"(    } else if (motion_shown > 0.02f && abs(motion_dest.x) < 10000.0f) {
         // See-through (rain, sparks, glows, often written anew each frame): the motion of what is
         // behind it stays, and w = 1 + how much it shows marks it for temporal anti-aliasing (its
         // reactive mask: the picture there is taken from this frame, not moved from the ones
@@ -587,13 +612,11 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
         // motion_dest) and keeps the larger w (MTLBlendOperationMax); frame generation reads
         // only the motion. Not over the 2D mark (already marked; twice it is past a half's range).
         result.motion = float4(motion_dest.rgb, 1.0f + min(motion_shown, 1.0f));
-    }} else {{
+    } else {
         // See-through: the motion of what is behind it stays.
         result.motion = float4(0.0f);
-    }}
-)",
-                               MOTION_OVERLAY_MARK,
-                               write_fragment_depth ? "result.depth" : "in.position.z");
+    }
+)";
         }
         if (config.framebuffer.shadow_rendering) {
             out += R"(    if (m.shadow_valid) {

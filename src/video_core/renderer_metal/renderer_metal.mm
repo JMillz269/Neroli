@@ -1373,6 +1373,8 @@ private:
     /// masks into fx_overlay_mask.
     id<MTLRenderPipelineState> game_motion_pipeline = nil;
     id<MTLRenderPipelineState> midpoint_motion_pipeline = nil;
+    id<MTLRenderPipelineState> hud_background_pipeline = nil;
+    u32 fx_background_inputs = 0;
     id<MTLRenderPipelineState> hud_mask_pipeline = nil; ///< Leaves optical flow untouched
     /// The real frame over a made one where the per-pixel 2D mask has text, menus or HUDs.
     id<MTLRenderPipelineState> made_overlay_pipeline = nil;
@@ -1465,6 +1467,7 @@ private:
     id<MTLTexture> fx_small_out = nil;
     id<MTLTexture> fx_full_out = nil; ///< Output at the screen size (when not shrunk)
     u32 fx_small_index{};
+    bool fx_small_has_background = false; ///< The most recent input used HUD removal.
     bool fx_failed{false};
     bool fx_reset{true};
     u32 fx_scaled_index{};
@@ -1613,6 +1616,18 @@ void RendererMetal::CompilePresentPipelines() {
         return pipeline;
     };
     present_pipeline = make_pipeline(MTLPixelFormatBGRA8Unorm);
+    {
+        MTLRenderPipelineDescriptor* desc = [MTLRenderPipelineDescriptor new];
+        desc.vertexFunction = [library newFunctionWithName:@"present_vs"];
+        desc.fragmentFunction = [library newFunctionWithName:@"hud_background_fs"];
+        desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        if (desc.fragmentFunction != nil) {
+            hud_background_pipeline = [device newRenderPipelineStateWithDescriptor:desc error:nil];
+        }
+        if (hud_background_pipeline == nil) {
+            LOG_WARNING(Render, "MetalFX: pre-HUD scene unavailable, using HUD mask only");
+        }
+    }
     {
         // Like the present pipeline, but blended by the alpha the shader gives each pixel.
         MTLRenderPipelineDescriptor* desc = [MTLRenderPipelineDescriptor new];
@@ -2993,7 +3008,10 @@ bool RendererMetal::UseFrameGeneration(const Layout::FramebufferLayout& layout) 
     const bool sixty_fps = for_sixty && fg_cadence < 1.3f;
     fg_sixty = sixty_fps;
     // Decide between pictures, never between selecting a vertex program and drawing it.
-    rasterizer.SetFrameGenerationMask(thirty_fps && fg_metalfx && hud_mask_pipeline != nil);
+    rasterizer.SetFrameGenerationMask(
+        thirty_fps && fg_metalfx && hud_mask_pipeline != nil,
+        scheduler.UsesMetal4() && options.game_motion && hud_background_pipeline != nil &&
+            made_overlay_pipeline != nil && made_overlay_alpha_pipeline != nil);
     if (mode >= 2 && fg_cadence < 1.3f && options.display_hz < 100 && !fg_hz_warned) {
         fg_hz_warned = true;
         LOG_WARNING(Render, "Frame generation: the game runs at 60 FPS and the display at {} Hz, "
@@ -3787,6 +3805,7 @@ bool RendererMetal::PrepareMetalFX(u32 layout_width, u32 layout_height, f32 area
     fx_flow_how_tex = nil;
     fx_luma_full = {};
     fx_small_color = {};
+    fx_small_has_background = false;
     fx_small_frame = {~0ULL, ~0ULL};
     fx_luma_frame = ~0ULL;
     fx_small_out = nil;
@@ -5883,8 +5902,25 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             id<MTLTexture> in_previous = fg_color[fg_prev_color];
             id<MTLTexture> out = fx_full_out;
             const bool shrink = fx_small_out != nil;
+            // Never write into an original game frame. The downsampled scene
+            // travels with its own history slot and the matching motion snapshot.
+            const ScreenInfo* screen = fx_top_screen;
+            std::array<ScreenRectVertex, 4> scene_vertices;
+            f32 scene_x, scene_y, scene_w, scene_h;
+            Layout::DisplayOrientation orientation;
+            const bool scene_input =
+                shrink && !sixty && fx_metal4 && screen != nullptr && screen->picture != 0 &&
+                screen->hud_background && screen->motion != nil &&
+                screen->motion.pixelFormat == MTLPixelFormatRGBA16Float &&
+                hud_background_pipeline != nil && made_overlay_pipeline != nil &&
+                made_overlay_alpha_pipeline != nil && GameMotionCoversArea() &&
+                TopScreenRect(layout, static_cast<f32>(fx_width), static_cast<f32>(fx_height),
+                              scene_x, scene_y, scene_w, scene_h, orientation) &&
+                MakeScreenVertices(scene_vertices, screen->depth_texcoords, scene_x, scene_y,
+                                   scene_w, scene_h, orientation);
             // The area of the screens of a real picture, at the size of the interpolation.
-            const auto shrink_into = [&](id<MTLTexture> small, id<MTLTexture> picture) {
+            const auto shrink_into = [&](id<MTLTexture> small, id<MTLTexture> picture,
+                                         bool restore_scene) {
                 MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
                 pass.colorAttachments[0].texture = small;
                 pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -5900,6 +5936,16 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                            fg_area_x / layout_w, fg_area_y / layout_h,
                            (fg_area_x + fg_area_width) / layout_w,
                            (fg_area_y + fg_area_height) / layout_h);
+                if (restore_scene) {
+                    // EncodeRect set the viewport and present_vs uniforms.
+                    [shrink_encoder setRenderPipelineState:hud_background_pipeline];
+                    [shrink_encoder setVertexBytes:scene_vertices.data()
+                                            length:sizeof(ScreenRectVertex) * scene_vertices.size()
+                                           atIndex:0];
+                    [shrink_encoder setFragmentTexture:screen->motion atIndex:0];
+                    [shrink_encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0
+                                       vertexCount:4];
+                }
                 [shrink_encoder endEncoding];
             };
             if (shrink) {
@@ -5907,13 +5953,17 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                 // After one without (dropped, left out, nothing moved), what was left here was an
                 // older frame: MetalFX got that one as the previous picture, with the motion from
                 // the frame right before.
-                if (fx_small_frame[fx_small_index] + 1 != fx_real_frame) {
-                    shrink_into(fx_small_color[fx_small_index], in_previous);
+                // On loss of capture, rebuild the prior ordinary frame as well.
+                // Never apply this picture's HUD samples to an older frame.
+                if (fx_small_frame[fx_small_index] + 1 != fx_real_frame ||
+                    (fx_small_has_background && !scene_input)) {
+                    shrink_into(fx_small_color[fx_small_index], in_previous, false);
                 }
                 in_previous = fx_small_color[fx_small_index];
                 fx_small_index ^= 1;
                 in_current = fx_small_color[fx_small_index];
-                shrink_into(in_current, current);
+                shrink_into(in_current, current, scene_input);
+                fx_small_has_background = scene_input;
                 fx_small_frame[fx_small_index] = fx_real_frame;
                 out = fx_small_out;
             }
@@ -6153,7 +6203,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                                   vertexStart:0
                                   vertexCount:4];
                         [alpha endEncoding];
-                        overlay_alpha = true;
+                        overlay_alpha = alpha != nil;
                     }
                 }
                 id<MTLRenderCommandEncoder> compose = nil;
@@ -6297,6 +6347,11 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                     [compose drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0
                                 vertexCount:4];
                     fx_overlay_used++;
+                    if (scene_input && fx_background_inputs++ == 0) {
+                        LOG_INFO(Render, "MetalFX: restoring pre-HUD scene in {}x{} input, "
+                                         "compositing the original HUD after interpolation",
+                                 fx_width, fx_height);
+                    }
                     fx_empty_masks += !fx_hud_drawn ? 1 : 0;
                     fx_masks_only += fx_hud_drawn && !fx_motion_from_game ? 1 : 0;
                 } else {
@@ -6308,9 +6363,11 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                              "from the real frame) was over {} of the last {} made frames, {} of "
                              "them were checked against both real frames ({} with paired depth), "
                              "{} used separate HUD coverage, {} masks without game vectors, "
-                             "{} empty masks",
+                             "{} empty masks, {} inputs with pre-HUD scene restoration",
                              fx_overlay_used, fx_overlay_used + fx_overlay_unused, fx_checked,
-                             fx_depth_checked, fx_hud_repaired, fx_masks_only, fx_empty_masks);
+                             fx_depth_checked, fx_hud_repaired, fx_masks_only, fx_empty_masks,
+                             fx_background_inputs);
+                    fx_background_inputs = 0;
                     fx_masks_only = fx_empty_masks = 0;
                     fx_hud_repaired = 0;
                     fx_overlay_used = fx_overlay_unused = fx_checked = fx_depth_checked = 0;
@@ -6322,6 +6379,13 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                 }
                 if (fx_metal4) {
                     EndFxStage(fx_buffer, 4);
+                }
+                // If allocating or encoding the HUD mask failed, use the normal
+                // real-frame fallback. Never present a stripped scene by itself.
+                if (scene_input && (!overlay_alpha || !fx_hud_drawn || compose == nil)) {
+                    fx_small_frame[fx_small_index] = ~0ULL;
+                    raw_frame = nil;
+                    use_fx = false;
                 }
             }
             if (!use_fx) {

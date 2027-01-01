@@ -159,7 +159,8 @@ struct MetalFSConfig {
     /// elsewhere the motion of what is behind it stays. The output is a float4 whose w (0 or 1)
     /// the motion attachment blends with, so a pixel can leave it as it is. The attachment is
     /// RGBA16Float: z is 1 + the depth of a layer where it wrote its own motion (it writes no
-    /// depth into the depth buffer; frame generation's depth takes it from there), else 0.
+    /// depth into the depth buffer). With capture_hud_background the negative HUD mark carries
+    /// red in x, green in y and blue in negative z. Other pixels use zero for z.
     u8 motion_output = 0;
     /// With motion_output 3, how much a pixel shows by its color (the draw's blending):
     /// 0 its alpha (source alpha, and blending not otherwise known), 1 its brightest color
@@ -172,6 +173,9 @@ struct MetalFSConfig {
     /// in place on the screen (a sprite facing the camera is like that only at its core). A
     /// depth-tested layer is flat only with a w of 1.
     bool motion_untested = false;
+    /// Save the first HUD fragment's underlying color in the wide motion attachment.
+    /// Only used with single-sample MetalFX midpoint inputs.
+    bool capture_hud_background = false;
 };
 
 /// MSL of FixQuaternion(float4 interpolated, float3 barycentric), which corrects opposite
