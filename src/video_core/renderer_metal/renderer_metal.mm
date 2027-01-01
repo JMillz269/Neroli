@@ -1504,7 +1504,7 @@ private:
     bool TopScreenRect(const Layout::FramebufferLayout& layout, f32 target_w, f32 target_h, f32& x,
                        f32& y, f32& w, f32& h, Layout::DisplayOrientation& orientation) const;
     void EncodeGameMotion(id<MTLCommandBuffer> buffer, const Layout::FramebufferLayout& layout,
-                          bool flow_ran);
+                          bool flow_ran, id<MTLTexture> color, id<MTLTexture> previous);
     /// The part of the motion input EncodeGameMotion draws the game's motion over (its corners in
     /// pixels, see flow_covered in the optical flow's shaders); all 0 when it draws none.
     std::array<s32, 4> GameMotionPixels() const;
@@ -4382,7 +4382,8 @@ bool RendererMetal::TopMotionCoversArea(id<MTLTexture> target) const {
 }
 
 void RendererMetal::EncodeGameMotion(id<MTLCommandBuffer> buffer,
-                                     const Layout::FramebufferLayout& layout, bool flow_ran) {
+                                     const Layout::FramebufferLayout& layout, bool flow_ran,
+                                     id<MTLTexture> color, id<MTLTexture> previous) {
     fx_game_motion_area = {};
     fx_overlay_now = false;
     const bool use_game = GetQualityOptions().game_motion;
@@ -4466,13 +4467,25 @@ void RendererMetal::EncodeGameMotion(id<MTLCommandBuffer> buffer,
     }
     encoder.label = write_motion ? @"game motion vectors" : @"frame generation HUD mask";
     if (draw_mask) {
+        // A history-only draw needs the HUD mask but has no interpolation inputs yet.
+        const bool validate = write_motion && midpoint && midpoint_motion_pipeline != nil &&
+                              color != nil && previous != nil;
         const PresentUniforms uniforms = {
             .o_resolution = {target_w, target_h, 1.0f / target_w, 1.0f / target_h},
+            .fill_color = {std::max(x, 0.0f), std::max(y, 0.0f), std::min(x + w, target_w),
+                           std::min(y + h, target_h)},
+            .use_fill = fx_depth_pair ? 1 : 0,
         };
         id<MTLRenderPipelineState> motion_pipeline =
-            midpoint && midpoint_motion_pipeline != nil ? midpoint_motion_pipeline
-                                                        : game_motion_pipeline;
+            validate ? midpoint_motion_pipeline : game_motion_pipeline;
         [encoder setRenderPipelineState:(write_motion ? motion_pipeline : hud_mask_pipeline)];
+        if (validate) {
+            [encoder setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+            [encoder setFragmentTexture:color atIndex:1];
+            [encoder setFragmentTexture:previous atIndex:2];
+            [encoder setFragmentTexture:fx_depth atIndex:3];
+            [encoder setFragmentTexture:fx_depth_pair ? fx_previous_depth : fx_depth atIndex:4];
+        }
         [encoder setViewport:MTLViewport{0.0, 0.0, target_w, target_h, 0.0, 1.0}];
         [encoder setVertexBytes:vertices.data()
                          length:sizeof(ScreenRectVertex) * vertices.size()
@@ -5498,7 +5511,7 @@ bool RendererMetal::EncodeMetalFX(__strong id<MTLCommandBuffer>& buffer, id<MTLT
     fx_motion_from_flow = flow_ran;
     fx_overlay_now = false;
     if (!(fg_sixty && fg_for_sixty) || GetQualityOptions().game_motion || fx_motion_from_game) {
-        EncodeGameMotion(buffer, fx_layout, flow_ran);
+        EncodeGameMotion(buffer, fx_layout, flow_ran, color, previous);
     }
     if (flow_ran && fx_misfit_valid && !fx_flow_failed) {
         EncodeFlowInPlace(buffer, covered);
@@ -5825,7 +5838,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             // The 2D mask of this frame all the same: the next made frame needs those of both its
             // real frames. Without the first one, what MetalFX made of the 2D that moves showed
             // where it had been, for one frame each time (the GPU behind, a dropped frame).
-            EncodeGameMotion(scheduler.CommandBuffer(), layout, false);
+            EncodeGameMotion(scheduler.CommandBuffer(), layout, false, nil, nil);
         }
     }
     if (make_between && fg_metalfx && fg_prev_color >= 0) {

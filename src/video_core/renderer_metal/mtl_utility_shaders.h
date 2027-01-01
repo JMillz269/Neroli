@@ -580,11 +580,6 @@ fragment GameMotionOut game_motion_layout_fs(PresentVOut in [[stage_in]],
     return game_motion_layout(in, motion, dfdx(in.tex_coord), dfdy(in.tex_coord), true, false);
 }
 
-fragment GameMotionOut midpoint_motion_fs(PresentVOut in [[stage_in]],
-                                          texture2d<float> motion [[texture(0)]]) {
-    return game_motion_layout(in, motion, dfdx(in.tex_coord), dfdy(in.tex_coord), true, true);
-}
-
 // Keep the same HUD footprint without writing into the optical flow texture.
 fragment float2 hud_mask_fs(PresentVOut in [[stage_in]], texture2d<float> motion [[texture(0)]]) {
     return game_motion_layout(in, motion, dfdx(in.tex_coord), dfdy(in.tex_coord), false, false).mask;
@@ -725,6 +720,46 @@ static float made_depth_gap(float a, float b) {
 static float made_color_gap(float3 a, float3 b) {
     const float3 d = abs(a - b);
     return max(d.r, max(d.g, d.b));
+}
+
+// A repeated mesh can give a whole patch the same wrong vector. Compare the
+// projected surface with the stationary alternative in interpolation pixels,
+// after rotation and scaling. A nearer old surface can simply be an occluder.
+fragment GameMotionOut midpoint_motion_fs(PresentVOut in [[stage_in]],
+                                          texture2d<float> motion [[texture(0)]],
+                                          texture2d<float> now [[texture(1)]],
+                                          texture2d<float> before [[texture(2)]],
+                                          texture2d<float> z_now [[texture(3)]],
+                                          texture2d<float> z_before [[texture(4)]],
+                                          constant PresentUniforms& u [[buffer(1)]]) {
+    constexpr sampler nearest_s(filter::nearest, address::clamp_to_edge);
+    constexpr sampler linear_s(filter::linear, address::clamp_to_edge);
+    GameMotionOut out =
+        game_motion_layout(in, motion, dfdx(in.tex_coord), dfdy(in.tex_coord), true, true);
+    if (u.use_fill == 0 || out.mask.r > 0.0f || dot(out.motion, out.motion) <= 4.0f) {
+        return out;
+    }
+    const float2 projected = in.position.xy + out.motion;
+    if (!all(projected >= u.fill_color.xy + 0.5f) ||
+        !all(projected <= u.fill_color.zw - 0.5f)) {
+        out.motion = float2(0.0f);
+        out.mask.g = 1.0f;
+        return out;
+    }
+    const float2 p = in.position.xy * u.o_resolution.zw;
+    const float2 q = projected * u.o_resolution.zw;
+    const float z = z_now.sample(nearest_s, p).r;
+    const float old_z = z_before.sample(nearest_s, q).r;
+    if (old_z < z && made_depth_gap(z, old_z) > 0.9f &&
+        made_depth_gap(z, z_before.sample(nearest_s, p).r) < 0.1f) {
+        const float3 current = now.sample(nearest_s, p).rgb;
+        if (made_color_gap(current, before.sample(linear_s, q).rgb) > 0.18f &&
+            made_color_gap(current, before.sample(nearest_s, p).rgb) < 0.045f) {
+            out.motion = float2(0.0f);
+            out.mask.g = 1.0f;
+        }
+    }
+    return out;
 }
 
 // Shared by the low-resolution check and the full-resolution repair. Motion
@@ -1062,6 +1097,53 @@ static float made_limit(float3 color, float3 cur, float3 old) {
     return smoothstep(0.04f, 0.12f, made_color_gap(color, limited));
 }
 
+// A HUD copy can extend past the last usable motion vector. Only look inward
+// from a nearby screen edge, and only count direct HUD coverage (not its halo).
+static bool made_edge_hud(texture2d<float> overlay, float2 p, float2 size, float4 bounds) {
+    constexpr sampler linear_s(filter::linear, address::clamp_to_edge);
+    const float2 lo = (p - bounds.xy) * size;
+    const float2 hi = (bounds.zw - p) * size;
+    const float2 margin = min(lo, hi);
+    const float2 extent = (bounds.zw - bounds.xy) * size;
+    const float reach = 0.06f * min(extent.x, extent.y);
+    if (min(margin.x, margin.y) > reach || min(margin.x, margin.y) < 0.5f) {
+        return false;
+    }
+    const float2 step = float2(lo.x < hi.x ? 1.0f : -1.0f, lo.y < hi.y ? 1.0f : -1.0f) *
+                        (reach / 8.0f) / size;
+    for (int i = 1; i <= 8; ++i) {
+        const float2 d = float(i) * step;
+        if ((margin.x <= reach && overlay.sample(linear_s, p + float2(d.x, 0.0f)).g > 0.5f) ||
+            (margin.y <= reach && overlay.sample(linear_s, p + float2(0.0f, d.y)).g > 0.5f)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Only a large outlier against both real neighborhoods can be a duplicate.
+// Preserve texture variation by clipping just the unsupported color channels.
+static float4 made_echo(texture2d<float> now, texture2d<float> before, float2 uv, float2 pixel,
+                        float3 color, float3 real, float amount) {
+    constexpr sampler linear_s(filter::linear, address::clamp_to_edge);
+    const float3 prior = before.sample(linear_s, uv).rgb;
+    float3 lo = min(real, prior);
+    float3 hi = max(real, prior);
+    if (made_color_gap(color, clamp(color, lo, hi)) <= 0.10f) {
+        return float4(color, 0.0f);
+    }
+    for (int i = 0; i < 4; ++i) {
+        const float2 d = float2((i & 1) != 0 ? 1.5f : -1.5f, (i & 2) != 0 ? 1.5f : -1.5f);
+        const float3 a = now.sample(linear_s, uv + d * pixel).rgb;
+        const float3 b = before.sample(linear_s, uv + d * pixel).rgb;
+        lo = min(lo, min(a, b));
+        hi = max(hi, max(a, b));
+    }
+    const float3 limited = clamp(color, lo, hi);
+    const float error = made_color_gap(color, limited);
+    return float4(limited, amount * smoothstep(0.10f, 0.22f, error));
+}
+
 // Immediate 30-to-60 composition only. HUD and cuts retain their real-frame
 // coverage. For suspect 3D pixels, reconstruct halfway in full-resolution color.
 fragment float4 made_repair_fs(PresentVOut in [[stage_in]], texture2d<float> now [[texture(0)]],
@@ -1102,6 +1184,7 @@ fragment float4 made_repair_fs(PresentVOut in [[stage_in]], texture2d<float> now
         const float old_z = z_before.sample(nearest_s, p).r;
         MadeWarp warp = made_warp(motion, z_now, z_before, size, p, v, current_z, old_z);
         const float edge = made_depth_gap(current_z, old_z);
+        bool crossing = false;
         if (separate_hud && amount > 0.1f && edge < 0.5f) {
             // A narrow foreground object may be absent at p in both real
             // frames. Only search within blocks flagged by the check pass.
@@ -1109,7 +1192,9 @@ fragment float4 made_repair_fs(PresentVOut in [[stage_in]], texture2d<float> now
                 made_foreground(motion, z_now, z_before, size, p, current_z, old_z);
             if (foreground.valid) {
                 warp = foreground;
-            } else if (!warp.valid) {
+                crossing = true;
+            } else if (!warp.valid || (u.use_fill != 0 && dot(v, v) < 0.01f &&
+                                       motion_flags.sample(nearest_s, p).g > 0.5f)) {
                 // A rejected vector in the middle of a moving surface can
                 // borrow a neighbor's motion if it projects back onto it.
                 for (int i = 0; i < 4; ++i) {
@@ -1121,12 +1206,32 @@ fragment float4 made_repair_fs(PresentVOut in [[stage_in]], texture2d<float> now
                     }
                     const float2 other = motion.sample(nearest_s, neighbor).rg;
                     if (dot(other, other) > 1.0f) {
-                        warp = made_candidate(motion, z_now, z_before, size, p, other, current_z);
-                        if (warp.valid) {
+                        const MadeWarp candidate =
+                            made_candidate(motion, z_now, z_before, size, p, other, current_z);
+                        if (candidate.valid &&
+                            made_border_support(p, candidate.shift, size, bounds) > 0.0f &&
+                            (u.use_fill == 0 ||
+                             motion_flags.sample(nearest_s, p - candidate.shift).g <= 0.5f)) {
+                            warp = candidate;
                             break;
                         }
                     }
                 }
+            }
+        }
+        // A clipped projection cannot remove a swept HUD outline. Look for
+        // a nearby real HUD only on flagged pixels, outside the HUD itself.
+        if (separate_hud && hud == 0.0f && !crossing && edge < 0.5f &&
+            (!warp.valid || dot(warp.shift, warp.shift) == 0.0f ||
+             made_border_support(p, warp.shift, size, bounds) < 1.0f) &&
+            made_edge_hud(overlay, p, size, bounds)) {
+            const float3 color = made.sample(linear_s, p).rgb;
+            // Keep the neighborhood inside the game image even with layout padding.
+            const float2 room = min(p - bounds.xy, bounds.zw - p) - 0.5f / size;
+            const float2 pixel = min(1.0f / size, room / 1.5f) * u.fill_color.zw;
+            const float4 echo = made_echo(now, before, uv, pixel, color, real, alpha);
+            if (echo.a > 0.0f) {
+                return echo;
             }
         }
         float border = 1.0f;
@@ -1157,6 +1262,16 @@ fragment float4 made_repair_fs(PresentVOut in [[stage_in]], texture2d<float> now
         }
         if (!warp.valid) {
             if (separate_hud) {
+                // A failed projection inside a stable surface can leave a
+                // duplicate. Never override a valid moving projection, even
+                // when its colors disagree, or sample across the screen edge.
+                if (mask.r == 0.0f && amount > 0.35f && edge < 0.1f &&
+                    made_in_bounds(p, 0.5f * v / size) &&
+                    made_border_support(p, (0.5f * abs(v) + 1.5f) / size, size, bounds) >= 1.0f &&
+                    made_color_gap(real, before.sample(linear_s, uv).rgb) < 0.075f) {
+                    return made_echo(now, before, uv, u.fill_color.zw / size,
+                                     made.sample(linear_s, p).rgb, real, amount);
+                }
                 return float4(real, hud);
             }
             const float3 prior = before.sample(linear_s, uv).rgb;
