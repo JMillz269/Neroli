@@ -821,15 +821,20 @@ static MadeWarp made_candidate(texture2d<float> motion, texture2d<float> z_now,
 // accepting a depth match, since several nearby objects can share a depth.
 static MadeWarp made_foreground(texture2d<float> motion, texture2d<float> z_now,
                                 texture2d<float> z_before, float2 size, float2 p,
-                                float current_z, float old_z) {
+                                float current_z, float old_z, bool diagonals) {
     constexpr sampler nearest_s(filter::nearest, address::clamp_to_edge);
     const bool trailing = old_z > current_z && made_depth_gap(old_z, current_z) > 0.5f;
     const float reach = max(4.0f, 0.05f * min(size.x, size.y));
+    float2 nearby = float2(0.0f);
+    float closest = 3.0f * 3.0f; // Half the diagonal of a 4x4 block, rounded up.
     for (int ring = 0; ring < 3; ++ring) {
         const float2 radius = (reach * float(1 << ring) * 0.25f) / size;
-        for (int i = 0; i < 4; ++i) {
+        // The block check can also find a slanted blade that misses both axes.
+        for (int i = 0; i < (diagonals ? 8 : 4); ++i) {
             const float sign_value = (i & 1) != 0 ? 1.0f : -1.0f;
-            const float2 offset = (i & 2) != 0 ? float2(radius.x, 0.0f) : float2(0.0f, radius.y);
+            const float2 axis = (i & 2) != 0 ? float2(radius.x, 0.0f) : float2(0.0f, radius.y);
+            const float2 offset =
+                i < 4 ? axis : radius * float2(0.707107f, (i & 2) != 0 ? 0.707107f : -0.707107f);
             const float2 pos = p + sign_value * offset;
             // A clamped edge texel is not a foreground sample at this offset.
             if (!all(abs(pos - 0.5f) <= 0.5f - 0.5f / size)) {
@@ -846,7 +851,33 @@ static MadeWarp made_foreground(texture2d<float> motion, texture2d<float> z_now,
                 if (candidate.valid) {
                     return candidate;
                 }
+                // A blade can miss the center but land in a corner. Retain
+                // only a proposal, never coverage, for the other probes.
+                if (diagonals) {
+                    const float2 miss = sign_value * offset * size + 0.5f * v;
+                    const float distance2 = dot(miss, miss);
+                    if (distance2 < closest) {
+                        nearby = 0.5f * v / size;
+                        closest = distance2;
+                    }
+                }
             }
+        }
+    }
+    return MadeWarp{nearby, 0.0f, false};
+}
+
+// A block proposal is not a visibility decision. Accept it only where
+// motion and both depths place a nearer object at this exact midpoint.
+static MadeWarp made_crossing(texture2d<float> motion, texture2d<float> z_now,
+                              texture2d<float> z_before, float2 size, float2 p,
+                              float2 hint, float current_z) {
+    constexpr sampler nearest_s(filter::nearest, address::clamp_to_edge);
+    const float2 shift = 0.5f * hint / size;
+    if (dot(hint, hint) > 1.0f && made_in_bounds(p, shift)) {
+        const float z = z_now.sample(nearest_s, p - shift).r;
+        if (z > current_z && made_depth_gap(z, current_z) > 0.5f) {
+            return made_candidate(motion, z_now, z_before, size, p, hint, z);
         }
     }
     return MadeWarp{float2(0.0f), 0.0f, false};
@@ -860,7 +891,7 @@ static MadeWarp made_warp(texture2d<float> motion, texture2d<float> z_now,
     const float edge = made_depth_gap(current_z, old_z);
     if (edge > 0.5f && old_z > current_z) {
         const MadeWarp foreground =
-            made_foreground(motion, z_now, z_before, size, p, current_z, old_z);
+            made_foreground(motion, z_now, z_before, size, p, current_z, old_z, false);
         if (foreground.valid) {
             return foreground;
         }
@@ -915,7 +946,10 @@ static float made_support(MadeWarp warp, float3 cur, float3 old) {
                : 1.0f;
 }
 
-fragment float2 made_check_fs(PresentVOut in [[stage_in]], texture2d<float> now [[texture(0)]],
+// BA carries one signed motion proposal in input pixels. It is never
+// interpolated between blocks. For both check and repair, sharpness selects
+// the wide target with game motion. The compact target drops BA.
+fragment float4 made_check_fs(PresentVOut in [[stage_in]], texture2d<float> now [[texture(0)]],
                               texture2d<float> before [[texture(1)]],
                               texture2d<float> made [[texture(2)]],
                               texture2d<float> motion [[texture(3)]],
@@ -925,11 +959,13 @@ fragment float2 made_check_fs(PresentVOut in [[stage_in]], texture2d<float> now 
                               texture2d<float> z_before [[texture(7)]],
                               constant PresentUniforms& u [[buffer(1)]]) {
     constexpr sampler linear_sampler(filter::linear, address::clamp_to_edge);
+    constexpr sampler nearest_s(filter::nearest, address::clamp_to_edge);
     const float2 size = u.fill_color.xy;
     const float2 pixel = 1.0f / size;
     const float2 corner = floor(in.position.xy) * 4.0f;
     float worst = 0.0f;
     float local_error = 0.0f;
+    float2 proposal = float2(0.0f);
     bool any_unsure = false;
     for (int i = 0; i < 4; ++i) {
         const float2 at =
@@ -966,13 +1002,29 @@ fragment float2 made_check_fs(PresentVOut in [[stage_in]], texture2d<float> now 
                 // endpoints at p show background. Probe once per block even
                 // when the background itself has no motion or color error.
                 MadeWarp warp = {float2(0.0f), 0.0f, false};
-                if (i == 0 && edge < 0.5f) {
-                    warp = made_foreground(motion, z_now, z_before, size, p, current_z, old_z);
+                if (i == 0 && edge < 0.5f && u.sharpness == 0) {
+                    warp = made_foreground(motion, z_now, z_before, size, p, current_z, old_z, false);
+                } else if (i == 0 && edge < 0.5f) {
+                    const float2 center = min(corner + 2.5f, size - 0.5f) * pixel;
+                    const MadeWarp probe =
+                        made_foreground(motion, z_now, z_before, size, center, current_z, old_z, true);
+                    proposal = 2.0f * probe.shift * size;
+                }
+                if (u.sharpness != 0 && edge < 0.5f) {
+                    warp = made_crossing(motion, z_now, z_before, size, p, proposal, current_z);
                 }
                 if (!warp.valid && (dot(v, v) > 1.0f || edge > 0.0f)) {
                     warp = made_warp(motion, z_now, z_before, size, p, v, current_z, old_z);
                 }
                 if (warp.valid) {
+                    // A crossing can cover only part of this block. A visible
+                    // edge at another probe can supply the missing motion.
+                    if (u.sharpness != 0 && edge > 0.5f && warp.old_weight == 0.5f &&
+                        dot(proposal, proposal) == 0.0f &&
+                        made_depth_gap(z_now.sample(nearest_s, p - warp.shift).r,
+                                       max(current_z, old_z)) < 0.5f) {
+                        proposal = 2.0f * warp.shift * size;
+                    }
                     const float3 cur = now.sample(linear_sampler, p - warp.shift).rgb;
                     const float3 old = before.sample(linear_sampler, p + warp.shift).rgb;
                     const float3 expected = mix(cur, old, warp.old_weight);
@@ -1009,7 +1061,7 @@ fragment float2 made_check_fs(PresentVOut in [[stage_in]], texture2d<float> now 
     }
     const float direct = u.effect == 2 ? smoothstep(0.09f, 0.18f, local_error)
                                        : (any_unsure ? 1.0f : 0.0f);
-    return float2(smoothstep(0.05f, 0.12f, worst), direct);
+    return float4(smoothstep(0.05f, 0.12f, worst), direct, proposal);
 }
 
 // How much of the real frame to show there (made_overlay_alpha_fs), from made_check_fs. Single
@@ -1120,6 +1172,50 @@ static float made_limit(float3 color, float3 cur, float3 old) {
     return smoothstep(0.04f, 0.12f, made_color_gap(color, limited));
 }
 
+// At a moving silhouette only one endpoint may show the background.
+// Require a nearby patch of that surface visible in both frames, moving
+// with the proposed vector. Otherwise a missed blade could be painted out.
+static float made_reveal(texture2d<float> motion, texture2d<float> flags,
+                         texture2d<float> z_now, texture2d<float> z_before,
+                         texture2d<float> overlay, float2 p, float2 shift,
+                         float2 size, float4 bounds, bool use_old, float3 color,
+                         float3 cur, float3 old) {
+    constexpr sampler nearest_s(filter::nearest, address::clamp_to_edge);
+    const float3 visible = use_old ? old : cur;
+    const float3 hidden = use_old ? cur : old;
+    const float error = made_color_gap(color, visible);
+    // Only remove a trace of the occluder, not unrelated detail.
+    if (error < 0.08f || made_color_gap(color, hidden) >= error) {
+        return 0.0f;
+    }
+    const float2 q = p - shift;
+    const float2 r = p + shift;
+    const float z = z_now.sample(nearest_s, q).r;
+    const float prior = z_before.sample(nearest_s, r).r;
+    const float background = use_old ? prior : z;
+    if ((use_old ? z <= prior : prior <= z) || made_depth_gap(z, prior) < 0.9f ||
+        (!use_old && flags.sample(nearest_s, q).g > 0.5f)) {
+        return 0.0f;
+    }
+    const float2 v = 2.0f * shift * size;
+    for (int i = 0; i < 4; ++i) {
+        const float step = (i & 1) != 0 ? 2.0f : -2.0f;
+        const float2 d = ((i & 2) != 0 ? float2(step, 0.0f) : float2(0.0f, step)) / size;
+        if (made_border_support(p + d, shift, size, bounds) <= 0.0f ||
+            made_depth_gap(background, z_now.sample(nearest_s, q + d).r) > 0.1f ||
+            made_depth_gap(background, z_before.sample(nearest_s, r + d).r) > 0.1f) {
+            continue;
+        }
+        const float2 residual = motion.sample(nearest_s, q + d).rg - v;
+        if (dot(residual, residual) < 1.0f && flags.sample(nearest_s, q + d).g < 0.5f &&
+            overlay.sample(nearest_s, q + d).g < 0.1f &&
+            overlay.sample(nearest_s, r + d).g < 0.1f) {
+            return smoothstep(0.08f, 0.20f, error - made_color_gap(color, hidden));
+        }
+    }
+    return 0.0f;
+}
+
 // A HUD copy can extend past the last usable motion vector. Only look inward
 // from a nearby screen edge, and only count direct HUD coverage (not its halo).
 static bool made_edge_hud(texture2d<float> overlay, float2 p, float2 size, float4 bounds) {
@@ -1178,6 +1274,7 @@ fragment float4 made_repair_fs(PresentVOut in [[stage_in]], texture2d<float> now
                                texture2d<float> z_before [[texture(6)]],
                                texture2d<float> made [[texture(7)]],
                                texture2d<float> motion_flags [[texture(8)]],
+                               texture2d<float> check [[texture(9)]],
                                constant PresentUniforms& u [[buffer(1)]],
                                constant float4& bounds [[buffer(2)]]) {
     constexpr sampler linear_s(filter::linear, address::clamp_to_edge);
@@ -1194,6 +1291,7 @@ fragment float4 made_repair_fs(PresentVOut in [[stage_in]], texture2d<float> now
     const float alpha = max(mask.r, amount);
     if (alpha < 0.01f) {
         discard_fragment();
+        return float4(0.0f);
     }
     const float2 uv = u.fill_color.xy + p * u.fill_color.zw;
     const float3 real = now.sample(linear_s, uv).rgb;
@@ -1209,10 +1307,16 @@ fragment float4 made_repair_fs(PresentVOut in [[stage_in]], texture2d<float> now
         const float edge = made_depth_gap(current_z, old_z);
         bool crossing = false;
         if (separate_hud && amount > 0.1f && edge < 0.5f) {
-            // A narrow foreground object may be absent at p in both real
-            // frames. Only search within blocks flagged by the check pass.
-            const MadeWarp foreground =
-                made_foreground(motion, z_now, z_before, size, p, current_z, old_z);
+            // The broad search already ran once per 4x4 input block. Verify
+            // coverage here, where a tip can be much narrower than the block.
+            MadeWarp foreground = {float2(0.0f), 0.0f, false};
+            if (u.sharpness != 0) {
+                const float2 hint = check.sample(nearest_s, p * size / blocks).ba;
+                foreground = made_crossing(motion, z_now, z_before, size, p, hint, current_z);
+            } else {
+                foreground =
+                    made_foreground(motion, z_now, z_before, size, p, current_z, old_z, false);
+            }
             if (foreground.valid) {
                 warp = foreground;
                 crossing = true;
@@ -1318,8 +1422,8 @@ fragment float4 made_repair_fs(PresentVOut in [[stage_in]], texture2d<float> now
             // must not give the entire 3D repair block full confidence.
             const float expanded = (mask.r - hud) * support;
             float confidence = 0.0f;
-            // One visible surface is enough for a HUD edge, but moving
-            // geometry needs two consistent projections.
+            // Use a pair at the pixel itself, or a neighboring background
+            // pair at an occlusion boundary with trusted game vectors.
             if (warp.old_weight == 0.5f && support > 0.0f) {
                 const float2 q = p - warp.shift;
                 const float2 r = p + warp.shift;
@@ -1335,9 +1439,23 @@ fragment float4 made_repair_fs(PresentVOut in [[stage_in]], texture2d<float> now
                         motion.sample(linear_s, q).rg - 2.0f * warp.shift * size;
                     const float depth_error = made_depth_gap(z_now.sample(nearest_s, q).r,
                                                              z_before.sample(nearest_s, r).r);
-                    confidence *= (1.0f - smoothstep(0.25f, 4.0f, dot(residual, residual))) *
-                                  (1.0f - depth_error);
+                    // At a silhouette linear filtering mixes unrelated
+                    // vectors. Trust the point sample only when both projected
+                    // colors and depths independently agree on the surface.
+                    float error2 = dot(residual, residual);
+                    if (error2 > 0.25f && edge > 0.5f && support > 0.9f &&
+                        depth_error < 0.1f && u.use_fill != 0) {
+                        const float2 point_error =
+                            motion.sample(nearest_s, q).rg - 2.0f * warp.shift * size;
+                        error2 = min(error2, dot(point_error, point_error));
+                    }
+                    confidence *= (1.0f - smoothstep(0.25f, 4.0f, error2)) * (1.0f - depth_error);
                 }
+            } else if (warp.old_weight != 0.5f && u.use_fill != 0 && edge > 0.9f &&
+                       amount > 0.1f && hud == 0.0f) {
+                confidence = made_reveal(motion, motion_flags, z_now, z_before, overlay, p,
+                                         warp.shift, size, bounds, warp.old_weight == 1.0f,
+                                         made.sample(linear_s, p).rgb, cur, old);
             }
             weight = mix(expanded, weight, confidence);
         }

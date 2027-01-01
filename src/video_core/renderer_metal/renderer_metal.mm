@@ -1390,12 +1390,15 @@ private:
     /// real frame is shown in place of the made one then.
     id<MTLRenderPipelineState> made_cut_pipeline = nil;
     id<MTLTexture> fx_cut = nil;
-    /// Where a made frame cannot be right (made_check_fs, RG8), and how much of the real frame to
+    /// Where a made frame cannot be right (made_check_fs, RG), and how much of the real frame to
     /// show there (made_spread_fs, R8): a pixel for each 4x4 of the masks.
     id<MTLRenderPipelineState> made_check_pipeline = nil;
+    /// Paired depth can reuse a foreground motion proposal per block in BA.
+    id<MTLRenderPipelineState> made_check_motion_pipeline = nil;
     id<MTLRenderPipelineState> made_spread_pipeline = nil;
     id<MTLTexture> fx_check = nil;
     id<MTLTexture> fx_misplaced = nil;
+    u32 fx_motion_checks = 0; ///< Frames using block motion proposals for midpoint repair
     u32 fx_hud_repaired = 0; ///< Made frames using separate HUD coverage in midpoint repair
     u32 fx_depth_checked = 0; ///< Subset checked with both depth images
     u32 fx_checked = 0; ///< Made frames that were checked so (log)
@@ -1702,6 +1705,9 @@ void RendererMetal::CompilePresentPipelines() {
         alpha_desc.colorAttachments[0].pixelFormat = MTLPixelFormatRG8Unorm;
         if (alpha_desc.fragmentFunction != nil) {
             made_check_pipeline =
+                [device newRenderPipelineStateWithDescriptor:alpha_desc error:nil];
+            alpha_desc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+            made_check_motion_pipeline =
                 [device newRenderPipelineStateWithDescriptor:alpha_desc error:nil];
         }
         if (made_check_pipeline == nil || made_spread_pipeline == nil) {
@@ -4672,7 +4678,8 @@ id<MTLTexture> RendererMetal::EncodeMadeCheck(id<MTLCommandBuffer> buffer, id<MT
     const NSUInteger width = (mask_now.width + 3) / 4;
     const NSUInteger height = (mask_now.height + 3) / 4;
     const auto make = [&](__strong id<MTLTexture>& texture, MTLPixelFormat format) {
-        if (texture == nil || texture.width != width || texture.height != height) {
+        if (texture == nil || texture.width != width || texture.height != height ||
+            texture.pixelFormat != format) {
             MTLTextureDescriptor* desc =
                 [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
                                                                    width:width
@@ -4684,7 +4691,13 @@ id<MTLTexture> RendererMetal::EncodeMadeCheck(id<MTLCommandBuffer> buffer, id<MT
         }
         return texture != nil;
     };
-    if (!make(fx_check, MTLPixelFormatRG8Unorm) || !make(fx_misplaced, MTLPixelFormatR8Unorm)) {
+    // Keep the format across missing depth pairs. 60-to-120 and devices
+    // without paired depth keep the compact check texture.
+    const bool proposals = fx_previous_depth != nil && made_repair_alpha_pipeline != nil &&
+                           made_check_motion_pipeline != nil &&
+                           make(fx_check, MTLPixelFormatRGBA16Float);
+    if ((!proposals && !make(fx_check, MTLPixelFormatRG8Unorm)) ||
+        !make(fx_misplaced, MTLPixelFormatR8Unorm)) {
         return nil;
     }
     const f32 w = static_cast<f32>(width);
@@ -4701,6 +4714,7 @@ id<MTLTexture> RendererMetal::EncodeMadeCheck(id<MTLCommandBuffer> buffer, id<MT
                        0.0f},
         .use_fill = mask_before != nil ? 1 : 0,
         .effect = fg_sixty && fg_for_sixty ? 0 : (fx_depth_pair ? 2 : 1),
+        .sharpness = proposals && fx_motion_from_game ? 1 : 0,
     };
     const auto open = [&](id<MTLTexture> target, id<MTLRenderPipelineState> pipeline) {
         MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -4718,7 +4732,8 @@ id<MTLTexture> RendererMetal::EncodeMadeCheck(id<MTLCommandBuffer> buffer, id<MT
         [encoder setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:1];
         return encoder;
     };
-    id<MTLRenderCommandEncoder> check = open(fx_check, made_check_pipeline);
+    id<MTLRenderCommandEncoder> check =
+        open(fx_check, proposals ? made_check_motion_pipeline : made_check_pipeline);
     [check setFragmentTexture:now atIndex:0];
     [check setFragmentTexture:before atIndex:1];
     [check setFragmentTexture:made atIndex:2];
@@ -6304,6 +6319,9 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                         ScreenRectVertex(fg_area_x + fg_area_width, fg_area_y + fg_area_height,
                                          1.0f, 1.0f),
                     }};
+                    const bool block_motion =
+                        repair != nil && separate_hud && fx_depth_pair && fx_motion_from_game &&
+                        fx_check.pixelFormat == MTLPixelFormatRGBA16Float;
                     // fill_color: the area in the real picture (its texture coordinates).
                     const PresentUniforms uniforms = {
                         .o_resolution = {full_width, full_height, 1.0f / full_width,
@@ -6313,11 +6331,13 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                         // Only game vectors carry the matching uncertainty in mask_now.g.
                         .use_fill = fx_motion_from_game ? 1 : 0,
                         .effect = fx_depth_pair ? (separate_hud ? 2 : 1) : 0,
+                        .sharpness = block_motion ? 1 : 0,
                     };
                     [compose setRenderPipelineState:(repair != nil ? made_repair_pipeline
                                                                    : made_overlay_pipeline)];
                     if (repair != nil) {
                         fx_hud_repaired += separate_hud && fx_depth_pair ? 1 : 0;
+                        fx_motion_checks += block_motion ? 1 : 0;
                         [compose setFragmentTexture:fg_color[fg_prev_color] atIndex:2];
                         [compose setFragmentTexture:fx_motion atIndex:3];
                         [compose setFragmentTexture:repair atIndex:4];
@@ -6326,6 +6346,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                                             atIndex:6];
                         [compose setFragmentTexture:made_source atIndex:7];
                         [compose setFragmentTexture:mask_now atIndex:8];
+                        [compose setFragmentTexture:fx_check atIndex:9];
                         // Exclude padding and the bottom screen from depth-based repair.
                         f32 x, y, w, h;
                         Layout::DisplayOrientation orientation;
@@ -6363,10 +6384,12 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                              "from the real frame) was over {} of the last {} made frames, {} of "
                              "them were checked against both real frames ({} with paired depth), "
                              "{} used separate HUD coverage, {} masks without game vectors, "
-                             "{} empty masks, {} inputs with pre-HUD scene restoration",
+                             "{} empty masks, {} inputs with pre-HUD scene restoration, "
+                             "{} with block motion checks",
                              fx_overlay_used, fx_overlay_used + fx_overlay_unused, fx_checked,
                              fx_depth_checked, fx_hud_repaired, fx_masks_only, fx_empty_masks,
-                             fx_background_inputs);
+                             fx_background_inputs, fx_motion_checks);
+                    fx_motion_checks = 0;
                     fx_background_inputs = 0;
                     fx_masks_only = fx_empty_masks = 0;
                     fx_hud_repaired = 0;
