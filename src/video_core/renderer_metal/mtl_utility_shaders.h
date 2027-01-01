@@ -513,7 +513,7 @@ struct GameMotionOut {
 };
 
 static GameMotionOut game_motion_layout(PresentVOut in, texture2d<float> motion, float2 jx,
-                                        float2 jy, bool validate) {
+                                        float2 jy, bool validate, bool reject_guesses) {
     constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);
     const float4 here = motion.sample(nearest_sampler, in.tex_coord);
     const float2 m = here.rg;
@@ -523,6 +523,11 @@ static GameMotionOut game_motion_layout(PresentVOut in, texture2d<float> motion,
     // when the input is smaller than the game's picture.
     bool is_2d = abs(m.x) > 10000.0f;
     bool unsure = here.b > 0.99f || here.a > 1.02f;
+    // motion_output 1 marks an ambiguous geometry match with alpha 2. A sprite
+    // carries its depth in blue and a translucent layer can raise alpha slightly.
+    // Only test the center. A neighboring guess must not freeze a trusted surface.
+    const bool guessed = reject_guesses && here.a >= 1.5f && here.b < 0.99f;
+    bool corroborated = false;
     float nearest_error = 1e20f;
     int neighbors = 0;
     for (int i = 0; i < 4; ++i) {
@@ -532,14 +537,21 @@ static GameMotionOut game_motion_layout(PresentVOut in, texture2d<float> motion,
         // the center is enough. Never average foreground and background motion.
         if (validate && all(abs(near.rg) < 10000.0f)) {
             const float2 error = near.rg - m;
-            nearest_error = min(nearest_error, dot(error, error));
+            const float error2 = dot(error, error);
+            nearest_error = min(nearest_error, error2);
+            // A whole repeated mesh can share the same wrong motion. Only a
+            // confident sample within two source pixels can confirm the guess.
+            if (guessed && near.a >= 0.99f && near.a <= 1.02f && near.b < 0.99f &&
+                error2 <= 4.0f) {
+                corroborated = true;
+            }
             ++neighbors;
         }
         is_2d = is_2d || abs(near.r) > 10000.0f;
         unsure = unsure || near.b > 0.99f || near.a > 1.02f;
     }
     out.mask = float2(is_2d ? 1.0f : 0.0f, unsure ? 1.0f : 0.0f);
-    if (abs(m.x) > 10000.0f) {
+    if (abs(m.x) > 10000.0f || (guessed && !corroborated)) {
         return out;
     }
     const float2 duv = m / float2(motion.get_width(), motion.get_height());
@@ -565,12 +577,17 @@ static GameMotionOut game_motion_layout(PresentVOut in, texture2d<float> motion,
 
 fragment GameMotionOut game_motion_layout_fs(PresentVOut in [[stage_in]],
                                              texture2d<float> motion [[texture(0)]]) {
-    return game_motion_layout(in, motion, dfdx(in.tex_coord), dfdy(in.tex_coord), true);
+    return game_motion_layout(in, motion, dfdx(in.tex_coord), dfdy(in.tex_coord), true, false);
+}
+
+fragment GameMotionOut midpoint_motion_fs(PresentVOut in [[stage_in]],
+                                          texture2d<float> motion [[texture(0)]]) {
+    return game_motion_layout(in, motion, dfdx(in.tex_coord), dfdy(in.tex_coord), true, true);
 }
 
 // Keep the same HUD footprint without writing into the optical flow texture.
 fragment float2 hud_mask_fs(PresentVOut in [[stage_in]], texture2d<float> motion [[texture(0)]]) {
-    return game_motion_layout(in, motion, dfdx(in.tex_coord), dfdy(in.tex_coord), false).mask;
+    return game_motion_layout(in, motion, dfdx(in.tex_coord), dfdy(in.tex_coord), false, false).mask;
 }
 
 // The per-pixel 2D mask over a made frame: where the real frame after it or the one before it
@@ -1287,7 +1304,7 @@ fragment TaaInputs taa_inputs_fs(PresentVOut in [[stage_in]], texture2d<float> m
                                  texture2d<float> depth [[texture(1)]],
                                  constant PresentUniforms& u [[buffer(1)]]) {
     return taa_inputs(in.tex_coord,
-                      game_motion_layout(in, motion, dfdx(in.tex_coord), dfdy(in.tex_coord), false),
+                      game_motion_layout(in, motion, dfdx(in.tex_coord), dfdy(in.tex_coord), false, false),
                       motion, depth, u);
 }
 
@@ -1299,7 +1316,7 @@ fragment TaaInputsPicture taa_inputs_picture_fs(PresentVOut in [[stage_in]],
                                                 constant PresentUniforms& u [[buffer(1)]]) {
     const TaaInputs inputs =
         taa_inputs(in.tex_coord,
-                   game_motion_layout(in, motion, dfdx(in.tex_coord), dfdy(in.tex_coord), false),
+                   game_motion_layout(in, motion, dfdx(in.tex_coord), dfdy(in.tex_coord), false, false),
                    motion, depth, u);
     TaaInputsPicture out;
     out.motion = inputs.motion;

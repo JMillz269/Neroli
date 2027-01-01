@@ -1368,6 +1368,7 @@ private:
     /// Draws a screen's game motion vectors into the motion input of MetalFX, and the per-pixel
     /// masks into fx_overlay_mask.
     id<MTLRenderPipelineState> game_motion_pipeline = nil;
+    id<MTLRenderPipelineState> midpoint_motion_pipeline = nil;
     id<MTLRenderPipelineState> hud_mask_pipeline = nil; ///< Leaves optical flow untouched
     /// The real frame over a made one where the per-pixel 2D mask has text, menus or HUDs.
     id<MTLRenderPipelineState> made_overlay_pipeline = nil;
@@ -1706,6 +1707,14 @@ void RendererMetal::CompilePresentPipelines() {
         if (motion_desc.fragmentFunction != nil) {
             game_motion_pipeline = [device newRenderPipelineStateWithDescriptor:motion_desc
                                                                           error:nil];
+        }
+        motion_desc.fragmentFunction = [library newFunctionWithName:@"midpoint_motion_fs"];
+        if (motion_desc.fragmentFunction != nil) {
+            midpoint_motion_pipeline =
+                [device newRenderPipelineStateWithDescriptor:motion_desc error:nil];
+        }
+        if (midpoint_motion_pipeline == nil) {
+            LOG_WARNING(Render, "MetalFX: could not enable midpoint motion confidence checks");
         }
     }
     {
@@ -4407,7 +4416,10 @@ void RendererMetal::EncodeGameMotion(id<MTLCommandBuffer> buffer,
         const PresentUniforms uniforms = {
             .o_resolution = {target_w, target_h, 1.0f / target_w, 1.0f / target_h},
         };
-        [encoder setRenderPipelineState:(write_motion ? game_motion_pipeline : hud_mask_pipeline)];
+        id<MTLRenderPipelineState> motion_pipeline =
+            midpoint && midpoint_motion_pipeline != nil ? midpoint_motion_pipeline
+                                                        : game_motion_pipeline;
+        [encoder setRenderPipelineState:(write_motion ? motion_pipeline : hud_mask_pipeline)];
         [encoder setViewport:MTLViewport{0.0, 0.0, target_w, target_h, 0.0, 1.0}];
         [encoder setVertexBytes:vertices.data()
                          length:sizeof(ScreenRectVertex) * vertices.size()
