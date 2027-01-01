@@ -1266,9 +1266,11 @@ void Surface::Download(const VideoCore::BufferTextureCopy& download,
     // A small depth area the emulated CPU reads (Mario Kart 7 checks the depth around the sun
     // every frame for the glare): with Fast Depth Readback it gets the result of the previous
     // read while this one is copied without waiting for the GPU, so the frame is not stalled.
+    // The cache widens a probe to eight tiles (RasterizerCache::FlushRegion, 64x8 pixels), so an
+    // area of that size has to count as small.
     const u32 async_pixels = download.texture_rect.GetWidth() * download.texture_rect.GetHeight();
     const bool async_depth = GetQualityOptions().async_depth_readback && traits.is_depth &&
-                             async_pixels <= 16 * 16 && g_readback_reason != nullptr &&
+                             async_pixels <= 64 * 8 && g_readback_reason != nullptr &&
                              std::strcmp(g_readback_reason, "CPU access to GPU memory") == 0;
     // A render target the game copies to memory with the GSP every frame (Mario Kart 7, 256x264):
     // with Fast Transfer Readback the copy gets the previous frame's contents the same way,
