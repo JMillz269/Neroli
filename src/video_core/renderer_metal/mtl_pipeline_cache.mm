@@ -652,14 +652,13 @@ PipelineCache::ShaderHandle PipelineCache::UseFragmentShader(const Pica::RegsInt
 }
 
 PipelineCache::ShaderHandle PipelineCache::UseVertexShader(const Pica::RegsInternal& regs,
-                                                           Pica::ShaderSetup& setup) {
+                                                           Pica::ShaderSetup& setup, bool motion) {
     const PicaVSConfig config{regs, setup};
     const bool use_clip_planes = GetProfile().has_clip_planes;
     const bool sanitize_mul = accurate_mul;
     const bool half_interpolants = GetQualityOptions().half_interpolants;
     // With the game's motion vectors the program also keeps its clip positions for the next frame
     // and passes on those of the frame before (see MSL::VSHardwareMotion).
-    const bool motion = GetQualityOptions().game_motion;
     u64 hash = Common::HashCombine(config.Hash(), static_cast<u64>(use_clip_planes),
                                    static_cast<u64>(sanitize_mul),
                                    static_cast<u64>(half_interpolants),

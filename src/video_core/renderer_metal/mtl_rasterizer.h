@@ -247,6 +247,12 @@ public:
     /// the 2D drawing over the 3D picture differs from the frame before: a text box, a menu or a
     /// HUD changed, which frame generation must not morph between.
     bool EndOverlayFrame();
+    // HUD marks share the game's motion attachment. Collect it for slow MetalFX games
+    // even when optical flow supplies the vectors passed to the interpolator.
+    void SetFrameGenerationMask(bool enabled) {
+        frame_generation_mask = enabled;
+    }
+    bool CollectMotion() const;
     /// The picture a screen shows from `framebuffer`: a number of its own (each display transfer
     /// makes a new one; 0 when no transfer known wrote it) and how many of its draws were left out
     /// (their shader was still being built).
@@ -404,6 +410,7 @@ private:
     /// Draws since the last EndOverlayFrame: the screens are shown at every refresh of the 3DS
     /// (60 times a second), a game at 30 FPS draws a new frame at every other one.
     u32 draws_this_frame = 0;
+    bool frame_generation_mask = false;
 
     // The game's motion vectors (QualityOptions::game_motion), software vertex path.
     /// The motion texture of a color buffer (RG16Float, its size), cleared once a frame.

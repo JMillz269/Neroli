@@ -568,6 +568,11 @@ fragment GameMotionOut game_motion_layout_fs(PresentVOut in [[stage_in]],
     return game_motion_layout(in, motion, dfdx(in.tex_coord), dfdy(in.tex_coord), true);
 }
 
+// Keep the same HUD footprint without writing into the optical flow texture.
+fragment float2 hud_mask_fs(PresentVOut in [[stage_in]], texture2d<float> motion [[texture(0)]]) {
+    return game_motion_layout(in, motion, dfdx(in.tex_coord), dfdy(in.tex_coord), false).mask;
+}
+
 // The per-pixel 2D mask over a made frame: where the real frame after it or the one before it
 // has text, a menu or a HUD (game_motion_layout_fs), the real frame after it is shown instead of
 // what MetalFX made. 2D changes at the game's own frame rate and is never scrambled; the 3D

@@ -1368,6 +1368,7 @@ private:
     /// Draws a screen's game motion vectors into the motion input of MetalFX, and the per-pixel
     /// masks into fx_overlay_mask.
     id<MTLRenderPipelineState> game_motion_pipeline = nil;
+    id<MTLRenderPipelineState> hud_mask_pipeline = nil; ///< Leaves optical flow untouched
     /// The real frame over a made one where the per-pixel 2D mask has text, menus or HUDs.
     id<MTLRenderPipelineState> made_overlay_pipeline = nil;
     id<MTLRenderPipelineState> made_repair_pipeline = nil;
@@ -1401,6 +1402,9 @@ private:
     u64 fx_real_frame = 0;
     u32 fx_overlay_used = 0;     ///< Made frames with the 2D mask over them (log)
     u32 fx_overlay_unused = 0;
+    u32 fx_masks_only = 0; ///< HUD marks used without forwarding game vectors
+    u32 fx_empty_masks = 0; ///< Only the two-frame check was available
+    bool fx_hud_drawn = false;
     /// The same for VideoToolbox frame generation (EncodeVideoToolboxMask): the game's motion
     /// laid out at the size of the frames it interpolates (only for the mask's spread along the
     /// motion), the 2D masks of the last two real frames, and how much of the real frame each
@@ -1502,6 +1506,8 @@ private:
     /// The last part of the optical flow, once the game's motion is drawn: what changed in place.
     void EncodeFlowInPlace(id<MTLCommandBuffer> buffer, const std::array<s32, 4>& covered);
     bool GameMotionCoversArea() const;
+    bool OverlayCoversArea() const;
+    bool TopMotionCoversArea(id<MTLTexture> target) const;
     /// Whether the game's motion of the top screen fills a texture laid out over the area of
     /// frame generation (fx_motion for MetalFX, vt_motion for VideoToolbox).
     bool GameMotionCoversArea(id<MTLTexture> target) const;
@@ -1689,6 +1695,11 @@ void RendererMetal::CompilePresentPipelines() {
         }
         MTLRenderPipelineDescriptor* motion_desc = [MTLRenderPipelineDescriptor new];
         motion_desc.vertexFunction = [library newFunctionWithName:@"present_vs"];
+        motion_desc.fragmentFunction = [library newFunctionWithName:@"hud_mask_fs"];
+        motion_desc.colorAttachments[0].pixelFormat = MTLPixelFormatRG8Unorm;
+        if (motion_desc.fragmentFunction != nil) {
+            hud_mask_pipeline = [device newRenderPipelineStateWithDescriptor:motion_desc error:nil];
+        }
         motion_desc.fragmentFunction = [library newFunctionWithName:@"game_motion_layout_fs"];
         motion_desc.colorAttachments[0].pixelFormat = MTLPixelFormatRG16Float;
         motion_desc.colorAttachments[1].pixelFormat = MTLPixelFormatRG8Unorm;
@@ -2968,6 +2979,8 @@ bool RendererMetal::UseFrameGeneration(const Layout::FramebufferLayout& layout) 
     const double limit = Settings::GetFrameLimit();
     const bool sixty_fps = for_sixty && fg_cadence < 1.3f;
     fg_sixty = sixty_fps;
+    // Decide between pictures, never between selecting a vertex program and drawing it.
+    rasterizer.SetFrameGenerationMask(thirty_fps && fg_metalfx && hud_mask_pipeline != nil);
     if (mode >= 2 && fg_cadence < 1.3f && options.display_hz < 100 && !fg_hz_warned) {
         fg_hz_warned = true;
         LOG_WARNING(Render, "Frame generation: the game runs at 60 FPS and the display at {} Hz, "
@@ -4276,8 +4289,20 @@ bool RendererMetal::GameMotionCoversArea(id<MTLTexture> target) const {
     // The game's motion of the top screen fills the whole motion input (frame generation on the
     // top screen only, or a layout with nothing else in its area): the optical flow would be
     // drawn over everywhere, so it is not needed.
-    if (!GetQualityOptions().game_motion || target == nil || game_motion_pipeline == nil ||
-        fx_top_screen == nullptr || fx_top_screen->motion == nil) {
+    return GetQualityOptions().game_motion && game_motion_pipeline != nil &&
+           TopMotionCoversArea(target);
+}
+
+bool RendererMetal::OverlayCoversArea() const {
+    if (GetQualityOptions().game_motion) {
+        return GameMotionCoversArea();
+    }
+    return !(fg_sixty && fg_for_sixty) && hud_mask_pipeline != nil &&
+           TopMotionCoversArea(fx_motion);
+}
+
+bool RendererMetal::TopMotionCoversArea(id<MTLTexture> target) const {
+    if (target == nil || fx_top_screen == nullptr || fx_top_screen->motion == nil) {
         return false;
     }
     const f32 target_w = static_cast<f32>(target.width);
@@ -4298,14 +4323,16 @@ void RendererMetal::EncodeGameMotion(id<MTLCommandBuffer> buffer,
                                      const Layout::FramebufferLayout& layout, bool flow_ran) {
     fx_game_motion_area = {};
     fx_overlay_now = false;
-    if (fx_motion == nil || game_motion_pipeline == nil) {
+    const bool use_game = GetQualityOptions().game_motion;
+    const bool midpoint = !(fg_sixty && fg_for_sixty);
+    if (fx_motion == nil) {
         return;
     }
-    const ScreenInfo* screen = GetQualityOptions().game_motion ? fx_top_screen : nullptr;
+    const ScreenInfo* screen = fx_top_screen;
     if (screen != nullptr && screen->motion == nil) {
         screen = nullptr;
     }
-    if (GetQualityOptions().game_motion) {
+    if (use_game) {
         (screen != nullptr ? fx_game_motion_with : fx_game_motion_without)++;
         if (fx_game_motion_with + fx_game_motion_without >= 300) {
             LOG_INFO(Render, "Game motion vectors: {} of the last {} interpolated frames got them",
@@ -4313,9 +4340,9 @@ void RendererMetal::EncodeGameMotion(id<MTLCommandBuffer> buffer,
             fx_game_motion_with = fx_game_motion_without = 0;
         }
     }
-    const bool flow = flow_ran;
-    if (screen == nullptr) {
-        if (fx_motion_from_game && !flow) {
+    const bool write_motion = use_game && screen != nullptr && game_motion_pipeline != nil;
+    if (!write_motion) {
+        if (fx_motion_from_game && !flow_ran) {
             // Back to no motion (the optical flow writes the whole input itself).
             MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
             pass.colorAttachments[0].texture = fx_motion;
@@ -4325,15 +4352,21 @@ void RendererMetal::EncodeGameMotion(id<MTLCommandBuffer> buffer,
             [[buffer renderCommandEncoderWithDescriptor:pass] endEncoding];
         }
         fx_motion_from_game = false;
-        return;
+        if (!midpoint || hud_mask_pipeline == nil) {
+            return;
+        }
+        // Even without a snapshot carrying HUD marks, a cleared mask allows the
+        // two-frame check to use the optical flow and any paired game depth.
     }
     const f32 target_w = static_cast<f32>(fx_motion.width);
     const f32 target_h = static_cast<f32>(fx_motion.height);
     f32 x, y, w, h;
     Layout::DisplayOrientation orientation;
     std::array<ScreenRectVertex, 4> vertices;
-    if (!TopScreenRect(layout, target_w, target_h, x, y, w, h, orientation) ||
-        !MakeScreenVertices(vertices, screen->depth_texcoords, x, y, w, h, orientation)) {
+    const bool draw_mask =
+        screen != nullptr && TopScreenRect(layout, target_w, target_h, x, y, w, h, orientation) &&
+        MakeScreenVertices(vertices, screen->depth_texcoords, x, y, w, h, orientation);
+    if (!draw_mask && !midpoint) {
         return;
     }
     // The per-pixel masks of this frame go into the other of the two textures.
@@ -4353,33 +4386,43 @@ void RendererMetal::EncodeGameMotion(id<MTLCommandBuffer> buffer,
     if (mask == nil) {
         return;
     }
-    // Over the optical flow's motion (which then stays around the top screen), or over no motion.
     MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
-    pass.colorAttachments[0].texture = fx_motion;
-    pass.colorAttachments[0].loadAction = flow ? MTLLoadActionLoad : MTLLoadActionClear;
-    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-    pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
-    pass.colorAttachments[1].texture = mask;
-    pass.colorAttachments[1].loadAction = MTLLoadActionClear;
-    pass.colorAttachments[1].storeAction = MTLStoreActionStore;
-    pass.colorAttachments[1].clearColor = MTLClearColorMake(0, 0, 0, 0);
+    if (write_motion) {
+        pass.colorAttachments[0].texture = fx_motion;
+        pass.colorAttachments[0].loadAction = flow_ran ? MTLLoadActionLoad : MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+    }
+    MTLRenderPassColorAttachmentDescriptor* hud = pass.colorAttachments[write_motion ? 1 : 0];
+    hud.texture = mask;
+    hud.loadAction = MTLLoadActionClear;
+    hud.storeAction = MTLStoreActionStore;
+    hud.clearColor = MTLClearColorMake(0, 0, 0, 0);
     id<MTLRenderCommandEncoder> encoder = [buffer renderCommandEncoderWithDescriptor:pass];
-    encoder.label = @"game motion vectors";
-    const PresentUniforms uniforms = {
-        .o_resolution = {target_w, target_h, 1.0f / target_w, 1.0f / target_h},
-    };
-    [encoder setRenderPipelineState:game_motion_pipeline];
-    [encoder setViewport:MTLViewport{0.0, 0.0, target_w, target_h, 0.0, 1.0}];
-    [encoder setVertexBytes:vertices.data()
-                     length:sizeof(ScreenRectVertex) * vertices.size()
-                    atIndex:0];
-    [encoder setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
-    [encoder setFragmentTexture:screen->motion atIndex:0];
-    [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    if (encoder == nil) {
+        return;
+    }
+    encoder.label = write_motion ? @"game motion vectors" : @"frame generation HUD mask";
+    if (draw_mask) {
+        const PresentUniforms uniforms = {
+            .o_resolution = {target_w, target_h, 1.0f / target_w, 1.0f / target_h},
+        };
+        [encoder setRenderPipelineState:(write_motion ? game_motion_pipeline : hud_mask_pipeline)];
+        [encoder setViewport:MTLViewport{0.0, 0.0, target_w, target_h, 0.0, 1.0}];
+        [encoder setVertexBytes:vertices.data()
+                         length:sizeof(ScreenRectVertex) * vertices.size()
+                        atIndex:0];
+        [encoder setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+        [encoder setFragmentTexture:screen->motion atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        if (write_motion) {
+            fx_motion_from_game = true;
+            fx_game_motion_area = {x / target_w, y / target_h, w / target_w, h / target_h};
+        }
+    }
     [encoder endEncoding];
-    fx_motion_from_game = true;
-    fx_game_motion_area = {x / target_w, y / target_h, w / target_w, h / target_h};
     fx_overlay_mask_frame[fx_overlay_index] = fx_real_frame;
+    fx_hud_drawn = draw_mask;
     fx_overlay_now = true;
 }
 
@@ -4658,9 +4701,9 @@ void RendererMetal::EncodeFrameGenerationDepth(const Layout::FramebufferLayout& 
                                                    : Layout::DisplayOrientation::Portrait;
         std::array<ScreenRectVertex, 4> vertices;
         if (MakeScreenVertices(vertices, screen->depth_texcoords, x, y, w, h, orientation)) {
-            // Only pair actual display-transfer snapshots with matching motion.
-            if (encoder != nil && fx_previous_depth != nil && screen->picture != 0 &&
-                screen->motion != nil) {
+            // Pair consecutive display-transfer snapshots. Optical flow has its
+            // own vectors even when a snapshot lacks game motion.
+            if (encoder != nil && fx_previous_depth != nil && screen->picture != 0) {
                 fx_depth_frame = fx_real_frame;
                 fx_depth_pair = consecutive;
             }
@@ -4937,7 +4980,7 @@ void RendererMetal::ApplyTemporalAA() {
     // The color buffer the top screen's picture is drawn in is learned at its copies (the
     // rasterizer, by the framebuffers they go to, SetScreenAddresses): frames of the game's
     // motion end when it is copied out, and the jitter goes to it (not to the bottom screen's).
-    if (!options.game_motion) {
+    if (!rasterizer.CollectMotion()) {
         rasterizer.ClearJitterTargets();
     }
     if (!options.temporal_aa || !options.game_motion || !options.temporal_jitter) {
@@ -5375,7 +5418,10 @@ bool RendererMetal::EncodeMetalFX(__strong id<MTLCommandBuffer>& buffer, id<MTLT
             // is in the area as well): searching there too was most of the flow's work.
             covered = GameMotionPixels();
             EncodeMotionVectors(buffer, color, previous, fx_reset, covered);
-            flow_ran = true;
+            flow_ran = !fx_flow_failed;
+            if (!flow_ran) {
+                fx_misfit_valid = false;
+            }
         }
     }
     // The game's own motion over the top screen, where it has it (QualityOptions::game_motion).
@@ -5385,7 +5431,8 @@ bool RendererMetal::EncodeMetalFX(__strong id<MTLCommandBuffer>& buffer, id<MTLT
         fx_motion_from_game = true;
     }
     fx_motion_from_flow = flow_ran;
-    if (GetQualityOptions().game_motion || fx_motion_from_game) {
+    fx_overlay_now = false;
+    if (!(fg_sixty && fg_for_sixty) || GetQualityOptions().game_motion || fx_motion_from_game) {
         EncodeGameMotion(buffer, fx_layout, flow_ran);
     }
     if (flow_ran && fx_misfit_valid && !fx_flow_failed) {
@@ -5651,7 +5698,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
     // 3D) had half its frames made by nothing, uneven 30 FPS stretches.
     const bool vt_mask = !fg_metalfx && EncodeVideoToolboxMask(layout);
     const bool overlay_mask =
-        (fg_metalfx && made_overlay_pipeline != nil && GameMotionCoversArea()) || vt_mask;
+        (fg_metalfx && made_overlay_pipeline != nil && OverlayCoversArea()) || vt_mask;
     if (fg_overlay_changed && fg_prev >= 0 && !overlay_mask) {
         fg_prev = -1;
         fg_overlay_skips++;
@@ -5707,7 +5754,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
     }
     if (!make_between) {
         fx_reset = true;
-        if (fg_metalfx && fx_metal4 && GameMotionCoversArea()) {
+        if (fg_metalfx && fx_metal4 && OverlayCoversArea()) {
             // The 2D mask of this frame all the same: the next made frame needs those of both its
             // real frames. Without the first one, what MetalFX made of the 2D that moves showed
             // where it had been, for one frame each time (the GPU behind, a dropped frame).
@@ -6134,6 +6181,8 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                     [compose drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0
                                 vertexCount:4];
                     fx_overlay_used++;
+                    fx_empty_masks += !fx_hud_drawn ? 1 : 0;
+                    fx_masks_only += fx_hud_drawn && !fx_motion_from_game ? 1 : 0;
                 } else {
                     fx_overlay_unused++;
                 }
@@ -6142,9 +6191,11 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                              "Frame generation: the per-pixel 2D mask (text, menus, HUDs shown "
                              "from the real frame) was over {} of the last {} made frames, {} of "
                              "them were checked against both real frames ({} with paired depth), "
-                             "{} used separate HUD coverage",
+                             "{} used separate HUD coverage, {} masks without game vectors, "
+                             "{} empty masks",
                              fx_overlay_used, fx_overlay_used + fx_overlay_unused, fx_checked,
-                             fx_depth_checked, fx_hud_repaired);
+                             fx_depth_checked, fx_hud_repaired, fx_masks_only, fx_empty_masks);
+                    fx_masks_only = fx_empty_masks = 0;
                     fx_hud_repaired = 0;
                     fx_overlay_used = fx_overlay_unused = fx_checked = fx_depth_checked = 0;
                 }

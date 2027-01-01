@@ -245,11 +245,11 @@ bool RasterizerMetal::AccelerateDrawBatch(bool is_indexed) {
 
     HardwareDraw draw;
     draw.is_indexed = is_indexed;
-    draw.vertex = pipeline_cache.UseVertexShader(regs, pica.vs_setup);
+    draw.motion = CollectMotion();
+    draw.vertex = pipeline_cache.UseVertexShader(regs, pica.vs_setup, draw.motion);
     if (!draw.vertex) {
         return false;
     }
-    draw.motion = GetQualityOptions().game_motion; // As UseVertexShader made the program
 
     const u32 num_vertices = regs.pipeline.num_vertices;
     const auto topology = regs.pipeline.triangle_topology.Value();
@@ -534,7 +534,7 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
     bool motion_clear = false;
     bool motion_pass = false;
     bool over_scene = false; ///< Drawn after this frame's 3D scene into the same color buffer
-    if (GetQualityOptions().game_motion && has_color && !has_depth && !write_depth_fb &&
+    if (CollectMotion() && has_color && !has_depth && !write_depth_fb &&
         !shadow_rendering && pipeline_cache.MotionVertexShaderReady()) {
         // 2D drawn over the picture in a pass of its own, without the depth buffer (text boxes
         // and HUDs often are): the pass gets the motion attachment the 3D scene of this frame
@@ -573,7 +573,7 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
             }
         }
     }
-    if (GetQualityOptions().game_motion && has_color && has_depth && !shadow_rendering &&
+    if (CollectMotion() && has_color && has_depth && !shadow_rendering &&
         pipeline_cache.MotionVertexShaderReady()) {
         RenderTarget probe = framebuffer->Target();
         // A hardware vertex shader made without the motion outputs (MSL::VSHardwareMotion) has
@@ -628,7 +628,7 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
     // a copy pasted over it: it samples the scene's color buffer): it shows the scene, whose
     // motion stays, and drawn over the whole screen like 2D it would mark all of it.
     const bool layer_draw = has_color && !write_depth_fb && !shadow_rendering;
-    if (GetQualityOptions().game_motion && layer_draw && !has_depth && !motion_pass) {
+    if (CollectMotion() && layer_draw && !has_depth && !motion_pass) {
         layer_counts[3]++;
     }
     const bool hw_without_motion = hw_draw != nullptr && !hw_draw->motion;
@@ -2417,9 +2417,15 @@ RasterizerMetal::ShownPicture RasterizerMetal::FindShownPicture(PAddr framebuffe
     return found != nullptr ? ShownPicture{found->number, found->missing} : ShownPicture{};
 }
 
+bool RasterizerMetal::CollectMotion() const {
+    const auto& options = GetQualityOptions();
+    return options.game_motion || (frame_generation_mask && options.frame_generation > 0 &&
+                                   options.frame_generation_metalfx);
+}
+
 bool RasterizerMetal::SnapshotsWanted() const {
     return (GetQualityOptions().frame_generation_depth && FrameGenerationDepthInUse()) ||
-           GetQualityOptions().game_motion;
+           CollectMotion();
 }
 
 u64 RasterizerMetal::HardwareMotionBaseKey(u32 count) const {
@@ -2678,7 +2684,7 @@ fragment float4 motion_merge_fs(float4 position [[position]],
 
 void RasterizerMetal::EndMotionFrame() {
     refreshes_without_motion_end = 0;
-    if (!GetQualityOptions().game_motion) {
+    if (!CollectMotion()) {
         return;
     }
     // Before the positions buffer may be made anew below. A frame without such layers forgets
@@ -2879,7 +2885,7 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
     consider(top_right_addresses, CopiedTo::TopRight);
     consider(bottom_screen_addresses, CopiedTo::Bottom);
     bool top_picture = false;
-    if (best != nullptr && GetQualityOptions().game_motion) {
+    if (best != nullptr && CollectMotion()) {
         if (copied_to == CopiedTo::Top) {
             top_picture = true;
             if (NoteSource(top_sources, best->address)) {
@@ -3049,7 +3055,7 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
                 motion_source = again->motion;
             }
             slot->has_motion = false;
-            if (best != nullptr && top_picture && GetQualityOptions().game_motion) {
+            if (best != nullptr && top_picture && CollectMotion()) {
                 // Logged when the reason the top screen's picture has (no) motion changes.
                 const auto it = motion_textures.find((__bridge void*)best->color);
                 const int reason =
@@ -3075,7 +3081,7 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
                              it == motion_textures.end() ? 0 : it->second.cleared_frame);
                 }
             }
-            if (motion_source != nil && GetQualityOptions().game_motion) {
+            if (motion_source != nil && CollectMotion()) {
                 if (slot->motion == nil || slot->motion.width != motion_source.width ||
                     slot->motion.height != motion_source.height ||
                     slot->motion.pixelFormat != motion_source.pixelFormat) {

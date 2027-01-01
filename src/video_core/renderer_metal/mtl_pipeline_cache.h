@@ -124,7 +124,8 @@ public:
      * nullptr if the program cannot be translated or failed to compile, in which case the draw has
      * to use the software vertex path.
      */
-    ShaderHandle UseVertexShader(const Pica::RegsInternal& regs, Pica::ShaderSetup& setup);
+    ShaderHandle UseVertexShader(const Pica::RegsInternal& regs, Pica::ShaderSetup& setup,
+                                 bool motion);
 
     /// The vertex program of the software vertex path; with `motion` the one that also takes the
     /// positions of the frame before (its pipelines have vs_hash 1).
