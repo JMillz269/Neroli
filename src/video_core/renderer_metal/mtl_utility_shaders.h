@@ -946,6 +946,127 @@ static float made_support(MadeWarp warp, float3 cur, float3 old) {
                : 1.0f;
 }
 
+// Background seen through a narrow gap between nearer surfaces (between the
+// hilt of a sword and the head beside it, an arm and the body). Its motion can
+// carry one or both projected endpoints onto those surfaces, and the made
+// frame then shows a copy of them in the gap. No pair can confirm a midpoint
+// there, but the depths alone tell that the copy is wrong.
+struct MadeGap {
+    float2 fill;   // Where the background is visible, from the midpoint
+    bool from_old; // In the frame before. Otherwise in the current one
+    bool hit_now;  // The current endpoint is on (or next to) a nearer surface
+    bool hit_old;
+    float2 at_now; // Where that surface is, from the midpoint
+    float2 at_old;
+    bool valid;
+};
+
+static bool made_nearer(float z, float than) {
+    return z > than && made_depth_gap(z, than) > 0.5f;
+}
+
+// Whether the nearer surface moving by v covers the midpoint itself. Then it
+// belongs there. Without a trusted motion assume that it does.
+static bool made_covers(texture2d<float> motion, texture2d<float> flags, texture2d<float> z_now,
+                        float2 size, float2 p, float2 at, float limit) {
+    constexpr sampler nearest_s(filter::nearest, address::clamp_to_edge);
+    if (flags.sample(nearest_s, at).g > 0.5f) {
+        return true;
+    }
+    const float2 v = motion.sample(nearest_s, at).rg;
+    return made_nearer(z_now.sample(nearest_s, p - 0.5f * v / size).r, limit);
+}
+
+// Whether the nearer surface at a place of the frame before is clear of the
+// midpoint. The motion is that of the current frame, so look for the same
+// surface close to where it was. False when it is not found.
+static bool made_clear(texture2d<float> motion, texture2d<float> flags, texture2d<float> z_now,
+                       texture2d<float> z_before, float2 size, float2 p, float2 at, float limit) {
+    constexpr sampler nearest_s(filter::nearest, address::clamp_to_edge);
+    const float z = z_before.sample(nearest_s, at).r;
+    for (int i = 0; i < 9; ++i) {
+        const float reach = i == 0 ? 0.0f : (i < 5 ? 3.0f : 8.0f);
+        const float side = (i & 1) != 0 ? reach : -reach;
+        const float2 near = at + ((i & 2) != 0 ? float2(side, 0.0f) : float2(0.0f, side)) / size;
+        const float current = z_now.sample(nearest_s, near).r;
+        if (made_nearer(current, limit) && made_depth_gap(current, z) < 0.5f) {
+            return !made_covers(motion, flags, z_now, size, p, near, limit);
+        }
+    }
+    return false;
+}
+
+static MadeGap made_gap(texture2d<float> motion, texture2d<float> flags, texture2d<float> z_now,
+                        texture2d<float> z_before, float2 size, float2 p, float4 bounds) {
+    constexpr sampler nearest_s(filter::nearest, address::clamp_to_edge);
+    const MadeGap none = {float2(0.0f), false, false, false, float2(0.0f), float2(0.0f), false};
+    const float2 v = motion.sample(nearest_s, p).rg;
+    if (dot(v, v) <= 4.0f || flags.sample(nearest_s, p).g > 0.5f) {
+        return none;
+    }
+    const float current_z = z_now.sample(nearest_s, p).r;
+    const float old_z = z_before.sample(nearest_s, p).r;
+    // Only what is nearer than all that shows at p in both frames is in the
+    // way, unless what was at p has moved off it by the midpoint.
+    float limit = max(current_z, old_z);
+    if (made_nearer(old_z, current_z) &&
+        made_clear(motion, flags, z_now, z_before, size, p, p, current_z)) {
+        limit = current_z;
+    }
+    const float2 shift = 0.5f * v / size;
+    const float2 q = p - shift;
+    const float2 r = p + shift;
+    const bool now_inside = all(q > bounds.xy) && all(q < bounds.zw);
+    const bool old_inside = all(r > bounds.xy) && all(r < bounds.zw);
+    // One texel around the endpoints as well: a copy has a soft edge.
+    bool hit_now = false;
+    bool hit_old = false;
+    float2 at_now = q;
+    float2 at_old = r;
+    for (int i = 0; i < 5; ++i) {
+        const float2 d = i == 0 ? float2(0.0f)
+                                : float2((i & 1) != 0 ? 1.0f : -1.0f, (i & 2) != 0 ? 1.0f : -1.0f) /
+                                      size;
+        if (now_inside && !hit_now && made_nearer(z_now.sample(nearest_s, q + d).r, limit)) {
+            hit_now = true;
+            at_now = q + d;
+        }
+        if (old_inside && !hit_old && made_nearer(z_before.sample(nearest_s, r + d).r, limit)) {
+            hit_old = true;
+            at_old = r + d;
+        }
+    }
+    if (!hit_now && !hit_old) {
+        return none;
+    }
+    if (hit_now && made_covers(motion, flags, z_now, size, p, at_now, limit)) {
+        return none;
+    }
+    if (hit_old && !made_clear(motion, flags, z_now, z_before, size, p, at_old, limit)) {
+        return none;
+    }
+    // The endpoint that still shows the background has it where it belongs.
+    // With neither, the current frame at p itself: it is the background too,
+    // off by half its motion, for one made frame and only inside the gap.
+    const float2 residual = motion.sample(nearest_s, q).rg - v;
+    if (now_inside && !hit_now && dot(residual, residual) <= 4.0f) {
+        return MadeGap{-shift, false, hit_now, hit_old, at_now - p, at_old - p, true};
+    }
+    if (old_inside && !hit_old &&
+        made_depth_gap(z_before.sample(nearest_s, r).r, current_z) < 0.5f) {
+        return MadeGap{shift, true, hit_now, hit_old, at_now - p, at_old - p, true};
+    }
+    return MadeGap{float2(0.0f), false, hit_now, hit_old, at_now - p, at_old - p, true};
+}
+
+// How much of the surface in the way shows in the made color, instead of the
+// background: nothing is changed where MetalFX already found the background.
+static float made_gap_trace(float3 color, float3 fill, float3 blocker) {
+    const float3 d = blocker - fill;
+    const float share = dot(color - fill, d) / max(dot(d, d), 0.0001f);
+    return smoothstep(0.3f, 0.5f, share) * smoothstep(0.04f, 0.1f, made_color_gap(color, fill));
+}
+
 // BA carries one signed motion proposal in input pixels. It is never
 // interpolated between blocks. For both check and repair, sharpness selects
 // the wide target with game motion. The compact target drops BA.
@@ -1013,8 +1134,26 @@ fragment float4 made_check_fs(PresentVOut in [[stage_in]], texture2d<float> now 
                 if (u.sharpness != 0 && edge < 0.5f) {
                     warp = made_crossing(motion, z_now, z_before, size, p, proposal, current_z);
                 }
+                const bool crossing = warp.valid;
                 if (!warp.valid && (dot(v, v) > 1.0f || edge > 0.0f)) {
                     warp = made_warp(motion, z_now, z_before, size, p, v, current_z, old_z);
+                }
+                if (u.sharpness != 0 && !crossing && (!warp.valid || warp.old_weight != 0.5f)) {
+                    const MadeGap gap = made_gap(motion, mask_now, z_now, z_before, size, p,
+                                                 float4(0.0f, 0.0f, 1.0f, 1.0f));
+                    if (gap.valid) {
+                        const float3 fill = gap.from_old
+                                                ? before.sample(linear_sampler, p + gap.fill).rgb
+                                                : now.sample(linear_sampler, p + gap.fill).rgb;
+                        if (gap.hit_now) {
+                            const float3 hit = now.sample(linear_sampler, p + gap.at_now).rgb;
+                            local_error = max(local_error, made_gap_trace(color, fill, hit));
+                        }
+                        if (gap.hit_old) {
+                            const float3 hit = before.sample(linear_sampler, p + gap.at_old).rgb;
+                            local_error = max(local_error, made_gap_trace(color, fill, hit));
+                        }
+                    }
                 }
                 if (warp.valid) {
                     // A crossing can cover only part of this block. A visible
@@ -1343,6 +1482,34 @@ fragment float4 made_repair_fs(PresentVOut in [[stage_in]], texture2d<float> now
                             break;
                         }
                     }
+                }
+            }
+        }
+        // With game vectors only: they say where the background went.
+        if (separate_hud && u.sharpness != 0 && hud == 0.0f && !crossing &&
+            (!warp.valid || warp.old_weight != 0.5f)) {
+            const MadeGap gap = made_gap(motion, motion_flags, z_now, z_before, size, p, bounds);
+            if (gap.valid) {
+                float3 fill = real;
+                // (Not from under the HUD.)
+                if (overlay.sample(linear_s, p + gap.fill).g < 0.1f) {
+                    const float2 from = uv + gap.fill * u.fill_color.zw;
+                    fill = gap.from_old ? before.sample(linear_s, from).rgb
+                                        : now.sample(linear_s, from).rgb;
+                }
+                const float3 color = made.sample(linear_s, p).rgb;
+                float trace = 0.0f;
+                if (gap.hit_now) {
+                    const float2 at = uv + gap.at_now * u.fill_color.zw;
+                    trace = made_gap_trace(color, fill, now.sample(linear_s, at).rgb);
+                }
+                if (gap.hit_old) {
+                    const float2 at = uv + gap.at_old * u.fill_color.zw;
+                    const float3 hit = before.sample(linear_s, at).rgb;
+                    trace = max(trace, made_gap_trace(color, fill, hit));
+                }
+                if (trace > 0.0f) {
+                    return float4(fill, trace * smoothstep(0.02f, 0.2f, alpha));
                 }
             }
         }
