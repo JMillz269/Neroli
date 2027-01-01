@@ -215,7 +215,10 @@ struct ReadbackRhythm {
         if (small_depth && regular_reads >= CHECK_READS) {
             return Answer::AfterPause;
         }
-        regular_reads = 0;
+        // Checks that come and go (a light at the edge of the picture) still add up.
+        if (!small_depth) {
+            regular_reads = 0;
+        }
         return Answer::Wait;
     }
 };
@@ -316,8 +319,20 @@ private:
     id<MTLTexture> stencil_copy = nil;
     id<MTLBuffer> stencil_copy_buffer = nil;
 
-    /// Small depth readbacks the CPU asks for every frame, answered with the previous result
-    /// while the next one is copied in the background (see Surface::Download).
+    /// Copies of whole depth surfaces the CPU reads small areas of every frame, made in the
+    /// background (see Surface::AnswerDepthProbe).
+    struct DepthSnapshot {
+        id<MTLBuffer> ready = nil;   ///< What reads get
+        id<MTLBuffer> copying = nil; ///< The next one, done at `tick`
+        u64 tick = 0;
+        bool has_ready = false;
+        bool pending = false;
+        ReadbackRhythm rhythm;
+    };
+    std::unordered_map<u64, DepthSnapshot> depth_snapshots;
+
+    /// Readbacks the game asks for every frame, answered with the previous result while the next
+    /// one is copied in the background (see Surface::Download).
     struct AsyncReadback {
         id<MTLBuffer> buffer = nil;
         u64 tick = 0;
@@ -433,6 +448,16 @@ private:
 
     /// Performs blit between the scaled/unscaled images
     void BlitScale(const VideoCore::TextureBlit& blit, bool up_scale);
+
+    /// Records the copy of an area of the unscaled texture into `target`, in the staging layout
+    /// (with a stencil: the depths as floats, then the stencil bytes).
+    void EncodeDownload(u32 level, MTLOrigin origin, MTLSize size, id<MTLBuffer> target,
+                        NSUInteger offset);
+
+    /// Answers a small depth read of the CPU from the last background copy of the surface and
+    /// starts the next one. False when there is none yet and the read has to wait for the GPU.
+    bool AnswerDepthProbe(const VideoCore::BufferTextureCopy& download,
+                          const VideoCore::StagingData& staging);
 
 public:
     TextureRuntime* runtime;

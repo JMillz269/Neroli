@@ -1259,28 +1259,149 @@ void Surface::UploadCustom(const VideoCore::Material* custom_material, u32 level
     }
 }
 
+/// A pixel of a depth-stencil texture, copied as a float and a byte, as the 3DS has it.
+static u32 PackD24S8(const u8* depth_bytes, u8 stencil) {
+    f32 depth;
+    std::memcpy(&depth, depth_bytes, sizeof(depth));
+    return (static_cast<u32>(std::clamp(depth, 0.0f, 1.0f) * 16777215.0f) << 8) | stencil;
+}
+
+void Surface::EncodeDownload(u32 level, MTLOrigin origin, MTLSize size, id<MTLBuffer> target,
+                             NSUInteger offset) {
+    id<MTLTexture> texture = Texture(Type::Base);
+    id<MTLBlitCommandEncoder> blit = scheduler->BlitEncoder();
+    const NSUInteger pixels = size.width * size.height;
+    const auto copy = [&](NSUInteger to, NSUInteger bytes, MTLBlitOption options) {
+        [blit copyFromTexture:texture
+                         sourceSlice:0
+                         sourceLevel:level
+                        sourceOrigin:origin
+                          sourceSize:size
+                            toBuffer:target
+                   destinationOffset:to
+              destinationBytesPerRow:size.width * bytes
+            destinationBytesPerImage:pixels * bytes
+                             options:options];
+    };
+    if (traits.has_stencil) {
+        copy(offset, 4, MTLBlitOptionDepthFromDepthStencil);
+        copy(offset + pixels * 4, 1, MTLBlitOptionStencilFromDepthStencil);
+    } else {
+        copy(offset, GetInternalBytesPerPixel(), MTLBlitOptionNone);
+    }
+}
+
+bool Surface::AnswerDepthProbe(const VideoCore::BufferTextureCopy& download,
+                               const VideoCore::StagingData& staging) {
+    const auto start = std::chrono::steady_clock::now();
+    const auto& rect = download.texture_rect;
+    const u32 rect_y = std::min(rect.bottom, rect.top);
+    if (!Texture(Type::Base) || rect.right > width || rect_y + rect.GetHeight() > height) {
+        return false;
+    }
+    const u64 key = Common::HashCombine(
+        static_cast<u64>(addr), static_cast<u64>(width), static_cast<u64>(height),
+        static_cast<u64>(res_scale), static_cast<u64>(pixel_format));
+    auto& snapshots = runtime->depth_snapshots;
+    if (snapshots.size() > 8 && !snapshots.contains(key)) {
+        snapshots.clear();
+    }
+    auto& entry = snapshots[key];
+    const ReadbackRhythm::Answer answer = entry.rhythm.Note(runtime->refreshes, true);
+    if (entry.pending && scheduler->IsFree(entry.tick)) {
+        std::swap(entry.ready, entry.copying);
+        entry.has_ready = true;
+        entry.pending = false;
+    }
+    if (answer == ReadbackRhythm::Answer::Wait) {
+        entry.has_ready = false; // It could be any age
+    }
+
+    // The next one, unless it is still on its way. Also when this read has to wait for the GPU:
+    // the wait is for this copy as well, and the next read finds it.
+    if (!entry.pending) {
+        const u32 pixels = width * height;
+        const NSUInteger bytes = pixels * (traits.has_stencil ? 5 : GetInternalBytesPerPixel());
+        if (entry.copying == nil || entry.copying.length < bytes) {
+            entry.copying = [instance->GetDevice() newBufferWithLength:bytes
+                                                               options:MTLResourceStorageModeShared];
+        }
+        if (entry.copying != nil) {
+            if (res_scale != 1) {
+                const VideoCore::TextureBlit blit = {
+                    .src_level = 0,
+                    .dst_level = 0,
+                    .src_rect = GetScaledRect(),
+                    .dst_rect = GetRect(),
+                };
+                BlitScale(blit, false);
+            }
+            EncodeDownload(0, MTLOriginMake(0, 0, 0), MTLSizeMake(width, height, 1), entry.copying,
+                           0);
+            entry.tick = scheduler->CurrentTick();
+            entry.pending = true;
+        }
+    }
+    if (!entry.has_ready) {
+        return false;
+    }
+
+    const u8* const from = static_cast<const u8*>(entry.ready.contents);
+    u8* const to = staging.mapped.data();
+    const u32 rect_width = rect.GetWidth();
+    for (u32 y = 0; y < rect.GetHeight(); ++y) {
+        const u32 row = (rect_y + y) * width + rect.left;
+        if (!traits.has_stencil) {
+            const u32 bpp = GetInternalBytesPerPixel();
+            std::memcpy(to + y * rect_width * bpp, from + row * bpp, rect_width * bpp);
+            continue;
+        }
+        for (u32 x = 0; x < rect_width; ++x) {
+            const u32 value =
+                PackD24S8(from + (row + x) * 4, from[width * height * 4 + row + x]);
+            std::memcpy(to + (y * rect_width + x) * 4, &value, sizeof(value));
+        }
+    }
+    RecordReadback(
+        fmt::format("{} ({}): type {} format {} {}x{} scale {} at {:#x}", g_readback_reason,
+                    answer == ReadbackRhythm::Answer::AfterPause ? "last result after a pause"
+                                                                 : "one frame late",
+                    static_cast<int>(type), static_cast<int>(pixel_format), rect_width,
+                    rect.GetHeight(), res_scale, addr),
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+            .count(),
+        static_cast<u64>(staging.size));
+    return true;
+}
+
 void Surface::Download(const VideoCore::BufferTextureCopy& download,
                        const VideoCore::StagingData& staging) {
     const auto readback_start = std::chrono::steady_clock::now();
 
     // A small depth area the emulated CPU reads (Mario Kart 7 checks the depth around the sun
-    // every frame for the glare): with Fast Depth Readback it gets the result of the previous
-    // read while this one is copied without waiting for the GPU, so the frame is not stalled.
+    // every frame for the glare): with Fast Depth Readback it gets what was there a frame before,
+    // from a copy of the whole surface made without waiting for the GPU, so the frame is not
+    // stalled. The whole surface, as the place moves with the camera (the glow of a light in
+    // Majora's Mask 3D): a copy of the area alone was never there for the next one.
     // The cache widens a probe to eight tiles (RasterizerCache::FlushRegion, 64x8 pixels), so an
     // area of that size has to count as small.
     const u32 async_pixels = download.texture_rect.GetWidth() * download.texture_rect.GetHeight();
     const bool async_depth = GetQualityOptions().async_depth_readback && traits.is_depth &&
-                             async_pixels <= 64 * 8 && g_readback_reason != nullptr &&
+                             download.texture_level == 0 && async_pixels <= 64 * 8 &&
+                             g_readback_reason != nullptr &&
                              std::strcmp(g_readback_reason, "CPU access to GPU memory") == 0;
+    if (async_depth && AnswerDepthProbe(download, staging)) {
+        runtime->download_buffer.Commit(staging.size);
+        return;
+    }
     // A render target the game copies to memory with the GSP every frame (Mario Kart 7, 256x264):
     // with Fast Transfer Readback the copy gets the previous frame's contents the same way,
     // instead of the emulation thread waiting for all the GPU work before it each frame.
     const bool async_transfer = GetQualityOptions().async_transfer_readback &&
                                 g_readback_reason != nullptr &&
                                 std::strcmp(g_readback_reason, "memory transfer (GSP)") == 0;
-    const bool async_ok = async_depth || async_transfer;
     u64 async_key = 0;
-    if (async_ok) {
+    if (async_transfer) {
         const auto& r = download.texture_rect;
         async_key = Common::HashCombine(static_cast<u64>(addr), static_cast<u64>(r.left),
                                         static_cast<u64>(r.bottom), static_cast<u64>(r.right),
@@ -1314,40 +1435,7 @@ void Surface::Download(const VideoCore::BufferTextureCopy& download,
 
     // Records the copy of the area into `target` at `offset`, in the staging layout.
     const auto encode_copy = [&](id<MTLBuffer> target, NSUInteger offset) {
-        id<MTLBlitCommandEncoder> blit = scheduler->BlitEncoder();
-        if (traits.has_stencil) {
-            [blit copyFromTexture:texture
-                             sourceSlice:0
-                             sourceLevel:download.texture_level
-                            sourceOrigin:origin
-                              sourceSize:size
-                                toBuffer:target
-                       destinationOffset:offset
-                  destinationBytesPerRow:rect_width * 4
-                destinationBytesPerImage:num_pixels * 4
-                                 options:MTLBlitOptionDepthFromDepthStencil];
-            [blit copyFromTexture:texture
-                             sourceSlice:0
-                             sourceLevel:download.texture_level
-                            sourceOrigin:origin
-                              sourceSize:size
-                                toBuffer:target
-                       destinationOffset:offset + num_pixels * 4
-                  destinationBytesPerRow:rect_width
-                destinationBytesPerImage:num_pixels
-                                 options:MTLBlitOptionStencilFromDepthStencil];
-        } else {
-            const u32 bpp = GetInternalBytesPerPixel();
-            [blit copyFromTexture:texture
-                             sourceSlice:0
-                             sourceLevel:download.texture_level
-                            sourceOrigin:origin
-                              sourceSize:size
-                                toBuffer:target
-                       destinationOffset:offset
-                  destinationBytesPerRow:rect_width * bpp
-                destinationBytesPerImage:num_pixels * bpp];
-        }
+        EncodeDownload(download.texture_level, origin, size, target, offset);
     };
     // Interleaves depth-stencil back into (D24 << 8 | S8) words, which the codec then rotates.
     const auto convert = [&](u8* data) {
@@ -1355,22 +1443,19 @@ void Surface::Download(const VideoCore::BufferTextureCopy& download,
             return;
         }
         for (u32 i = 0; i < num_pixels; i++) {
-            f32 depth;
-            std::memcpy(&depth, data + i * 4, sizeof(depth));
-            const u32 d24 = static_cast<u32>(std::clamp(depth, 0.0f, 1.0f) * 16777215.0f);
-            const u32 value = (d24 << 8) | data[num_pixels * 4 + i];
+            const u32 value = PackD24S8(data + i * 4, data[num_pixels * 4 + i]);
             std::memcpy(data + i * 4, &value, sizeof(value));
         }
     };
 
-    if (async_ok) {
+    if (async_transfer) {
         auto& readbacks = runtime->async_readbacks;
         if (readbacks.size() > 64 && !readbacks.contains(async_key)) {
             readbacks.clear();
         }
         auto& entry = readbacks[async_key];
         // Only an area the game reads regularly gets the previous result, see ReadbackRhythm.
-        const ReadbackRhythm::Answer answer = entry.rhythm.Note(runtime->refreshes, async_depth);
+        const ReadbackRhythm::Answer answer = entry.rhythm.Note(runtime->refreshes, false);
         if (answer == ReadbackRhythm::Answer::Wait) {
             entry.last.clear();
             entry.pending = false;
@@ -1393,11 +1478,9 @@ void Surface::Download(const VideoCore::BufferTextureCopy& download,
                 entry.tick = scheduler->CurrentTick();
                 entry.pending = true;
             }
-            RecordReadback(fmt::format("{} ({}): type {} format {} {}x{} scale {} at {:#x}",
+            RecordReadback(fmt::format("{} (one frame late): type {} format {} {}x{} scale {} at "
+                                       "{:#x}",
                                        g_readback_reason,
-                                       answer == ReadbackRhythm::Answer::AfterPause
-                                           ? "last result after a pause"
-                                           : "one frame late",
                                        static_cast<int>(type), static_cast<int>(pixel_format),
                                        rect_width, rect_height, res_scale, addr),
                            std::chrono::duration<double, std::milli>(
@@ -1424,7 +1507,7 @@ void Surface::Download(const VideoCore::BufferTextureCopy& download,
         static_cast<u64>(staging.size));
 
     convert(staging.mapped.data());
-    if (async_ok) {
+    if (async_transfer) {
         // The first read waited, keep its result for the next one.
         auto& entry = runtime->async_readbacks[async_key];
         entry.last.assign(staging.mapped.data(), staging.mapped.data() + staging.size);
