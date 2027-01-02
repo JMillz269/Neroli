@@ -257,6 +257,7 @@ int main(int argc, char** argv) {
 
     Write(out_dir, "utility.metal", std::string{Metal::Shaders::UTILITY});
     Write(out_dir, "utility_stencil.metal", std::string{Metal::Shaders::STENCIL});
+    Write(out_dir, "utility_camera_fit.metal", std::string{Metal::Shaders::CAMERA_FIT});
     Write(out_dir, "present.metal", std::string{Metal::Shaders::PRESENT});
     Write(out_dir, "present_post_example.metal",
           std::string{Metal::Shaders::PRESENT} + std::string{Metal::Shaders::POST_EXAMPLE} +

@@ -2796,6 +2796,24 @@ vertex VSOutput {}(uint vid [[vertex_id]], constant VSUniforms& vs [[buffer({})]
         out.position = (prev_clip + clip_pos) * 0.5f;
         out.position.xy += vs_depth.jitter * out.position.w;
     }
+    // Or by the camera alone (VS_MOTION_CAMERA): right for all that stands still. Flat 2D
+    // (w == 1) stays. With the W-buffer depth z is not linear: the depth is then kept.
+    if ((motion.flags & 32u) != 0u) {
+        const float4 fit = motion_positions[4];
+        if (fit.x > 0.5f && abs(clip_pos.w - 1.0f) > 1e-5f) {
+            const float4 q = float4(clip_pos.x / fit.y, clip_pos.y / fit.y,
+                                    clip_pos.w / fit.y - 1.0f, 1.0f);
+            const float4 before = float4(dot(motion_positions[0], q), dot(motion_positions[1], q),
+                                         dot(motion_positions[2], q), dot(motion_positions[3], q)) *
+                                  fit.y;
+            float4 middle = (before + clip_pos) * 0.5f;
+            if (vs_depth.w_buffer != 0u) {
+                middle.z = clip_pos.z * middle.w / clip_pos.w;
+            }
+            out.position = middle;
+            out.position.xy += vs_depth.jitter * middle.w;
+        }
+    }
     if ((motion.flags & 4u) != 0u) {
         // No motion of its own known (VS_MOTION_NONE): a layer keeps the one behind it.
         out.motion_before = float4(0.0f);

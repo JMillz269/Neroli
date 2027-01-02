@@ -287,6 +287,11 @@ constexpr u32 VS_MOTION_UNSURE = 8;
 /// in-between picture, see RasterizerMetal::EncodeRedraw). With VS_MOTION_READ; draws whose
 /// motion is not known (VS_MOTION_NONE, VS_MOTION_UNSURE) stay where they are.
 constexpr u32 VS_MOTION_MIDPOINT = 16;
+/// The in-between picture, a draw without positions of the frame before: half way by the camera's
+/// motion alone. The buffer at VS_BUFFER_MOTION_POSITIONS is then the camera fit, not positions:
+/// four rows that take a position of this frame to the one of the frame before, and (valid, scale,
+/// share of vertices that follow it, vertices), see RasterizerMetal::EncodeCameraFit.
+constexpr u32 VS_MOTION_CAMERA = 32;
 
 /**
  * Generates a hardware vertex shader from the PICA vertex shader program. Returns an empty string

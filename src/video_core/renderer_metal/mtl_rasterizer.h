@@ -178,7 +178,6 @@ private:
         Pica::Shader::Generator::MSL::VSVertexLayout layout{};
         Pica::Shader::Generator::VSPicaUniformData pica_data{};
         Pica::Shader::Generator::MSL::VSHardwareMotion hw_motion{};
-        u64 kind = 0; ///< HardwareMotionBaseKey: the draws of one mesh
     };
     std::vector<RedrawDraw> redraw_draws;
     id<MTLTexture> redraw_color = nil;
@@ -191,9 +190,28 @@ private:
         u32 moved = 0;    ///< Drawn half way
         u32 still = 0;    ///< Hardware draws with no positions of the frame before
         u32 software = 0; ///< Software path draws (drawn where they are)
-        u32 guessed = 0;  ///< Of those drawn half way, by their place in the order
+        u32 camera = 0;   ///< Moved by the camera's motion alone
         u32 not_ready = 0;
     } redraw_stats;
+
+    /// Works out on the GPU how the camera moved, from the draws of the picture in `color` that
+    /// have their positions of the frame before: the projective transform of a clip position of
+    /// this frame to the one of the frame before that most of their vertices follow. nil when it
+    /// cannot (the classic Metal renderer, or too few draws). See VS_MOTION_CAMERA.
+    id<MTLBuffer> EncodeCameraFit(id<MTLTexture> color);
+    static constexpr u32 CAMERA_SAMPLES = 2048;
+    struct CameraFit {
+        id<MTLBuffer> samples = nil; ///< CAMERA_SAMPLES pairs of positions (now, before)
+        id<MTLBuffer> result = nil;  ///< Five float4, see VS_MOTION_CAMERA
+    };
+    std::array<CameraFit, 8> camera_fits{}; ///< In turn: the GPU may still read the last ones
+    u32 camera_fit_index = 0;
+    id<MTLComputePipelineState> camera_fit_pipeline = nil;
+    bool camera_fit_failed = false;
+    float camera_fit_share = 0.0f; ///< Summed over the fits read back since the last log line
+    u32 camera_fit_reads = 0;
+    u32 camera_fit_founds = 0;     ///< Of those, the ones that found the camera
+    bool camera_fit_found = false; ///< The last one read back did
 
     /// Draws the recorded draws of the picture in `color` (depth `depth`) again, half way from the
     /// frame before, and puts the result into `color` in place of the picture.

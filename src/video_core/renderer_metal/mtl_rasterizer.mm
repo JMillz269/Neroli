@@ -21,13 +21,14 @@
 #include "core/core.h"
 #include "core/loader/loader.h"
 #include "core/memory.h"
-#include "video_core/pica/regs_shader.h"
 #include "video_core/pica/pica_core.h"
+#include "video_core/pica/regs_shader.h"
 #include "video_core/renderer_metal/mtl_instance.h"
 #include "video_core/renderer_metal/mtl_rasterizer.h"
 #include "video_core/renderer_metal/mtl_scheduler.h"
-#include "video_core/renderer_metal/renderer_metal.h"
+#include "video_core/renderer_metal/mtl_utility_shaders.h"
 #include "video_core/renderer_metal/pica_to_mtl.h"
+#include "video_core/renderer_metal/renderer_metal.h"
 #include "video_core/shader/generator/msl_shader_gen.h"
 #include "video_core/shader/generator/shader_gen.h"
 #include "video_core/texture/texture_decode.h"
@@ -1646,7 +1647,6 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
             record.layout = hw_draw->layout;
             record.pica_data = vs_pica_data;
             record.hw_motion = hw_motion;
-            record.kind = HardwareMotionBaseKey(hw_motion.count);
             record.hw_motion.viewport = {
                 static_cast<f32>(mtl_viewport.width * 0.5),
                 static_cast<f32>(mtl_viewport.height * 0.5),
@@ -2887,6 +2887,98 @@ void RasterizerMetal::EndMotionFrame() {
     }
 }
 
+id<MTLBuffer> RasterizerMetal::EncodeCameraFit(id<MTLTexture> color) {
+    using namespace Pica::Shader::Generator;
+    // (The classic renderer would need fences for the positions, written without hazard tracking.)
+    if (!scheduler.UsesMetal4() || hw_motion_buffer == nil || camera_fit_failed) {
+        return nil;
+    }
+    id<MTLDevice> device = vertex_buffer.Handle().device;
+    if (camera_fit_pipeline == nil) {
+        NSError* error = nil;
+        id<MTLLibrary> library = [device newLibraryWithSource:@(Shaders::CAMERA_FIT)
+                                                      options:[MTLCompileOptions new]
+                                                        error:&error];
+        if (library != nil) {
+            id<MTLFunction> function = [library newFunctionWithName:@"camera_fit"];
+            camera_fit_pipeline = [device newComputePipelineStateWithFunction:function
+                                                                        error:&error];
+        }
+        if (camera_fit_pipeline == nil) {
+            camera_fit_failed = true;
+            LOG_WARNING(Render, "Redraw preview: no camera fit ({})",
+                        error ? error.localizedDescription.UTF8String : "unknown error");
+            return nil;
+        }
+    }
+
+    // The draws that have their positions of the frame before. As many vertices of each, whatever
+    // its size: a character of many detailed parts would otherwise outweigh the few large
+    // surfaces of the scenery.
+    const auto usable = [&](const RedrawDraw& record) {
+        constexpr u32 FLAGS = MSL::VS_MOTION_WRITE | MSL::VS_MOTION_READ | MSL::VS_MOTION_NONE |
+                              MSL::VS_MOTION_UNSURE;
+        return record.hardware && record.motion && record.color == color && record.depth != nil &&
+               (record.hw_motion.flags & FLAGS) == (MSL::VS_MOTION_WRITE | MSL::VS_MOTION_READ);
+    };
+    u32 draws = 0;
+    for (const RedrawDraw& record : redraw_draws) {
+        draws += usable(record) ? 1 : 0;
+    }
+    if (draws == 0) {
+        return nil;
+    }
+    CameraFit& fit = camera_fits[camera_fit_index++ % camera_fits.size()];
+    if (fit.samples == nil) {
+        fit.samples = [device newBufferWithLength:CAMERA_SAMPLES * 2 * sizeof(u32)
+                                          options:MTLResourceStorageModeShared];
+        fit.result = [device newBufferWithLength:5 * 4 * sizeof(f32)
+                                         options:MTLResourceStorageModeShared];
+        if (fit.samples == nil || fit.result == nil) {
+            return nil;
+        }
+        std::memset(fit.result.contents, 0, fit.result.length);
+    } else {
+        // What the fit made several pictures ago found, for the log.
+        const f32* info = static_cast<const f32*>(fit.result.contents) + 16;
+        if (info[3] > 0.0f) {
+            camera_fit_found = info[0] > 0.5f;
+            camera_fit_founds += camera_fit_found ? 1 : 0;
+            camera_fit_share += info[2];
+            camera_fit_reads++;
+        }
+    }
+    u32* samples = static_cast<u32*>(fit.samples.contents);
+    const u32 per_draw = std::clamp(CAMERA_SAMPLES / draws, 4u, 32u);
+    u32 count = 0;
+    for (const RedrawDraw& record : redraw_draws) {
+        if (!usable(record)) {
+            continue;
+        }
+        const u32 vertices = record.hw_motion.count;
+        const u32 taken = std::min(vertices, per_draw);
+        for (u32 i = 0; i < taken && count < CAMERA_SAMPLES; ++i) {
+            const u32 vertex = static_cast<u32>(static_cast<u64>(i) * vertices / taken);
+            samples[count * 2] = record.hw_motion.write_offset + vertex;
+            samples[count * 2 + 1] = record.hw_motion.read_offset + vertex;
+            count++;
+        }
+    }
+
+    scheduler.EndEncoding();
+    // On the Metal 4 queue a compute pass waits for all before it (the positions), and the next
+    // render pass waits for it.
+    id<MTLComputeCommandEncoder> encoder = [scheduler.CommandBuffer() computeCommandEncoder];
+    [encoder setComputePipelineState:camera_fit_pipeline];
+    [encoder setBuffer:hw_motion_buffer offset:0 atIndex:0];
+    [encoder setBuffer:fit.samples offset:0 atIndex:1];
+    [encoder setBuffer:fit.result offset:0 atIndex:2];
+    [encoder setBytes:&count length:sizeof(count) atIndex:3];
+    [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [encoder endEncoding];
+    return fit.result;
+}
+
 void RasterizerMetal::EncodeRedraw(id<MTLTexture> color, id<MTLTexture> depth) {
     using namespace Pica::Shader::Generator;
     if (color == nil || depth == nil || redraw_draws.empty()) {
@@ -2927,6 +3019,7 @@ void RasterizerMetal::EncodeRedraw(id<MTLTexture> color, id<MTLTexture> depth) {
         }
     }
 
+    id<MTLBuffer> camera = EncodeCameraFit(color);
     id<MTLRenderCommandEncoder> encoder = nil;
     u64 cleared = 0;
     u32 drawn = 0;
@@ -2945,8 +3038,37 @@ void RasterizerMetal::EncodeRedraw(id<MTLTexture> color, id<MTLTexture> depth) {
             key.write_mask = static_cast<u8>(MTLColorWriteMaskNone);
             key.blend_enable = 0;
         }
-        id<MTLRenderPipelineState> pipeline =
-            pipeline_cache.GetPipeline(key, record.vertex, record.fragment, false);
+        // What moves it half way: its own positions of the frame before, else the camera's
+        // motion (right for what stands still: scenery that cannot be told from its twins),
+        // else nothing. The preview tints the last two, green and red.
+        const u32 flags = record.motion ? record.hw_motion.flags : 0;
+        const bool own = record.motion && (flags & (MSL::VS_MOTION_READ | MSL::VS_MOTION_NONE |
+                                                    MSL::VS_MOTION_UNSURE)) == MSL::VS_MOTION_READ;
+        const bool by_camera = !own && record.motion && (flags & MSL::VS_MOTION_NONE) == 0 &&
+                               camera != nil && record.depth != nil;
+        const bool opaque =
+            key.blend_enable == 0 || (key.src_rgb == static_cast<u8>(MTLBlendFactorOne) &&
+                                      key.dst_rgb == static_cast<u8>(MTLBlendFactorZero));
+        id<MTLRenderPipelineState> pipeline = nil;
+        std::array<f32, 4> blend_color = record.blend_color;
+        if (record.hardware && !own && record.color != nil && opaque) {
+            PipelineKey tinted = key;
+            tinted.blend_enable = 1;
+            tinted.rgb_op = tinted.alpha_op = static_cast<u8>(MTLBlendOperationAdd);
+            tinted.src_rgb = static_cast<u8>(MTLBlendFactorBlendColor);
+            tinted.src_alpha = static_cast<u8>(MTLBlendFactorOne);
+            tinted.dst_rgb = tinted.dst_alpha = static_cast<u8>(MTLBlendFactorZero);
+            pipeline = pipeline_cache.GetPipeline(tinted, record.vertex, record.fragment, false);
+            if (pipeline != nil) {
+                // (Red as well while the fits of late found no camera: those stay put.)
+                blend_color = by_camera && camera_fit_found
+                                  ? std::array<f32, 4>{0.35f, 1.0f, 0.35f, 1.0f}
+                                  : std::array<f32, 4>{1.0f, 0.3f, 0.3f, 1.0f};
+            }
+        }
+        if (pipeline == nil) {
+            pipeline = pipeline_cache.GetPipeline(key, record.vertex, record.fragment, false);
+        }
         if (pipeline == nil) {
             redraw_stats.not_ready++;
             continue;
@@ -2995,10 +3117,10 @@ void RasterizerMetal::EncodeRedraw(id<MTLTexture> color, id<MTLTexture> depth) {
         [encoder setFrontFacingWinding:record.winding];
         [encoder setCullMode:record.cull];
         [encoder setStencilReferenceValue:record.stencil_reference];
-        [encoder setBlendColorRed:record.blend_color[0]
-                            green:record.blend_color[1]
-                             blue:record.blend_color[2]
-                            alpha:record.blend_color[3]];
+        [encoder setBlendColorRed:blend_color[0]
+                            green:blend_color[1]
+                             blue:blend_color[2]
+                            alpha:blend_color[3]];
         [encoder setViewport:record.viewport];
         [encoder setScissorRect:record.scissor];
         [encoder
@@ -3047,38 +3169,27 @@ void RasterizerMetal::EncodeRedraw(id<MTLTexture> color, id<MTLTexture> depth) {
             [encoder setVertexBytes:&record.pica_data
                              length:sizeof(record.pica_data)
                             atIndex:MSL::VS_BUFFER_PICA_UNIFORMS];
-            bool moved = false;
             if (record.motion) {
-                // The same positions read, none written.
+                // Positions read or the camera fit, nothing written.
                 MSL::VSHardwareMotion motion = record.hw_motion;
-                // One of several of a mesh that cannot be told apart reads the positions of the
-                // one in its place in the order. With as many of them as in the frame before
-                // (all of this frame's are counted by now) the order has most likely not
-                // changed, and where it has, they were too close to tell apart: half way from
-                // that one rather than not moved at all, which stutters between real frames.
-                constexpr u32 GUESS = MSL::VS_MOTION_READ | MSL::VS_MOTION_UNSURE;
-                if ((motion.flags & (GUESS | MSL::VS_MOTION_NONE)) == GUESS) {
-                    const auto now = motion_draw_counts.find(record.kind);
-                    const auto before = motion_draw_counts_before.find(record.kind);
-                    if (now != motion_draw_counts.end() &&
-                        before != motion_draw_counts_before.end() &&
-                        now->second == before->second) {
-                        motion.flags &= ~MSL::VS_MOTION_UNSURE;
-                        redraw_stats.guessed++;
-                    }
-                }
-                moved = (motion.flags & (MSL::VS_MOTION_READ | MSL::VS_MOTION_NONE |
-                                         MSL::VS_MOTION_UNSURE)) == MSL::VS_MOTION_READ;
                 motion.flags = (motion.flags & ~MSL::VS_MOTION_WRITE) | MSL::VS_MOTION_MIDPOINT;
+                id<MTLBuffer> positions =
+                    hw_motion_buffer != nil ? hw_motion_buffer : vertex_buffer.Handle();
+                if (by_camera) {
+                    motion.flags = MSL::VS_MOTION_CAMERA;
+                    positions = camera;
+                }
                 [encoder setVertexBytes:&motion
                                  length:sizeof(motion)
                                 atIndex:MSL::VS_BUFFER_MOTION_VIEWPORT];
-                [encoder setVertexBuffer:hw_motion_buffer != nil ? hw_motion_buffer
-                                                                 : vertex_buffer.Handle()
+                [encoder setVertexBuffer:positions
                                   offset:0
                                  atIndex:MSL::VS_BUFFER_MOTION_POSITIONS];
             }
-            (moved ? redraw_stats.moved : redraw_stats.still)++;
+            redraw_stats.camera += by_camera ? 1 : 0;
+            if (!by_camera) {
+                (own ? redraw_stats.moved : redraw_stats.still)++;
+            }
             if (!record.direct) {
                 [encoder drawPrimitives:MTLPrimitiveTypeTriangle
                             vertexStart:0
@@ -3120,12 +3231,17 @@ void RasterizerMetal::EncodeRedraw(id<MTLTexture> color, id<MTLTexture> depth) {
     redraw_stats.draws += drawn;
     if (redraw_stats.pictures >= 120) {
         LOG_INFO(Render,
-                 "Redraw preview: {} pictures, {} draws: {} drawn half way ({} of them by their "
-                 "place in the order), {} with no positions of the frame before, {} on the "
-                 "software path, {} more left out while their pipeline was built",
-                 redraw_stats.pictures, redraw_stats.draws, redraw_stats.moved,
-                 redraw_stats.guessed, redraw_stats.still, redraw_stats.software,
-                 redraw_stats.not_ready);
+                 "Redraw preview: {} pictures, {} draws: {} drawn half way, {} by the camera's "
+                 "motion alone, {} not moved, {} on the software path, {} more left out while "
+                 "their pipeline was built. Camera motion found in {} of {} pictures checked, "
+                 "followed by {:.0f}% of the vertices",
+                 redraw_stats.pictures, redraw_stats.draws, redraw_stats.moved, redraw_stats.camera,
+                 redraw_stats.still, redraw_stats.software, redraw_stats.not_ready,
+                 camera_fit_founds, camera_fit_reads,
+                 camera_fit_reads != 0 ? 100.0f * camera_fit_share / camera_fit_reads : 0.0f);
+        camera_fit_founds = 0;
+        camera_fit_share = 0.0f;
+        camera_fit_reads = 0;
         redraw_stats = {};
     }
 }

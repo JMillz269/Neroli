@@ -2472,4 +2472,120 @@ fragment float4 filter_xbrz_fs(BlitVOut in [[stage_in]], texture2d<float> tex [[
 }
 )";
 
+/// How the camera moved between two frames (RasterizerMetal::EncodeCameraFit): one thread, at most
+/// a few thousand vertices a few times over. A weighted least squares fit, the weights taken again
+/// from how far off each vertex is, so that what moves by itself (the character) stops counting.
+inline constexpr const char* CAMERA_FIT = R"(
+#include <metal_stdlib>
+using namespace metal;
+kernel void camera_fit(device const float4* positions [[buffer(0)]],
+                       device const uint2* samples [[buffer(1)]],
+                       device float4* result [[buffer(2)]],
+                       constant uint& n [[buffer(3)]]) {
+    float scale = 0.0f;
+    uint used = 0;
+    for (uint i = 0; i < n; ++i) {
+        const float4 a = positions[samples[i].x];
+        const float4 b = positions[samples[i].y];
+        if (all(isfinite(a)) && all(isfinite(b)) && a.w > 1e-3f && b.w > 1e-3f &&
+            abs(a.w - 1.0f) > 1e-5f) {
+            scale += a.w;
+            ++used;
+        }
+    }
+    // (The last value says the fit was made, whether it found the camera or not.)
+    result[4] = float4(0.0f, 0.0f, 0.0f, float(used) + 1.0f);
+    if (used < 32) {
+        return;
+    }
+    scale /= float(used);
+    float4 rows[4];
+    const float limits[6] = {0.1f, 0.05f, 0.02f, 0.01f, 0.005f, 0.003f};
+    float share = 0.0f;
+    for (uint pass = 0; pass <= 6; ++pass) {
+        // m: the normal equations (left 4x4) and their four right hand sides.
+        float m[4][8] = {};
+        uint follow = 0;
+        for (uint i = 0; i < n; ++i) {
+            const float4 a = positions[samples[i].x];
+            const float4 b = positions[samples[i].y];
+            if (!(all(isfinite(a)) && all(isfinite(b)) && a.w > 1e-3f && b.w > 1e-3f &&
+                  abs(a.w - 1.0f) > 1e-5f)) {
+                continue;
+            }
+            const float4 q = float4(a.x / scale, a.y / scale, a.w / scale - 1.0f, 1.0f);
+            float weight = 1.0f;
+            if (pass > 0) {
+                const float4 p = float4(dot(rows[0], q), dot(rows[1], q), dot(rows[2], q),
+                                        dot(rows[3], q));
+                const float off = p.w > 1e-6f ? length(p.xy / p.w - b.xy / b.w) : 1.0f;
+                follow += off < 0.005f ? 1 : 0;
+                const float r = off / limits[min(pass - 1, 5u)];
+                // Nothing at all beyond the limit: what moves by itself must not be what
+                // says how the camera moved off a flat floor.
+                const float inside = max(0.0f, 1.0f - r * r);
+                weight = inside * inside;
+            }
+            // Solved for the change from no motion (which takes q to x, y, w, w; z is not a
+            // function of q alone and is solved for whole): a still camera then comes out exact.
+            const float4 target = b / scale - float4(q.x, q.y, 0.0f, q.z + q.w);
+            for (uint row = 0; row < 4; ++row) {
+                for (uint column = 0; column < 4; ++column) {
+                    m[row][column] += weight * q[row] * q[column];
+                    m[row][column + 4] += weight * q[row] * target[column];
+                }
+            }
+        }
+        share = float(follow) / float(used);
+        if (pass == 6) {
+            break;
+        }
+        for (uint k = 0; k < 4; ++k) {
+            uint best = k;
+            for (uint row = k + 1; row < 4; ++row) {
+                if (abs(m[row][k]) > abs(m[best][k])) {
+                    best = row;
+                }
+            }
+            // Samples all on one flat surface (or nearly) do not say how the camera moved off
+            // it. (A flat floor left a pivot of 1e-4 a sample, a room 1e-2 and more.)
+            if (!(abs(m[best][k]) > 3e-4f * float(used))) {
+                return;
+            }
+            for (uint column = 0; column < 8; ++column) {
+                const float swapped = m[k][column];
+                m[k][column] = m[best][column];
+                m[best][column] = swapped;
+            }
+            const float inverse = 1.0f / m[k][k];
+            for (uint column = 0; column < 8; ++column) {
+                m[k][column] *= inverse;
+            }
+            for (uint row = 0; row < 4; ++row) {
+                if (row != k) {
+                    const float factor = m[row][k];
+                    for (uint column = 0; column < 8; ++column) {
+                        m[row][column] -= factor * m[k][column];
+                    }
+                }
+            }
+        }
+        // Column c of the solution makes component c of the position before.
+        for (uint c = 0; c < 4; ++c) {
+            rows[c] = float4(m[0][c + 4], m[1][c + 4], m[2][c + 4], m[3][c + 4]);
+        }
+        rows[0].x += 1.0f;
+        rows[1].y += 1.0f;
+        rows[3].z += 1.0f;
+        rows[3].w += 1.0f;
+    }
+    for (uint c = 0; c < 4; ++c) {
+        result[c] = rows[c];
+    }
+    // Used only when a good part of the vertices follow it.
+    result[4] = float4(share >= 0.3f ? 1.0f : 0.0f, scale, share, float(used));
+}
+
+)";
+
 } // namespace Metal::Shaders
