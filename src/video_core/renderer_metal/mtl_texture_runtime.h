@@ -9,6 +9,7 @@
 #include <mutex>
 #include <span>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #include <fmt/format.h>
 #include "video_core/rasterizer_cache/framebuffer_base.h"
@@ -238,6 +239,24 @@ public:
         return scheduler;
     }
 
+    /// Until TakeMirrored, a color blit out of `from` is also made out of `instead`, into a copy
+    /// of its destination (RasterizerMetal, the redrawn picture on its way to the screen).
+    void Mirror(id<MTLTexture> from, id<MTLTexture> instead) {
+        mirror_from = from;
+        mirror_instead = instead;
+        mirrored = {};
+    }
+    struct Mirrored {
+        id<MTLTexture> destination = nil; ///< Where the blit went
+        id<MTLTexture> copy = nil;        ///< The same with `instead` for `from`
+    };
+    /// Ends Mirror. Both nil when no blit was made out of `from`.
+    Mirrored TakeMirrored() {
+        mirror_from = nil;
+        mirror_instead = nil;
+        return std::exchange(mirrored, {});
+    }
+
     BlitHelper& GetBlitHelper() {
         return blit_helper;
     }
@@ -310,6 +329,12 @@ public:
     id<MTLTexture> StencilCopy(id<MTLTexture> depth);
 
 private:
+    id<MTLTexture> mirror_from = nil;
+    id<MTLTexture> mirror_instead = nil;
+    Mirrored mirrored;
+    std::array<Mirrored, 4> mirror_copies{}; ///< One for each framebuffer of late
+    u32 mirror_next = 0;
+
     const Instance& instance;
     Scheduler& scheduler;
     BlitHelper blit_helper;

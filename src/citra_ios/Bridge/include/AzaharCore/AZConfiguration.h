@@ -159,6 +159,8 @@ typedef NS_ENUM(NSInteger, AZPortraitLayoutOption) {
 @property(nonatomic) BOOL gpuPassTiming;
 /// Diagnostic: the top screen's 3D redrawn half way from the frame before, shown in its place.
 @property(nonatomic) BOOL redrawPreview;
+/// Test: show the redrawn pictures between the real ones (twice the frames).
+@property(nonatomic) BOOL redrawFrames;
 /// Diagnostic: leaves out one group of draws after another and logs which (QualityOptions).
 @property(nonatomic) BOOL gpuCostProbe;
 /// Diagnostic: the 3D picture shifts by less than a pixel each frame, see

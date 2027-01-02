@@ -60,6 +60,10 @@ struct ScreenInfo {
     /// pictures a frame through the same buffer (the two eyes of 3D) draws each with its own.
     std::array<f32, 2> jitter{};
     u64 picture = 0;
+    /// Redraw frames: the same picture drawn half way from the one before (laid out like
+    /// `texture`), and a number that changes with each; nil when there is none.
+    id<MTLTexture> between = nil;
+    u64 between_number = 0;
 };
 
 class RasterizerMetal : public VideoCore::RasterizerAccelerated {
@@ -180,6 +184,17 @@ private:
         Pica::Shader::Generator::MSL::VSHardwareMotion hw_motion{};
     };
     std::vector<RedrawDraw> redraw_draws;
+    /// Redraw frames: the color buffer whose redrawn picture waits for the copy to the screen.
+    id<MTLTexture> redraw_for = nil;
+    /// The redrawn pictures copied out, by the framebuffer they went to.
+    struct RedrawShown {
+        PAddr output = 0;
+        TextureRuntime::Mirrored pictures;
+        u64 number = 0;
+        u64 made = 0; ///< swap_frames
+    };
+    std::array<RedrawShown, 4> redraw_shown{};
+    u64 redraw_number = 0;
     id<MTLTexture> redraw_color = nil;
     id<MTLTexture> redraw_depth = nil;
     id<MTLDepthStencilState> redraw_no_depth = nil;

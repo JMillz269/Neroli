@@ -966,6 +966,9 @@ private:
                        bool allow_upscale);
     bool UseFrameGeneration(const Layout::FramebufferLayout& layout);
     void RenderGenerated(CAMetalLayer* target, const Layout::FramebufferLayout& layout);
+    /// Redraw frames: queues the redrawn picture and the real one on the display link. False when
+    /// this frame is to be shown the usual way.
+    bool RenderRedrawFrames(CAMetalLayer* target, const Layout::FramebufferLayout& layout);
     bool RenderPacedPlain(const Layout::FramebufferLayout& layout);
     /// A frame without frame generation through the display link (display sync), see
     /// QualityOptions::display_sync. False when the display link could not be started.
@@ -998,13 +1001,10 @@ private:
                                 u32 screen_id_r, float x, float y, float w, float h,
                                 Layout::DisplayOrientation orientation);
     void SetOpacity(id<MTLRenderCommandEncoder> encoder, float alpha);
-    /// Waits for the GPU work of the previous frame (at most one frame in flight), or of the one
-    /// before it once waiting has been holding the game back (see AdaptFramesAhead). Not
-    /// RendererBase::LimitFramesAheadOfGpu: that one runs only with upstream's optional setting.
+    /// Waits for the GPU work of the frame before the previous one (at most two frames ahead of
+    /// the GPU). Not RendererBase::LimitFramesAheadOfGpu: that one runs only with upstream's
+    /// optional setting.
     void WaitForPreviousFrame();
-    /// Once a second: whether Wait for GPU Each Frame should let the emulation run two frames
-    /// ahead of the GPU for the rest of this game.
-    void AdaptFramesAhead();
     void DrawQuad(id<MTLRenderCommandEncoder> encoder,
                   const std::array<ScreenRectVertex, 4>& vertices, id<MTLTexture> texture,
                   const PresentUniforms& uniforms);
@@ -1087,22 +1087,8 @@ private:
     std::array<bool, 3> use_fill{};
     std::array<f32, 4> o_resolution{};
     u64 previous_frame_tick{};
-    /// The frame before previous_frame_tick, waited for when two_frames_ahead is set.
+    /// The frame before previous_frame_tick, the one Wait for GPU Each Frame waits for.
     u64 older_frame_tick{};
-    /// Wait for GPU Each Frame waits for the frame before the previous one: waiting for the
-    /// previous one was holding the game back. A 30 FPS game (Majora's Mask) leaves the GPU idle
-    /// while the CPU emulates and the other way round; iOS then lowers the GPU's clock, its frames
-    /// took twice as long (9 to 22 ms) with the same work, and the game fell to 80% speed. Two
-    /// frames ahead the GPU always has the next frame queued and the CPU and GPU work overlap
-    /// (30 FPS held, at one more frame of input latency). Kept until the game is closed.
-    bool two_frames_ahead{};
-    /// Logged once: running two frames ahead because frame generation runs.
-    bool fg_ahead_logged{};
-    std::chrono::steady_clock::time_point ahead_window{};
-    u64 ahead_wait_ns{};
-    u32 ahead_frames{};
-    double ahead_time_scale{}; ///< Wall time over emulated time, summed over the frames
-    u32 ahead_slow_seconds{};
     // Pictures with draws left out, kept back (HoldPicture).
     bool HoldPicture();
     u32 held_refreshes{};              ///< In a row
@@ -1235,6 +1221,14 @@ private:
     u32 ds_width{}, ds_height{};
     id<MTLEvent> ds_event = nil;
     u64 ds_event_value{};
+    // Redraw frames (RenderRedrawFrames).
+    std::vector<id<MTLTexture>> rd_pictures; ///< The composed screens
+    u64 rd_between_number = 0;
+    u64 rd_picture = 0;
+    std::chrono::steady_clock::time_point rd_last{};
+    double rd_interval = 1.0 / 30.0;
+    u32 rd_pairs = 0;
+    u32 rd_alone = 0;
     /// The same for the made and real frames of frame generation, which are handed over from the
     /// callbacks of the interpolation (one frame at a time, so the values stay in order).
     id<MTLEvent> fg_event = nil;
@@ -2517,6 +2511,10 @@ void RendererMetal::RenderToLayer(CAMetalLayer* target, const Layout::Framebuffe
     if (allow_upscale && UseFrameGeneration(layout)) {
         // Takes its drawables itself, when the frames are ready to be shown.
         RenderGenerated(target, layout);
+        return;
+    }
+    if (allow_upscale && GetQualityOptions().redraw_frames &&
+        GetQualityOptions().frame_generation == 0 && RenderRedrawFrames(target, layout)) {
         return;
     }
     if (allow_upscale && GetQualityOptions().display_sync && RenderDisplaySynced(target, layout)) {
@@ -7370,6 +7368,122 @@ bool RendererMetal::RenderPacedPlain(const Layout::FramebufferLayout& layout) {
     return true;
 }
 
+bool RendererMetal::RenderRedrawFrames(CAMetalLayer* target,
+                                       const Layout::FramebufferLayout& layout) {
+    const ScreenInfo& top = screen_infos[0];
+    const auto now = std::chrono::steady_clock::now();
+    const bool running = fg_pacer_link != nil && now - rd_last < std::chrono::milliseconds(500);
+    const bool pair = top.between != nil && top.between_number != rd_between_number &&
+                      layout.top_screen_enabled && !use_fill[0];
+    // A new picture without a redrawn one (a menu): it goes alone, and the pacing stays.
+    const bool alone = !pair && running && top.picture != rd_picture;
+    if (!pair && !alone) {
+        return running; // Nothing new: what is queued or on screen stays
+    }
+    if (!StartPacer(target)) {
+        return false;
+    }
+
+    // Two pictures no frame on screen or waiting for it shows.
+    std::array<id<MTLTexture>, 2> pictures{};
+    {
+        std::scoped_lock lock{fg_pacer->mutex};
+        std::erase_if(rd_pictures, [&](id<MTLTexture> texture) {
+            return texture.width != layout.width || texture.height != layout.height;
+        });
+        for (id<MTLTexture> texture : rd_pictures) {
+            if (!fg_pacer->Uses(texture)) {
+                if (pictures[0] == nil) {
+                    pictures[0] = texture;
+                } else {
+                    pictures[1] = texture;
+                }
+            }
+            if (pictures[1] != nil) {
+                break;
+            }
+        }
+    }
+    for (id<MTLTexture> __strong& picture : pictures) {
+        if (picture != nil) {
+            continue;
+        }
+        MTLTextureDescriptor* desc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:target.pixelFormat
+                                                               width:layout.width
+                                                              height:layout.height
+                                                           mipmapped:NO];
+        desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        desc.storageMode = MTLStorageModePrivate;
+        picture = [instance.GetDevice() newTextureWithDescriptor:desc];
+        if (picture == nil) {
+            return false;
+        }
+        SetLabel(picture, "redraw frames picture");
+        rd_pictures.push_back(picture);
+    }
+
+    scheduler.Flush();
+    scheduler.MarkPresentation();
+    // Without upscaling: it keeps one set of pictures per screen.
+    const auto compose = [&](id<MTLTexture> into) {
+        MTLRenderPassDescriptor* desc = [MTLRenderPassDescriptor renderPassDescriptor];
+        desc.colorAttachments[0].texture = into;
+        desc.colorAttachments[0].loadAction = MTLLoadActionClear;
+        desc.colorAttachments[0].storeAction = MTLStoreActionStore;
+        desc.colorAttachments[0].clearColor = MTLClearColorMake(
+            Settings::values.bg_red.GetValue(), Settings::values.bg_green.GetValue(),
+            Settings::values.bg_blue.GetValue(), 1.0);
+        scheduler.SetPassLabel("redraw frames picture");
+        id<MTLRenderCommandEncoder> encoder = scheduler.BeginRendering(desc);
+        DrawScreens(encoder, layout);
+        scheduler.EndEncoding();
+    };
+    if (pair) {
+        const id<MTLTexture> real = screen_infos[0].texture;
+        screen_infos[0].texture = screen_infos[0].between;
+        compose(pictures[0]);
+        screen_infos[0].texture = real;
+    }
+    compose(pictures[1]);
+    if (ds_event == nil) {
+        ds_event = [instance.GetDevice() newSharedEvent];
+    }
+    ds_event_value++;
+    [scheduler.CommandBuffer() encodeSignalEvent:ds_event value:ds_event_value];
+    scheduler.Flush();
+
+    // The time from one picture of the game to the next, in whole refreshes of the 3DS when it
+    // is close to one.
+    const double since = std::chrono::duration<double>(now - rd_last).count();
+    rd_last = now;
+    if (since > 0.012 && since < 0.1) {
+        rd_interval = rd_interval * 0.8 + since * 0.2;
+    }
+    const double refreshes = std::max(std::round(rd_interval * 59.83), 1.0);
+    const double nominal = refreshes / 59.83;
+    const double interval =
+        std::abs(rd_interval - nominal) < nominal * 0.08 ? nominal : rd_interval;
+    const float width = static_cast<float>(layout.width);
+    const float height = static_cast<float>(layout.height);
+    const DisplayPacer::Frame between{pictures[0], width, height, ds_event, ds_event_value};
+    DisplayPacer::Frame current{pictures[1], width, height, ds_event, ds_event_value};
+    fg_pacer->Push(pair ? &between : nullptr, std::move(current), interval);
+    rd_between_number = top.between_number;
+    rd_picture = top.picture;
+
+    rd_pairs += pair ? 1 : 0;
+    rd_alone += pair ? 0 : 1;
+    if (rd_pairs + rd_alone >= 300) {
+        LOG_INFO(Render,
+                 "Redraw frames: {} pictures of the game shown with one in between, {} alone, "
+                 "{:.1f} ms apart",
+                 rd_pairs, rd_alone, rd_interval * 1000.0);
+        rd_pairs = rd_alone = 0;
+    }
+    return true;
+}
+
 bool RendererMetal::StartPacer(CAMetalLayer* layer) {
     if (@available(iOS 17.0, macOS 14.0, tvOS 17.0, *)) {
         const QualityOptions& options = GetQualityOptions();
@@ -7574,29 +7688,17 @@ void RendererMetal::RenderScreenshot() {
 void RendererMetal::WaitForPreviousFrame() {
     fg_waited = 0.0;
     if (GetQualityOptions().wait_for_gpu) {
-        // With frame generation running it is two frames ahead from the start: the first time
-        // iOS lowered the GPU's clock in Majora's Mask 3D, waiting for the previous frame held the
-        // game at 53-87% speed for the 3 s AdaptFramesAhead takes to notice. Frame generation
-        // already shows the frames a game frame later, so the one more frame ahead is barely felt.
-        // Only while it actually makes frames (not a 60 FPS game it leaves alone).
-        const bool fg_ahead =
-            fg_ready && GetQualityOptions().frame_generation != 0 &&
-            std::chrono::steady_clock::now() - fg_last_generated < std::chrono::milliseconds{500};
-        if (fg_ahead && !fg_ahead_logged) {
-            fg_ahead_logged = true;
-            LOG_INFO(Render, "Wait for GPU Each Frame: two frames ahead of the GPU while frame "
-                             "generation runs");
-        }
-        const u64 tick = (two_frames_ahead || fg_ahead) ? older_frame_tick : previous_frame_tick;
+        // Two frames ahead, not one: a 30 FPS game (Majora's Mask 3D) leaves the GPU idle while
+        // the CPU emulates and the other way round, iOS then lowers the GPU's clock, and waiting
+        // for the previous frame held the game at 53-87% speed. Two frames ahead the CPU and GPU
+        // work overlap.
+        const u64 tick = older_frame_tick;
         if (tick != 0) {
             const auto start = std::chrono::steady_clock::now();
             scheduler.Wait(tick);
             const auto waited = std::chrono::steady_clock::now() - start;
             fg_waited = std::chrono::duration<double>(waited).count();
-            ahead_wait_ns += static_cast<u64>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(waited).count());
         }
-        AdaptFramesAhead();
     }
     older_frame_tick = previous_frame_tick;
     // With a made frame, the game's work of this frame: the buffers after it wait on the GPU for
@@ -7604,46 +7706,6 @@ void RendererMetal::WaitForPreviousFrame() {
     // (Majora's Mask ran at 75% with 23 ms waits every other frame).
     previous_frame_tick = fg_game_tick != 0 ? fg_game_tick : scheduler.CurrentTick() - 1;
     fg_game_tick = 0;
-}
-
-void RendererMetal::AdaptFramesAhead() {
-    if (two_frames_ahead) {
-        return;
-    }
-    ahead_frames++;
-    // The wall time of the frames against the emulated time they cover.
-    ahead_time_scale += system.perf_stats->GetLastFrameTimeScale();
-    const auto now = std::chrono::steady_clock::now();
-    if (ahead_window.time_since_epoch().count() == 0) {
-        ahead_window = now;
-        return;
-    }
-    if (now - ahead_window < std::chrono::seconds{1}) {
-        return;
-    }
-    // Held back by the waits: more than 5% slower than the 3DS over the second while a quarter of a
-    // frame (of the 3DS's 59.8 Hz) or more went to waiting for the GPU on average. A loading screen
-    // is slow without waiting, a game that keeps up waits without being slow.
-    constexpr double kFrameMs = 1000.0 / 59.83;
-    const double wait_ms = static_cast<double>(ahead_wait_ns) / 1e6 / ahead_frames;
-    // By the average, not by how many frames were late: a game at 30 FPS waits in every other
-    // refresh, and with no more than half of them late Majora's Mask 3D stayed at 67% speed for
-    // 30 s (GPU clock lowered, 19 ms a frame).
-    const double scale = ahead_time_scale / ahead_frames;
-    const bool slow = scale > 1.05;
-    ahead_slow_seconds = slow && wait_ms > kFrameMs * 0.25 ? ahead_slow_seconds + 1 : 0;
-    if (ahead_slow_seconds >= 3) {
-        two_frames_ahead = true;
-        LOG_INFO(Render,
-                 "Wait for GPU Each Frame: waiting for the GPU held the game back for 3 s ({:.1f} "
-                 "ms a frame, at {:.0f}% speed), it now runs two frames ahead of the GPU until "
-                 "the game is closed",
-                 wait_ms, 100.0 / scale);
-    }
-    ahead_window = now;
-    ahead_wait_ns = 0;
-    ahead_frames = 0;
-    ahead_time_scale = 0.0;
 }
 
 bool RendererMetal::HoldPicture() {

@@ -825,6 +825,51 @@ bool TextureRuntime::BlitTextures(Surface& source, Surface& dest,
 
     blit_helper.BlitColor(src, blit.src_level, blit.src_layer, blit.src_rect, dst, blit.dst_level,
                           blit.dst_layer, blit.dst_rect, true);
+    if (mirror_from != nil && (src == mirror_from || src.parentTexture == mirror_from) &&
+        dst.textureType == MTLTextureType2D) {
+        Mirrored* twin = nullptr;
+        for (Mirrored& candidate : mirror_copies) {
+            if (candidate.destination == dst) {
+                twin = &candidate;
+            }
+        }
+        if (twin == nullptr) {
+            twin = &mirror_copies[mirror_next++ % mirror_copies.size()];
+            *twin = {};
+            twin->destination = dst;
+        }
+        if (twin->copy == nil || twin->copy.width != dst.width || twin->copy.height != dst.height ||
+            twin->copy.pixelFormat != dst.pixelFormat ||
+            twin->copy.mipmapLevelCount != dst.mipmapLevelCount) {
+            MTLTextureDescriptor* descriptor =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:dst.pixelFormat
+                                                                   width:dst.width
+                                                                  height:dst.height
+                                                               mipmapped:NO];
+            descriptor.mipmapLevelCount = dst.mipmapLevelCount;
+            descriptor.usage = dst.usage;
+            descriptor.storageMode = MTLStorageModePrivate;
+            twin->copy = [dst.device newTextureWithDescriptor:descriptor];
+        }
+        if (twin->copy != nil) {
+            // All of it first (what the blit does not cover), then the blit itself.
+            const NSUInteger level = blit.dst_level;
+            [scheduler.BlitEncoder()
+                  copyFromTexture:dst
+                      sourceSlice:0
+                      sourceLevel:level
+                     sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(std::max<NSUInteger>(dst.width >> level, 1),
+                                              std::max<NSUInteger>(dst.height >> level, 1), 1)
+                        toTexture:twin->copy
+                 destinationSlice:0
+                 destinationLevel:level
+                destinationOrigin:MTLOriginMake(0, 0, 0)];
+            blit_helper.BlitColor(mirror_instead, 0, 0, blit.src_rect, twin->copy, blit.dst_level,
+                                  blit.dst_layer, blit.dst_rect, true);
+            mirrored = *twin;
+        }
+    }
     return true;
 }
 

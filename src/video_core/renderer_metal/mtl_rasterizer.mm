@@ -1096,7 +1096,8 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
     const bool hw_covering_layer = hw_draw != nullptr && covering_layer;
     const bool hw_layer = motion_output == 3 || hw_covering_layer;
     // The in-between picture moves every draw it can, also those without motion of their own.
-    const bool redraw = GetQualityOptions().redraw_preview && !shadow_rendering;
+    const bool redraw = (GetQualityOptions().redraw_preview || GetQualityOptions().redraw_frames) &&
+                        !shadow_rendering;
     if (hw_draw != nullptr && hw_draw->motion &&
         (motion_output == 1 || motion_output == 3 || hw_covering_layer || redraw)) {
         using namespace Pica::Shader::Generator::MSL;
@@ -2491,7 +2492,7 @@ RasterizerMetal::ShownPicture RasterizerMetal::FindShownPicture(PAddr framebuffe
 
 bool RasterizerMetal::CollectMotion() const {
     const auto& options = GetQualityOptions();
-    return options.game_motion || options.redraw_preview ||
+    return options.game_motion || options.redraw_preview || options.redraw_frames ||
            (frame_generation_mask && options.frame_generation > 0 &&
             options.frame_generation_metalfx);
 }
@@ -3193,17 +3194,23 @@ void RasterizerMetal::EncodeRedraw(id<MTLTexture> color, id<MTLTexture> depth) {
     if (drawn == 0) {
         return;
     }
-    // In place of the picture, for the copy to the screen that follows.
-    [scheduler.BlitEncoder() copyFromTexture:redraw_color
-                                 sourceSlice:0
-                                 sourceLevel:0
-                                sourceOrigin:MTLOriginMake(0, 0, 0)
-                                  sourceSize:MTLSizeMake(color.width, color.height, 1)
-                                   toTexture:color
-                            destinationSlice:0
-                            destinationLevel:0
-                           destinationOrigin:MTLOriginMake(0, 0, 0)];
-    scheduler.NoteWritten(color, "redraw preview");
+    const bool between =
+        GetQualityOptions().redraw_frames && GetQualityOptions().frame_generation == 0;
+    if (between) {
+        redraw_for = color; // Shown between the real pictures (AccelerateDisplayTransfer)
+    } else {
+        // In place of the picture, for the copy to the screen that follows.
+        [scheduler.BlitEncoder() copyFromTexture:redraw_color
+                                     sourceSlice:0
+                                     sourceLevel:0
+                                    sourceOrigin:MTLOriginMake(0, 0, 0)
+                                      sourceSize:MTLSizeMake(color.width, color.height, 1)
+                                       toTexture:color
+                                destinationSlice:0
+                                destinationLevel:0
+                               destinationOrigin:MTLOriginMake(0, 0, 0)];
+        scheduler.NoteWritten(color, "redraw preview");
+    }
 
     redraw_stats.pictures++;
     redraw_stats.draws += drawn;
@@ -3319,7 +3326,7 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
     const bool picture_ends = top_picture;
     if (picture_ends) {
         // Before the copy that takes the picture to the screen.
-        if (GetQualityOptions().redraw_preview) {
+        if (GetQualityOptions().redraw_preview || GetQualityOptions().redraw_frames) {
             EncodeRedraw(best->color, best->depth);
         }
         redraw_draws.clear();
@@ -3702,7 +3709,36 @@ void RasterizerMetal::FindScreenDepth(ScreenInfo& screen_info, PAddr framebuffer
 bool RasterizerMetal::AccelerateDisplayTransfer(const Pica::DisplayTransferConfig& config) {
     NoteCopiedPicture(config);
     SnapshotDepth(config);
+    // What was redrawn for this framebuffer before is not its picture any more.
+    const PAddr output = config.GetPhysicalOutputAddress();
+    for (RedrawShown& shown : redraw_shown) {
+        if (shown.output == output) {
+            shown = {};
+        }
+    }
+    if (redraw_for != nil) {
+        runtime.Mirror(redraw_for, redraw_color);
+    }
     const bool accelerated = res_cache.AccelerateDisplayTransfer(config);
+    if (redraw_for != nil) {
+        redraw_for = nil;
+        const TextureRuntime::Mirrored pictures = runtime.TakeMirrored();
+        if (accelerated && pictures.copy != nil) {
+            RedrawShown* slot = &redraw_shown[0];
+            for (RedrawShown& shown : redraw_shown) {
+                if (shown.made < slot->made) {
+                    slot = &shown;
+                }
+            }
+            *slot = {output, pictures, ++redraw_number, swap_frames};
+        } else {
+            static u32 missed = 0;
+            if (missed++ % 300 == 0) {
+                LOG_WARNING(Render, "Redraw frames: a picture did not reach the screen's copy ({})",
+                            missed);
+            }
+        }
+    }
     // The first transfers show whether the game's display transfers run on the GPU at all.
     static u32 logged_transfers = 0;
     if (logged_transfers < 24) {
@@ -3755,6 +3791,13 @@ bool RasterizerMetal::AccelerateDisplay(const Pica::FramebufferConfig& config,
         (float)src_rect.bottom / (float)scaled_height, (float)src_rect.left / (float)scaled_width,
         (float)src_rect.top / (float)scaled_height, (float)src_rect.right / (float)scaled_width);
     screen_info.texture = src_surface.Texture();
+    screen_info.between = nil;
+    for (const RedrawShown& shown : redraw_shown) {
+        if (shown.pictures.destination == screen_info.texture && swap_frames - shown.made <= 4) {
+            screen_info.between = shown.pictures.copy;
+            screen_info.between_number = shown.number;
+        }
+    }
     screen_info.width = config.width;
     screen_info.height = config.height;
     // The depth buffer it was drawn with, for MetalFX frame interpolation. The candidates are

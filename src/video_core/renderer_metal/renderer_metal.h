@@ -156,9 +156,9 @@ struct QualityOptions {
     /// does (it becomes that pass's load action) instead of being a pass of its own and ending
     /// the active one; it is done first when anything reads the texture (Scheduler::EndEncoding).
     bool defer_clears = false;
-    /// Waits each frame until the GPU finished the previous one, so the emulation is never more
-    /// than a frame ahead of the GPU. Off lets it run further ahead (Azahar's default on other
-    /// renderers since its frames-ahead limit became optional).
+    /// Waits each frame until the GPU finished the one before the previous one, so the emulation is
+    /// never more than two frames ahead of the GPU. Off lets it run further ahead (Azahar's default
+    /// on other renderers since its frames-ahead limit became optional).
     bool wait_for_gpu = true;
     /// GPU timestamps for every render pass, for the GPU time per pass in the log. A diagnostic:
     /// it can keep passes from overlapping on the GPU.
@@ -166,6 +166,9 @@ struct QualityOptions {
     /// Diagnostic: show each picture of the top screen redrawn half way to it from the one before
     /// (the in-between picture made from the game's own draws) in place of the picture.
     bool redraw_preview = false;
+    /// Test: show that redrawn picture between the real ones, for twice the frames. Not with frame
+    /// generation.
+    bool redraw_frames = false;
     /// Keeps the MSL source of the programs and writes the most used ones to
     /// shader_dump/<title id>/ every 10 seconds or so, to study the generated code.
     bool dump_shaders = false;
