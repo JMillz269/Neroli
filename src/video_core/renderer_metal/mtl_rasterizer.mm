@@ -2942,8 +2942,7 @@ id<MTLBuffer> RasterizerMetal::EncodeCameraFit(id<MTLTexture> color) {
         // What the fit made several pictures ago found, for the log.
         const f32* info = static_cast<const f32*>(fit.result.contents) + 16;
         if (info[3] > 0.0f) {
-            camera_fit_found = info[0] > 0.5f;
-            camera_fit_founds += camera_fit_found ? 1 : 0;
+            camera_fit_founds += info[0] > 0.5f ? 1 : 0;
             camera_fit_share += info[2];
             camera_fit_reads++;
         }
@@ -3040,35 +3039,14 @@ void RasterizerMetal::EncodeRedraw(id<MTLTexture> color, id<MTLTexture> depth) {
         }
         // What moves it half way: its own positions of the frame before, else the camera's
         // motion (right for what stands still: scenery that cannot be told from its twins),
-        // else nothing. The preview tints the last two, green and red.
+        // else nothing.
         const u32 flags = record.motion ? record.hw_motion.flags : 0;
         const bool own = record.motion && (flags & (MSL::VS_MOTION_READ | MSL::VS_MOTION_NONE |
                                                     MSL::VS_MOTION_UNSURE)) == MSL::VS_MOTION_READ;
         const bool by_camera = !own && record.motion && (flags & MSL::VS_MOTION_NONE) == 0 &&
                                camera != nil && record.depth != nil;
-        const bool opaque =
-            key.blend_enable == 0 || (key.src_rgb == static_cast<u8>(MTLBlendFactorOne) &&
-                                      key.dst_rgb == static_cast<u8>(MTLBlendFactorZero));
-        id<MTLRenderPipelineState> pipeline = nil;
-        std::array<f32, 4> blend_color = record.blend_color;
-        if (record.hardware && !own && record.color != nil && opaque) {
-            PipelineKey tinted = key;
-            tinted.blend_enable = 1;
-            tinted.rgb_op = tinted.alpha_op = static_cast<u8>(MTLBlendOperationAdd);
-            tinted.src_rgb = static_cast<u8>(MTLBlendFactorBlendColor);
-            tinted.src_alpha = static_cast<u8>(MTLBlendFactorOne);
-            tinted.dst_rgb = tinted.dst_alpha = static_cast<u8>(MTLBlendFactorZero);
-            pipeline = pipeline_cache.GetPipeline(tinted, record.vertex, record.fragment, false);
-            if (pipeline != nil) {
-                // (Red as well while the fits of late found no camera: those stay put.)
-                blend_color = by_camera && camera_fit_found
-                                  ? std::array<f32, 4>{0.35f, 1.0f, 0.35f, 1.0f}
-                                  : std::array<f32, 4>{1.0f, 0.3f, 0.3f, 1.0f};
-            }
-        }
-        if (pipeline == nil) {
-            pipeline = pipeline_cache.GetPipeline(key, record.vertex, record.fragment, false);
-        }
+        id<MTLRenderPipelineState> pipeline =
+            pipeline_cache.GetPipeline(key, record.vertex, record.fragment, false);
         if (pipeline == nil) {
             redraw_stats.not_ready++;
             continue;
@@ -3117,10 +3095,10 @@ void RasterizerMetal::EncodeRedraw(id<MTLTexture> color, id<MTLTexture> depth) {
         [encoder setFrontFacingWinding:record.winding];
         [encoder setCullMode:record.cull];
         [encoder setStencilReferenceValue:record.stencil_reference];
-        [encoder setBlendColorRed:blend_color[0]
-                            green:blend_color[1]
-                             blue:blend_color[2]
-                            alpha:blend_color[3]];
+        [encoder setBlendColorRed:record.blend_color[0]
+                            green:record.blend_color[1]
+                             blue:record.blend_color[2]
+                            alpha:record.blend_color[3]];
         [encoder setViewport:record.viewport];
         [encoder setScissorRect:record.scissor];
         [encoder

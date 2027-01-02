@@ -211,7 +211,6 @@ private:
     float camera_fit_share = 0.0f; ///< Summed over the fits read back since the last log line
     u32 camera_fit_reads = 0;
     u32 camera_fit_founds = 0;     ///< Of those, the ones that found the camera
-    bool camera_fit_found = false; ///< The last one read back did
 
     /// Draws the recorded draws of the picture in `color` (depth `depth`) again, half way from the
     /// frame before, and puts the result into `color` in place of the picture.
